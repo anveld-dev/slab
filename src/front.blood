@@ -53,6 +53,38 @@ priv const SHELVES: u64 = 1024
 priv const SHELF_KEEPS: u64 = 2 * LIMIT_SOFT
 
 fn Shelf.new() -> Shelf { Shelf { files: [], held: 0 } }
+fn Shelf.trim(mut s: Shelf) {
+    while s.files.len() > 4 || (s.files.len() > 1 && s.held > 16_777_216) { s.drop_file(0) }
+}
+
+/// Shared pool of reusable workspaces for parallel workers.
+struct Pool<T> { spare: std.sync.Channel<T> }
+fn Pool.new<T: std.Portable>() -> Pool<T> { Pool { spare: std.sync.Channel.unbounded<T>() } }
+fn Pool.pop<T: std.Portable>(p: Pool<T>) -> Option<T> { p.spare.try_recv().ok() }
+fn Pool.push<T: std.Portable>(p: Pool<T>, move x: T) { let _ = p.spare.send(move x) }
+fn Pool.done<T: std.Portable>(move p: Pool<T>) { let Pool { spare } = move p; std.sync.Channel.release(move spare) }
+
+/// Splits `0..n` into up to `min(n, max_chunks)` balanced contiguous ranges for lock-free parallel workers.
+fn chunk_ranges(n: u64, max_chunks: u64) -> Vec<(u64, u64)> {
+    if n == 0 || max_chunks == 0 { return [] }
+    let k: u64 = std.num.min(n, max_chunks)
+    let (base, extra) = (n / k, n % k)
+    let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(k)
+    let at: u64 = 0
+    for i in 0..k {
+        let len: u64 = base + (if i < extra { 1 } else { 0 })
+        out.push((at, at + len))
+        at += len
+    }
+    out
+}
+
+/// Shared pool of `Shelf` pack caches for parallel workers.
+struct Shelves { spare: Pool<Shelf> }
+fn Shelves.new() -> Shelves { Shelves { spare: Pool.new<Shelf>() } }
+fn Shelves.take(s: Shelves) -> Shelf { s.spare.pop() ?? Shelf.new() }
+fn Shelves.give(s: Shelves, move x: Shelf) { x.trim(); s.spare.push(move x) }
+fn Shelves.done(move s: Shelves) { let Shelves { spare } = move s; Pool.done(move spare) }
 fn Front.empty() -> Front { Front { id: 0, spans: [], packs: [], soft: 0, index: 0, end: 0, have: 0, stop: 0 } }
 /// Whether the file is sealed.
 fn Front.on(f: Front) -> bool { f.stop > 0 }
@@ -111,9 +143,75 @@ fn Part.intact_end(p: Part) -> bool needs { std.os.Libc, Mem } {
     if !p.front.on() || !p.fd.on() { return true }
     try {
         let size: u64 = p.fd.size()?
-        if p.front.stop > size { return false }
-        p.front.ends_well(p.fd.fetch(0, p.front.index)?, spare_at(p.fd, size)?, size)
+        if size < SPARE_END || size - SPARE_END < p.front.stop || size - SPARE_END - p.front.stop != p.front.index { return false }
+        let raw: Vec<u8> = p.fd.fetch(p.front.stop, p.front.index + SPARE_END)?
+        let .Some(n) = spare_len(raw) else { return false }
+        if n != raw.len() || std.hash.crc32c(raw[0..n - 8]) != std.bytes.load_u32_le(raw, n - 8) || !is_front(raw) { return false }
+        let index: Vec<u8> = p.fd.fetch(0, p.front.index)?
+        raw[0..p.front.index] == index.view_of()
     } catch { _ => false }
+}
+
+/// Scans packs up to `limit` bytes of the file, checking any inside `preview` in memory and batching
+/// the rest in contiguous reads up to 4 MiB. With `stop_first`, returns on the first missing or damaged
+/// pack; otherwise skips packs past `limit` and returns `(torn, .None)`.
+fn Front.scan_packs(f: Front, fd: Source, preview: [u8], limit: u64, stop_first: bool) -> (u64, Option<u64>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !f.on() || f.packs.is_empty() { return (0, .None) }
+    if fd.far && preview.len == 0 && f.end > f.index { fd.ask([(f.index, f.end)])? }
+    let torn: u64 = 0
+    let buf: Vec<u8> = []
+    let (pi, pn) = (0u64, f.packs.len())
+    while pi < pn {
+        let p0: Pack = f.packs[pi]
+        if p0.at + p0.len > limit {
+            if stop_first { return (1, .Some(p0.at)) }
+            pi += 1
+            continue
+        }
+        if p0.at + p0.len <= preview.len {
+            if std.hash.crc32c(preview[p0.at..p0.at + p0.len]) != p0.crc {
+                if stop_first { return (1, .Some(p0.at)) }
+                torn += 1
+            }
+            pi += 1
+            continue
+        }
+        let start: u64 = p0.at
+        let end: u64 = p0.at + p0.len
+        let pj: u64 = pi + 1
+        while pj < pn {
+            let pk: Pack = f.packs[pj]
+            if pk.at != end || pk.at + pk.len > limit || pk.at + pk.len - start > 4_194_304 { break }
+            end = pk.at + pk.len
+            pj += 1
+        }
+        let span: u64 = end - start
+        if buf.len() < span { buf.resize_u8(span, 0) }
+        fd.read(mut buf.slice_mut(0, span), start)?
+        for k in pi..pj {
+            let pk: Pack = f.packs[k]
+            if std.hash.crc32c(buf[pk.at - start..pk.at - start + pk.len]) != pk.crc {
+                if stop_first { return (1, .Some(pk.at)) }
+                torn += 1
+            }
+        }
+        pi = pj
+    }
+    (torn, .None)
+}
+
+/// Checks every pack's checksum, returning the offset of the first damaged or unreadable pack.
+fn Front.verify_packs(f: Front, fd: Source, preview: [u8]) -> Option<u64> needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    try {
+        let (_, bad) = f.scan_packs(fd, preview, std.u64.MAX, true)?
+        bad
+    } catch { Damaged { at } => .Some(at), _ => ? }
+}
+
+/// Counts packs within `long` bytes whose checksums do not match, skipping packs past `long`.
+fn Front.torn_packs(f: Front, fd: Source, preview: [u8], long: u64) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let (torn, _) = f.scan_packs(fd, preview, long, false)?
+    torn
 }
 
 /// Bytes `a..b` from before sealing that aren't here, because the file is only `size` bytes long.
@@ -263,21 +361,42 @@ fn seal_plan(o: Opened, get: (mut Vec<u8>, u64, u64) -> bool) -> Sealed needs { 
     for x in rests { if x.0 > 0 { order.push(x) } }
 
     let by: Vec<Vec<u64>> = o.by_channel()
-    let g: Packing = Packing { soft: [], packs: [], bytes: [], places: [[] for _ in o.schemas], next: 0, ends: [k.at for k in o.blocks] }
+    let tallies: Vec<Tallied> = [o.tallied(o.schemas[c], by[c]) for c in 0..o.schemas.len()]
+    let zpool: Pool<std.compress.zstd.CompressScratch> = Pool.new<std.compress.zstd.CompressScratch>()
+    defer Pool.done(move zpool)
+    let which: Vec<u64> = [c for c in 0..o.schemas.len()]
+    let made: Vec<Vec<u8>> = std.tasks.par_map_dynamic(which, 1) { c => o.channel_index_base(o.schemas[c], by[c]) }
+    let est: Bound = bind_made(made, zpool, .None, [])?
+    let g: Packing = Packing { soft: [], packs: [], bytes: [], places: [[] for _ in o.schemas], next: 0, ends: [k.at for k in o.blocks], head_at: Vec.filled(o.blocks.len(), 0u64) }
     // How long the index will be is only known at the end, but where the pieces are hardly changes it.
-    let index: u64 = CATALOG + o.whole_index(by, o.bind(by, g.places)?, [], 0, 0)?.len() + order.len() * 2
+    let index: u64 = CATALOG + CATALOG + est.total_bytes + order.len() * 2
+    if index + 1024 < PREVIEW {
+        let (est_z, _) = o.pack_catalog(tallies, est, [], 0, 0, zpool)?
+        index += est_z.len()
+    }
     // Packing makes room for more, as long as it all still comes in the first read.
+    let hc_pool: Pool<slab.lz4.HcScratch> = Pool.new<slab.lz4.HcScratch>()
+    defer Pool.done(move hc_pool)
     while g.next < order.len() && index + g.packs.len() * 8 + g.bytes.len() + 1024 < PREVIEW {
-        if !g.more(o, order, PREVIEW - index - g.packs.len() * 8 - g.bytes.len(), get)? { break }
+        if !g.more(o, order, PREVIEW - index - g.packs.len() * 8 - g.bytes.len(), get, hc_pool)? { break }
     }
 
     let cuts: Vec<Cutting> = []
     let (stripes, sizes): (Vec<u64>, Vec<u64>) = (Vec.filled(o.schemas.len(), 0u64), Vec.filled(o.schemas.len(), 0u64))
+    let head_buf: Vec<u8> = []
     for i in 0..o.blocks.len() {
         let k: Block = o.blocks[i]
         if g.ends[i] == k.end() { continue }
         let c: u64 = k.channel.to_u64()
-        o.cut_up(k, g.ends[i], stripes[c], get, mut cuts)?
+        let rest: Cutting = Cutting { channel: c, stripe: stripes[c], column: 0, lo: g.ends[i], hi: k.end() }
+        if k.body - k.small < OWN_PLACE.to_u32() {
+            cuts.push(rest)
+        } else if g.ends[i] > k.at {
+            let dir_len: u64 = HEADER + k.dir.to_u64()
+            o.cut_up_from(k, g.ends[i], rest, g.soft[g.head_at[i]..g.head_at[i] + dir_len], mut cuts)?
+        } else {
+            o.cut_up(k, g.ends[i], rest, get, mut head_buf, mut cuts)?
+        }
         sizes[c] += k.end() - g.ends[i]
         if sizes[c] >= STRIPE { sizes[c] = 0; stripes[c] += 1 }
     }
@@ -290,8 +409,19 @@ fn seal_plan(o: Opened, get: (mut Vec<u8>, u64, u64) -> bool) -> Sealed needs { 
         bulk.push(e)
         at += x.hi - x.lo
     }
-    for p in mut g.places { p.sort_by { x, y => x.lo.cmp(y.lo) } }
-    let front: Vec<u8> = o.whole_index(by, o.bind(by, g.places)?, g.packs, g.soft.len(), at - g.soft.len())?
+    let unchanged: Vec<bool> = Vec.with_capacity<bool>(o.schemas.len())
+    for c in 0..o.schemas.len() {
+        if g.places[c].is_empty() {
+            unchanged.push(true)
+        } else {
+            unchanged.push(false)
+            g.places[c].sort_by { x, y => x.lo.cmp(y.lo) }
+            made[c].truncate(made[c].len() - 1)
+            push_places(mut made[c], g.places[c])
+        }
+    }
+    let bound: Bound = bind_made(made, zpool, .Some(move est), unchanged)?
+    let front: Vec<u8> = o.whole_index_from(tallies, bound, g.packs, g.soft.len(), at - g.soft.len(), zpool)?
     if front.len() > std.u32.MAX.to_u64() { fail Refused { why: "too much index to seal, keep it as it is" } }
     let spare: Vec<u8> = make_spare(front)
     front.push_bytes(g.bytes)
@@ -300,10 +430,10 @@ fn seal_plan(o: Opened, get: (mut Vec<u8>, u64, u64) -> bool) -> Sealed needs { 
 
 /// Packs that are being put together. `next` is what's next in the order, `ends` how far each block is in already, and
 /// `soft` everything that's in them.
-struct Packing { soft: Vec<u8>, packs: Vec<Pack>, bytes: Vec<u8>, places: Vec<Vec<Extent>>, next: u64, ends: Vec<u64> }
+struct Packing { soft: Vec<u8>, packs: Vec<Pack>, bytes: Vec<u8>, places: Vec<Vec<Extent>>, next: u64, ends: Vec<u64>, head_at: Vec<u64> }
 
 /// Adds what comes next, up to `room` bytes of it. The packs that were full stay as they are. False if nothing fits.
-fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, get: (mut Vec<u8>, u64, u64) -> bool) -> bool needs { std.tasks.Tasks } fails { Damaged } {
+fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, get: (mut Vec<u8>, u64, u64) -> bool, pool: Pool<slab.lz4.HcScratch>) -> bool needs { std.tasks.Tasks } fails { Damaged } {
     let (some, used): (Vec<u64>, u64) = ([], 0)
     while g.next < order.len() && used + order[g.next].0 <= room && g.soft.len() + used + order[g.next].0 <= LIMIT_SOFT {
         some.push(order[g.next].1)
@@ -314,6 +444,7 @@ fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, ge
     some.sort()
     // The last pack is made again if it wasn't full.
     if g.soft.len() % PACK > 0 { let last: Pack = g.packs[g.packs.len() - 1]; g.bytes.truncate(g.bytes.len() - last.len); g.packs.truncate(g.packs.len() - 1) }
+    let whole: Vec<u8> = []
     let j: u64 = 0
     while j < some.len() {
         let i: u64 = some[j]
@@ -322,9 +453,11 @@ fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, ge
         let both: bool = j + 1 < some.len() && some[j + 1] == i
         let to: u64 = if from > k.at || both || k.at + k.head() == k.end() { k.end() } else { k.at + k.head() }
         let at: u64 = g.soft.len()
-        if from == k.at { if !get(mut g.soft, k.at, to) { fail Damaged { at: k.at } } }
-        else {
-            let whole: Vec<u8> = []
+        if from == k.at {
+            if !get(mut g.soft, k.at, to) { fail Damaged { at: k.at } }
+            g.head_at[i] = at
+        } else {
+            whole.clear()
             if !get(mut whole, k.at, to) { fail Damaged { at: k.at } }
             g.soft.push_bytes(whole[from - k.at..to - k.at])
         }
@@ -336,7 +469,12 @@ fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, ge
     let first: u64 = g.packs.len()
     let froms: Vec<u64> = [i * PACK for i in first..(g.soft.len() + PACK - 1) / PACK]
     let soft: view Vec<u8> = g.soft
-    let squeezed: Vec<Vec<u8>> = std.tasks.par_map_dynamic(froms, 1) { from => slab.lz4.compress_block_hc(soft[from..std.num.min(from + PACK, soft.len())], 8) }
+    let squeezed: Vec<Vec<u8>> = std.tasks.par_map_dynamic(froms, 1) { from =>
+        let sc: slab.lz4.HcScratch = pool.pop() ?? slab.lz4.HcScratch.new()
+        let out: Vec<u8> = slab.lz4.compress_block_hc_with(soft[from..std.num.min(from + PACK, soft.len())], 8, mut sc)
+        pool.push(move sc)
+        out
+    }
     for i in 0..froms.len() {
         let raw: [u8] = g.soft[froms[i]..std.num.min(froms[i] + PACK, g.soft.len())]
         let small: view Vec<u8> = squeezed[i]
@@ -350,12 +488,15 @@ fn Packing.more(mut g: Packing, o: Opened, order: Vec<(u64, u64)>, room: u64, ge
 }
 
 /// Cuts up a block from byte `from` on, so that every big column in it is on its own.
-fn Opened.cut_up(o: Opened, k: Block, from: u64, stripe: u64, get: (mut Vec<u8>, u64, u64) -> bool, mut out: Vec<Cutting>) fails { Damaged } {
-    let rest: Cutting = Cutting { channel: k.channel.to_u64(), stripe, column: 0, lo: from, hi: k.end() }
-    if k.body - k.small < OWN_PLACE.to_u32() { out.push(rest); return }
-    let b: Vec<u8> = []
-    if !get(mut b, k.at, k.at + k.head()) { fail Damaged { at: k.at } }
-    let cols: Vec<ColumnInfo> = columns_of(b[0..HEADER + k.dir.to_u64()], k, o.id)?
+fn Opened.cut_up(o: Opened, k: Block, from: u64, rest: Cutting, get: (mut Vec<u8>, u64, u64) -> bool, mut buf: Vec<u8>, mut out: Vec<Cutting>) fails { Damaged } {
+    buf.clear()
+    // `get` callers such as `copy.blood:Planned.give` require `k.at + k.head()` or `k.end()`.
+    if !get(mut buf, k.at, k.at + k.head()) || buf.len() < HEADER + k.dir.to_u64() { fail Damaged { at: k.at } }
+    o.cut_up_from(k, from, rest, buf[0..HEADER + k.dir.to_u64()], mut out)?
+}
+
+fn Opened.cut_up_from(o: Opened, k: Block, from: u64, rest: Cutting, dir_bytes: [u8], mut out: Vec<Cutting>) fails { Damaged } {
+    let cols: Vec<ColumnInfo> = columns_of(dir_bytes, k, o.id)?
     let runs: Vec<Cutting> = []
     for i in 0..cols.len() {
         let big: Vec<(u64, u64, u64)> = []
@@ -366,7 +507,7 @@ fn Opened.cut_up(o: Opened, k: Block, from: u64, stripe: u64, get: (mut Vec<u8>,
     }
     runs.sort_by { x, y => x.lo.cmp(y.lo) }
     let done: u64 = from
-    if from < k.at + k.head() { rest.hi = k.at + k.head(); out.push(rest); done = rest.hi }
+    if from < k.at + k.head() { let r0: Cutting = Cutting { hi: k.at + k.head(), ..rest }; out.push(r0); done = r0.hi }
     for x in mut runs {
         // The zeros before a run go with it.
         let had: u64 = out.len()
@@ -397,14 +538,27 @@ pub fn recover(move f: Vec<u8>) -> Recovered fails { Damaged, Unsupported } {
     let soft: Vec<u8> = Vec.with_capacity<u8>(x.soft)
     for i in 0..x.packs.len() {
         let p: Pack = x.packs[i]
-        if p.at + p.len > size { soft.resize_u8(soft.len() + std.num.min(PACK, x.soft - i * PACK), 0); continue }
-        if std.hash.crc32c(f[p.at..p.at + p.len]) != p.crc { torn += 1 }
-        soft.push_bytes(x.unpack(i, f[p.at..p.at + p.len]))
+        let whole: u64 = std.num.min(PACK, x.soft - i * PACK)
+        if p.at + p.len > size { soft.resize_u8(soft.len() + whole, 0); continue }
+        let raw: [u8] = f[p.at..p.at + p.len]
+        if std.hash.crc32c(raw) != p.crc { torn += 1 }
+        if !p.packed {
+            soft.push_bytes(raw)
+        } else {
+            let from: u64 = soft.len()
+            soft.resize_u8(from + whole, 0)
+            let _ = try unlz4(raw, mut soft.slice_mut(from, from + whole))
+        }
     }
-    let out: Vec<u8> = []
+    let limit: u64 = size * 256 + LONG_FRAME
+    let final_end: u64 = 0
     for h in x.spans {
         // Far more than there is can only be a lie.
-        if h.lo > size * 256 + LONG_FRAME { fail Damaged { at: 0 } }
+        if h.lo > limit { fail Damaged { at: 0 } }
+        final_end = h.hi
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(final_end, limit))
+    for h in x.spans {
         out.resize_u8(h.lo, 0)
         let n: u64 = h.hi - h.lo
         if h.at < x.soft { out.push_bytes(soft[h.at..h.at + n]); continue }
@@ -436,8 +590,9 @@ pub fn unseal(move f: Vec<u8>) -> Vec<u8> fails { Damaged, Unsupported, Refused 
     let w: Writer = Writer.new(r.o.id, 64)
     for x in r.o.recordings { let _ = w.record(x, .None)? }
     for s in r.o.schemas { let _ = w.describe(s)? }
+    let shop: Shop = Shop.new()
     for k in r.o.blocks {
-        let cols: Vec<Column> = [read_column(r.data, c)? for c in r.o.columns(r.data, k)?]
+        let cols: Vec<Column> = [decode_column_with(r.data, 0, c, mut shop)? for c in r.o.columns(r.data, k)?]
         let _ = w.add(k.channel, cols)?
     }
     w.close()?

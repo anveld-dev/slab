@@ -118,44 +118,49 @@ fn Types.shape(t: Types, l: MsgLine, home: str, cdr: bool, depth: u64) -> Option
 }
 
 /// Where reading has got to. CDR counts positions from after its 4-byte header.
+/// `canonical` stays true only while `ros_give` is guaranteed to reproduce the exact input bytes.
 @derive(Copy)
-struct Wire { at: u64, cdr: bool }
+struct Wire { at: u64, cdr: bool, canonical: bool }
 
-@inline fn Wire.reach(mut w: Wire, step: u64, size: u64, end: u64) -> Option<u64> {
-    if w.cdr { w.at = round_up(w.at, step) }
-    let at: u64 = w.at
-    if at > end || size > end - at { return .None }
+@inline fn Wire.reach(mut w: Wire, b: [u8], step: u64, size: u64) -> Option<u64> {
+    let start: u64 = w.at
+    let at: u64 = if w.cdr && step > 1 { round_up(start, step) } else { start }
+    if at > b.len || size > b.len - at { return .None }
+    if w.canonical && at > start {
+        for p in start..at { if b[p] != 0 { w.canonical = false; break } }
+    }
     w.at = at + size
     .Some(at)
 }
 
-fn ros_take(top: Vec<Shape>, b: [u8], cdr: bool, mut cols: Vec<Column>, first: u64) -> bool {
+fn ros_take(top: Vec<Shape>, b: [u8], cdr: bool, mut cols: Vec<Column>, first: u64) -> (bool, bool) {
     // Little-endian is all anybody uses. A big-endian message is kept whole.
-    if cdr && (b.len < 4 || b[0] != 0 || b[1] != 1) { return false }
+    if cdr && (b.len < 4 || b[0] != 0 || b[1] != 1) { return (false, false) }
     let body: [u8] = if cdr { b[4..b.len] } else { b }
-    let w: Wire = Wire { at: 0, cdr }
-    for i in 0..top.len() { if !top[i].ros_in(body, mut w, mut cols[first + i]) { return false } }
-    true
+    let w: Wire = Wire { at: 0, cdr, canonical: !cdr || (b[2] == 0 && b[3] == 0) }
+    for i in 0..top.len() { if !top[i].ros_in(body, mut w, mut cols[first + i]) { return (false, false) } }
+    (true, w.canonical && w.at == body.len)
 }
 
 fn Shape.ros_in(s: Shape, b: [u8], mut w: Wire, mut c: Column) -> bool {
     match s.how {
         NUMBER => {
             let size: u64 = s.kind.width()
-            let .Some(at) = w.reach(size, size, b.len) else { return false }
+            let .Some(at) = w.reach(b, size, size) else { return false }
             let v: u64 = bits_at(b[at..at + size], 0, size)
             if s.kind is .Bool && v > 1 { return false }
             c.push_bits(v)
         },
         STRING => {
-            let .Some(k) = w.reach(4, 4, b.len) else { return false }
+            let .Some(k) = w.reach(b, 4, 4) else { return false }
             let n: u64 = std.bytes.load_u32_le(b, k).to_u64()
-            let .Some(at) = w.reach(1, n, b.len) else { return false }
+            let .Some(at) = w.reach(b, 1, n) else { return false }
             // CDR ends a string with a zero byte and counts it.
             if w.cdr && (n == 0 || b[at + n - 1] != 0) { return false }
             let text: [u8] = b[at..at + n - (if w.cdr { 1 } else { 0 })]
             if !std.bytes.is_valid_utf8(text) { return false }
             c.push_blob(text)
+            if c.data.len() > std.u32.MAX.to_u64() { w.canonical = false }
         },
         NESTED => {
             for i in 0..s.kids.len() { if !s.kids[i].ros_in(b, mut w, mut c.kids[i]) { return false } }
@@ -163,20 +168,28 @@ fn Shape.ros_in(s: Shape, b: [u8], mut w: Wire, mut c: Column) -> bool {
         },
         _ => {
             let n: u64 = s.n.to_u64()
-            if n == 0 { let .Some(k) = w.reach(4, 4, b.len) else { return false }; n = std.bytes.load_u32_le(b, k).to_u64() }
-            if s.how == BLOB { let .Some(at) = w.reach(1, n, b.len) else { return false }; c.push_blob(b[at..at + n]); return true }
+            if n == 0 { let .Some(k) = w.reach(b, 4, 4) else { return false }; n = std.bytes.load_u32_le(b, k).to_u64() }
+            if s.how == BLOB {
+                let .Some(at) = w.reach(b, 1, n) else { return false }
+                c.push_blob(b[at..at + n])
+                if c.data.len() > std.u32.MAX.to_u64() { w.canonical = false }
+                return true
+            }
             let one: view Shape = s.kids[0]
             let size: u64 = one.kind.width()
             if size > 0 && !(one.kind is .Bool) {
                 // No numbers, no padding for them.
                 if n > 0 {
                     if n > b.len { return false }
-                    let .Some(at) = w.reach(size, n * size, b.len) else { return false }
+                    let .Some(at) = w.reach(b, size, n * size) else { return false }
                     c.kids[0].data.push_bytes(b[at..at + n * size])
                     if c.kids[0].valid.len() > 0 { c.kids[0].valid.resize_u8(c.kids[0].valid.len() + n, 1) }
                 }
             } else { if n > b.len { return false }; for _ in 0..n { if !one.ros_in(b, mut w, mut c.kids[0]) { return false } } }
-            if s.kind is .List { c.ends.push_u32_le(c.kids[0].len().to_u32()) }
+            if s.kind is .List {
+                c.ends.push_u32_le(c.kids[0].len().to_u32())
+                if c.kids[0].len() > std.u32.MAX.to_u64() { w.canonical = false }
+            }
             if c.valid.len() > 0 { c.valid.push(1) }
         },
     }

@@ -114,9 +114,21 @@ fn tally(all: Vec<Receipt>) -> Standing {
 fn tally_with(own: Vec<Receipt>, made: Vec<Receipt>) -> Standing {
     let r: Option<Receipt> = .None
     if !own.is_empty() || made.is_empty() { match tally(own) { .Here(x, _) => { r = x.clone() }, .Not(why) => { return .Not(why.clone()) } } }
-    let (out, numbers): (Vec<Receipt>, Vec<u64>) = ([], [])
-    for x in made { if !numbers.contains(x.capture) { numbers.push(x.capture) } }
-    for n in numbers { match tally([x.clone() for x in made if x.capture == n]) { .Here(x, _) => { if x is .Some(y) { out.push(y.clone()) } }, .Not(why) => { return .Not(why.clone()) } } }
+    let out: Vec<Receipt> = []
+    let at: Map<u64, u64> = Map.new()
+    let errs: Map<u64, str> = Map.new()
+    for x in made {
+        if at.lookup(x.capture) is .Some(idx) {
+            if !errs.contains(x.capture) {
+                let why: str = out[idx].add(x)
+                if why != "" { errs.insert(x.capture, move why) }
+            }
+        } else {
+            at.insert(x.capture, out.len())
+            out.push(x.clone())
+        }
+    }
+    if errs.len() > 0 { for x in out { if errs.get_view(x.capture) is .Some(why) { return .Not(why.to_owned()) } } }
     .Here(move r, move out)
 }
 
@@ -225,8 +237,14 @@ fn Recording.receipt(r: Recording) -> Option<Receipt> {
 /// The receipt that some rows go by, if there's just the one.
 fn Recording.receipt_for(r: Recording, which: u64) -> Option<Receipt> {
     if which == SENT { return r.receipt() }
-    let mine: Vec<Receipt> = [x.clone() for x in receipts_in(r.notes, MADE_NOTE) ?? [] if x.capture == which]
-    if mine.len() == 1 { .Some(mine[0].clone()) } else { .None }
+    let .Some(all) = receipts_in(r.notes, MADE_NOTE) else { return .None }
+    let found: Option<Receipt> = .None
+    for x in move all {
+        if x.capture != which { continue }
+        if found.is_some() { return .None }
+        found = .Some(move x)
+    }
+    found
 }
 
 /// What a claim still comes to, going by the notes alone: "proven", "assumed" or "unproven". It's about what was captured,
@@ -358,21 +376,25 @@ fn Opened.marks_of(o: Opened, i: u32) -> Vec<Derived> {
 /// to go with the capture that `own` is about. Without that, all of them have to go with the same one.
 fn Opened.with_calculated(o: Opened, i: u32, own: Option<Receipt>, made: Vec<Receipt>, counts: Counts) -> Standing {
     let marks: Vec<Derived> = o.marks_of(i)
+    let mark_nums: Set<u64> = Set.new()
+    for d in marks { let _ = mark_nums.insert(d.number) }
     let left: Vec<Receipt> = []
+    let left_kind: Set<(u64, bool)> = Set.new()
     for y in made {
         let n: u64 = counts.of(i.to_u64(), y.capture)
         // Leaving all of a channel out takes nothing from the capture.
-        if y.rows > 0 && !marks.any({ d => d.number == y.capture }) { continue }
+        if y.rows > 0 && !mark_nums.contains(y.capture) { continue }
         if y.rows != n || (y.spans == [ALL_TIME] && n < y.of) { return .Not(ALTERED) }
         let z: Receipt = y.clone()
         if !o.clean { z.spans.clear() }
+        let _ = left_kind.insert((z.capture, z.level == BROUGHT))
         left.push(move z)
     }
     let of: Option<u64> = if own is .Some(x) { .Some(x.capture) } else { .None }
     for d in marks {
         if counts.of(i.to_u64(), d.number) == 0 { continue }
         // What the mark says about how the rows came about has to be what the receipt says.
-        if !left.any({ y => y.capture == d.number && (y.level == BROUGHT) == (d.way == .Imported) }) || d.capture.is_none() { return .Not(ALTERED) }
+        if !left_kind.contains((d.number, d.way == .Imported)) || d.capture.is_none() { return .Not(ALTERED) }
         if of.is_none() { of = d.capture }
         if d.capture != of { return .Not(JOINED) }
     }
@@ -422,40 +444,20 @@ fn settle_together(parts: Vec<Part>, lanes: Vec<Lane>, mut names: Vec<Recording>
 
 /// `alone` is whether none of the files claims anything about a capture. Then there can only be imported rows.
 fn standing_together(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, alone: bool, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) -> Standing {
+    let idx: TogetherIndex = TogetherIndex.build(parts, lanes, who, cut)
     let own: Option<Receipt> = .None
-    if !alone || captured_in(parts, lanes, who) { match one_together(parts, lanes, who, SENT, cut, rows) { .Here(r, _) => { own = r.clone() }, .Not(why) => { return .Not(why.clone()) } } }
+    if !alone || idx.has_captured { match idx.one(who, SENT, cut, rows) { .Here(r, _) => { own = r.clone() }, .Not(why) => { return .Not(why.clone()) } } }
     let of: Option<u64> = if own is .Some(x) { .Some(x.capture) } else { .None }
     let made: Vec<Receipt> = []
-    for d in calculated(parts, lanes, who) {
+    let calcs: Vec<Calculated> = std.mem.take(mut idx.calcs)
+    for d in calcs {
         // All of a channel can be left out without taking anything from the capture.
         if d.gone { continue }
         if of.is_none() && d.rows > 0 { of = d.from }
         if d.rows > 0 && (d.from.is_none() || d.from != of) { return .Not(if d.from.is_some() { JOINED } else { ALTERED }) }
-        match one_together(parts, lanes, who, d.number, cut, rows) { .Here(r, _) => { if r is .Some(x) { made.push(x.clone()) } }, .Not(why) => { if d.rows > 0 { return .Not(why.clone()) } } }
+        match idx.one(who, d.number, cut, rows) { .Here(r, _) => { if r is .Some(x) { made.push(x.clone()) } }, .Not(why) => { if d.rows > 0 { return .Not(why.clone()) } } }
     }
     .Here(move own, move made)
-}
-
-/// Whether any of the files a recording is made of has rows that a proof of delivery would be about.
-fn captured_in(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> bool {
-    let from: Set<(u64, u32)> = sources_of(parts, lanes, who)
-    from.items_view().any({ x => parts[x.0].o.schemas.any({ s => s.recording == x.1 && s.is_delivered() && parts[x.0].rows_in(s.channel.to_u64()) > 0 }) })
-}
-
-/// What the receipts for one kind of rows come to. `which` is a calculated channel's number, or `SENT`.
-fn one_together(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) -> Standing {
-    let .Some((all, entire)) = receipts_of(parts, lanes, who, which, cut) else { return .Not(ALTERED) }
-    match tally(all) {
-        .Not(why) => .Not(why),
-        .Here(.None, _) => .Not(UNVERIFIED),
-        .Here(.Some(r), _) => {
-            if rows is .Some(n) { r.rows = n.of(who.to_u64(), which) }
-            // A cut that left nothing out isn't one.
-            if entire && all.len() == 1 && r.rows == r.of { r.spans = [ALL_TIME] }
-            if r.spans == [ALL_TIME] && r.rows < r.of { return .Not(ALTERED) }
-            .Here(.Some(r.clone()), [])
-        },
-    }
 }
 
 /// A calculated channel in some files: which capture it's from, how many rows they have, and whether it's left out. Some
@@ -463,54 +465,107 @@ fn one_together(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: O
 @derive(Copy)
 struct Calculated { number: u64, from: Option<u64>, rows: u64, gone: bool }
 
-fn calculated(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> Vec<Calculated> {
-    let out: Vec<Calculated> = []
-    let sources: Set<(u64, u32)> = sources_of(parts, lanes, who)
-    for x in sources.items_view() {
-        let p: view Part = parts[x.0]
+/// What one file adds to a recording: how many rows it has itself, whether some of its channels were left out, and
+/// whether the cut goes through any of them.
+@derive(Copy)
+struct Share { rows: u64, missing: bool, moved: bool }
+
+/// Precomputed sources, kept channels, per-source shares, and parsed receipts for `standing_together`.
+struct TogetherIndex {
+    sources: Vec<(u64, u32)>
+    has_captured: bool
+    calcs: Vec<Calculated>
+    shares: Map<(u64, u64), Share>
+    own_receipts: Vec<Option<Receipt>>
+    made_receipts: Vec<Map<u64, Receipt>>
+}
+
+fn calc_place(mut all: Vec<Calculated>, mut idx: Map<u64, u64>, number: u64) -> u64 {
+    if idx.lookup(number) is .Some(at) { return at }
+    let at: u64 = all.len()
+    idx.insert(number, at)
+    all.push(Calculated { number, from: .None, rows: 0, gone: false })
+    at
+}
+
+fn TogetherIndex.build(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, cut: Option<(str, Vec<(i64, i64)>)>) -> TogetherIndex {
+    let src_set: Set<(u64, u32)> = Set.new()
+    let kept: Set<(u64, u64, u64)> = Set.new()
+    let present_derived: Set<u64> = Set.new()
+    for l in lanes {
+        if l.to.recording != who { continue }
+        if l.to.role != DEFINITIONS { let _ = src_set.insert((l.part, parts[l.part].o.schemas[l.channel].recording)) }
+        if l.to.note(BEFORE).is_some() { continue }
+        let d_opt: Option<Derived> = l.to.derived()
+        if d_opt is .Some(d) { let _ = present_derived.insert(d.number) }
+        if l.to.role == READINGS && l.to.clocks > 0 {
+            let which: u64 = if d_opt is .Some(d) { d.number } else { SENT }
+            let _ = kept.insert((which, l.part, l.channel))
+        }
+    }
+    let sources: Vec<(u64, u32)> = src_set.items_view().to_vec()
+    let has_captured: bool = false
+    let calcs: Vec<Calculated> = []
+    let calc_idx: Map<u64, u64> = Map.new()
+    let shares: Map<(u64, u64), Share> = Map.new()
+    let own_receipts: Vec<Option<Receipt>> = []
+    let made_receipts: Vec<Map<u64, Receipt>> = []
+    for si in 0..sources.len() {
+        let (part, rec) = sources[si]
+        let p: view Part = parts[part]
         for c in 0..p.o.schemas.len() {
             let s: view Schema = p.o.schemas[c]
-            if s.recording != x.1 || s.counts_for().is_none() { continue }
-            let .Some(d) = s.derived() else { continue }
-            let at: u64 = place_of(mut out, d.number)
-            out[at].from = d.capture
-            out[at].rows += p.rows_in(c)
+            if s.recording != rec || s.role != READINGS || s.clocks == 0 || s.note(BEFORE).is_some() { continue }
+            let d_opt: Option<Derived> = s.derived()
+            let which: u64 = if d_opt is .Some(d) { d.number } else { SENT }
+            let ch_rows: u64 = p.rows_in(c)
+            if which == SENT && ch_rows > 0 { has_captured = true }
+            if d_opt is .Some(d) {
+                let at: u64 = calc_place(mut calcs, mut calc_idx, d.number)
+                calcs[at].from = d.capture
+                calcs[at].rows += ch_rows
+            }
+            if !p.by_channel[c].is_empty() {
+                let key: (u64, u64) = (si, which)
+                let sh: Share = shares.lookup(key) ?? Share { rows: 0, missing: false, moved: false }
+                sh.rows += ch_rows
+                if !kept.contains((which, part, c)) { sh.missing = true }
+                if cut is .Some(y) { if s.find_clock(y.0).is_some() { sh.moved = true } }
+                shares.insert(key, sh)
+            }
         }
-        for r in receipts_in(p.o.recordings[x.1.to_u64()].notes, MADE_NOTE) ?? [] { let _ = place_of(mut out, r.capture) }
+        let r_rec: view Recording = p.o.recordings[rec.to_u64()]
+        own_receipts.push(r_rec.receipt())
+        let made_map: Map<u64, Receipt> = Map.new()
+        let dup_made: Set<u64> = Set.new()
+        let parsed_made: Vec<Receipt> = receipts_in(r_rec.notes, MADE_NOTE) ?? []
+        for r in move parsed_made {
+            let num: u64 = r.capture
+            let _ = calc_place(mut calcs, mut calc_idx, num)
+            if dup_made.contains(num) { continue }
+            if made_map.contains(num) {
+                let _ = made_map.remove(num)
+                let _ = dup_made.insert(num)
+            } else {
+                made_map.insert(num, move r)
+            }
+        }
+        made_receipts.push(move made_map)
     }
-    for y in mut out {
-        let n: u64 = y.number
-        // Going by the marks, because a channel can stay without its clock.
-        let there: bool = lanes.any({ l => l.to.recording == who && l.to.note(BEFORE).is_none() && (if l.to.derived() is .Some(d) { d.number == n } else { false }) })
-        y.gone = !there && (y.rows > 0 || y.from.is_some())
-    }
-    out
-}
-
-fn place_of(mut all: Vec<Calculated>, number: u64) -> u64 {
-    for i in 0..all.len() { if all[i].number == number { return i } }
-    all.push(Calculated { number, from: .None, rows: 0, gone: false })
-    all.len() - 1
-}
-
-/// Which recordings of which files a new one is made of.
-fn sources_of(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> Set<(u64, u32)> {
-    let out: Set<(u64, u32)> = Set.new()
-    for l in lanes { if l.to.recording == who && l.to.role != DEFINITIONS { let _ = out.insert((l.part, parts[l.part].o.schemas[l.channel].recording)) } }
-    out
+    // Going by the marks, because a channel can stay without its clock.
+    for y in mut calcs { y.gone = !present_derived.contains(y.number) && (y.rows > 0 || y.from.is_some()) }
+    TogetherIndex { sources: move sources, has_captured, calcs: move calcs, shares: move shares, own_receipts: move own_receipts, made_receipts: move made_receipts }
 }
 
 /// The receipts behind a recording, each for what's left of its rows, and whether they all had everything once each
 /// to begin with. None if nothing vouches for some of the rows.
-fn receipts_of(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: Option<(str, Vec<(i64, i64)>)>) -> Option<(Vec<Receipt>, bool)> {
-    let from: Set<(u64, u32)> = sources_of(parts, lanes, who)
-    let kept: Set<(u64, u64)> = Set.new()
-    for l in lanes { if l.to.recording == who && l.to.counts_for() == .Some(which) { let _ = kept.insert((l.part, l.channel)) } }
+fn TogetherIndex.receipts_for(mut idx: TogetherIndex, which: u64, cut: Option<(str, Vec<(i64, i64)>)>) -> Option<(Vec<Receipt>, bool)> {
     let (some, empty): (Vec<Receipt>, Vec<Receipt>) = ([], [])
-    let entire = true
-    for x in from.items_view() {
-        let had: Share = parts[x.0].share_of(x.1, x.0, which, kept, cut)
-        let .Some(r) = parts[x.0].o.recordings[x.1.to_u64()].receipt_for(which) else {
+    let entire: bool = true
+    for si in 0..idx.sources.len() {
+        let had: Share = idx.shares.lookup((si, which)) ?? Share { rows: 0, missing: false, moved: false }
+        let got: Option<Receipt> = if which == SENT { idx.own_receipts[si].clone() } else { idx.made_receipts[si].remove(which) }
+        let .Some(r) = move got else {
             if had.rows > 0 { return .None }
             continue
         }
@@ -525,22 +580,20 @@ fn receipts_of(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: Op
     if some.is_empty() { .None } else { .Some((move some, entire)) }
 }
 
-/// What one file adds to a recording: how many rows it has itself, whether some of its channels were left out, and
-/// whether the cut goes through any of them.
-@derive(Copy)
-struct Share { rows: u64, missing: bool, moved: bool }
-
-/// `kept` are the channels that stay, by part and number.
-fn Part.share_of(p: Part, recording: u32, part: u64, which: u64, kept: Set<(u64, u64)>, cut: Option<(str, Vec<(i64, i64)>)>) -> Share {
-    let out: Share = Share { rows: 0, missing: false, moved: false }
-    for c in 0..p.o.schemas.len() {
-        let s: view Schema = p.o.schemas[c]
-        if s.recording != recording || s.counts_for() != .Some(which) || p.by_channel[c].is_empty() { continue }
-        out.rows += p.rows_in(c)
-        if !kept.contains((part, c)) { out.missing = true }
-        if cut is .Some(y) { if s.find_clock(y.0).is_some() { out.moved = true } }
+/// What the receipts for one kind of rows come to. `which` is a calculated channel's number, or `SENT`.
+fn TogetherIndex.one(mut idx: TogetherIndex, who: u32, which: u64, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) -> Standing {
+    let .Some((all, entire)) = idx.receipts_for(which, cut) else { return .Not(ALTERED) }
+    match tally(all) {
+        .Not(why) => .Not(why),
+        .Here(.None, _) => .Not(UNVERIFIED),
+        .Here(.Some(r), _) => {
+            if rows is .Some(n) { r.rows = n.of(who.to_u64(), which) }
+            // A cut that left nothing out isn't one.
+            if entire && all.len() == 1 && r.rows == r.of { r.spans = [ALL_TIME] }
+            if r.spans == [ALL_TIME] && r.rows < r.of { return .Not(ALTERED) }
+            .Here(.Some(r.clone()), [])
+        },
     }
-    out
 }
 
 fn Part.rows_in(p: Part, channel: u64) -> u64 {
@@ -571,22 +624,30 @@ pub fn capture_inputs(parts: Vec<Part>) -> Vec<u64> needs { std.os.Libc, Mem } f
     keep
 }
 
+/// Compare the bytes as stored. `long` counts the physical file, while
+/// Part.bytes uses logical addresses inside its optional front index.
 fn Part.same_capture_bytes(p: Part, other: Part) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if p.long != other.long || p.o.recordings != other.o.recordings { return false }
+    if !p.fd.on() && !other.fd.on() {
+        if p.long > p.data.len() || p.long > other.data.len() { fail Damaged { at: 0 } }
+        return p.data[0..p.long] == other.data[0..p.long]
+    }
+    let chunk: u64 = std.num.min(p.long, 1_048_576)
+    let buf_a: Vec<u8> = if p.fd.on() { Vec.zeroed_u8(chunk) } else { [] }
+    let buf_b: Vec<u8> = if other.fd.on() { Vec.zeroed_u8(chunk) } else { [] }
     let pos: u64 = 0
     while pos < p.long {
-        let n = std.num.min(p.long - pos, 1_048_576)
-        if p.capture_bytes(pos, n)? != other.capture_bytes(pos, n)? { return false }
+        let n: u64 = std.num.min(p.long - pos, chunk)
+        if p.fd.on() { p.fd.read(mut buf_a.slice_mut(0, n), pos)? }
+        else if pos > p.data.len() || n > p.data.len() - pos { fail Damaged { at: pos } }
+        if other.fd.on() { other.fd.read(mut buf_b.slice_mut(0, n), pos)? }
+        else if pos > other.data.len() || n > other.data.len() - pos { fail Damaged { at: pos } }
+        let sa: [u8] = if p.fd.on() { buf_a[0..n] } else { p.data[pos..pos + n] }
+        let sb: [u8] = if other.fd.on() { buf_b[0..n] } else { other.data[pos..pos + n] }
+        if sa != sb { return false }
         pos += n
     }
     true
-}
-
-/// Compare the bytes as stored. `long` counts the physical file, while
-/// Part.bytes uses logical addresses inside its optional front index.
-fn Part.capture_bytes(p: Part, pos: u64, n: u64) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    if p.fd.on() { return p.fd.fetch(pos, n)? }
-    p.bytes(pos, n)?
 }
 
 /// In order, with those that touch or overlap as one.

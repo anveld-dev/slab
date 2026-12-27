@@ -6,7 +6,7 @@ namespace slab
 /// Clears without a clock aren't at any moment. All of this is how `rules_read.blood` has it for a check, except that here
 /// the recording can be in several files.
 pub fn track_clears(parts: Vec<Part>, n: Name, clock: str, mut kit: Kit) -> Vec<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    if !parts.any({ p => p.clears }) { return [] }
+    if !parts.any({ p => p.has_clear(n.path, true) }) { return [] }
     let all: Vec<Rank> = []
     let at: Name = n.at(CLEAR)
     let own: bool = true
@@ -28,21 +28,110 @@ pub fn track_clears(parts: Vec<Part>, n: Name, clock: str, mut kit: Kit) -> Vec<
 
 /// The clears in a block. Above the field's own path only those that say yes.
 fn clears_in(parts: Vec<Part>, x: Place, own: bool, mut kit: Kit, mut out: Vec<Rank>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let cols: Vec<Column> = ranked(parts, x, mut kit)?
-    for i in 0..cols[0].len() { if !cols[0].is_null(i) && !cols[1].is_null(i) && (own || says_yes(cols[1], i)) { out.push(rank_in(cols, x, i)) } }
+    let g: Page = kit.open(parts, x.part, x.block)?
+    errdefer kit.shut_page(g)
+    let p: view Part = parts[x.part]
+    let s: view Schema = p.o.schema_of(x.block)
+    let need_col: bool = !own && (g.home > 0 || !all_yes(g.cols[x.column]))
+    let has: Vec<u8> = if own && kit.gaps(g, x.column) { p.reals(mut g, x.column, mut kit)? } else { [] }
+    let want: Vec<u64> = [x.clock]
+    if need_col { want.push(x.column) }
+    if s.ids { let c: u64 = s.clocks.to_u64(); want.push(c); want.push(c + 1) }
+    let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
+    let t_nulls: bool = l.bits[l.tops[0]].valid.from > 0
+    let id_col: u64 = if need_col { 2 } else { 1 }
+    let place: u64 = (x.part << 32) + x.block
+    for i in 0..p.o.blocks[x.block].rows.to_u64() {
+        if t_nulls && kit.at(l.bits[l.tops[0]].valid)[i] == 0 { continue }
+        if need_col { if !says_yes_in(kit, l, l.tops[1], i) { continue } }
+        else if has.len() > 0 && has[i] == 0 { continue }
+        out.push(Rank { t: kit.bit_u64(l, 0, i).to_i64(), hi: if s.ids { kit.bit_u64(l, id_col, i) } else { 0 }, lo: if s.ids { kit.bit_u64(l, id_col + 1, i) } else { 0 }, place, row: i })
+    }
+    kit.close(move g, move l)
 }
 
 /// Finds the clears that aren't after a value in this block, at the same moment. In one row, the value counts.
 fn values_after(parts: Vec<Part>, x: Place, clears: Vec<Rank>, mut kit: Kit, mut beaten: Vec<bool>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let first: u64 = clear_from(clears, x.lo)
     if first == clears.len() || clears[first].t > x.hi { return }
-    let cols: Vec<Column> = ranked(parts, x, mut kit)?
-    for i in 0..cols[0].len() {
-        if cols[0].is_null(i) || cols[1].is_null(i) { continue }
-        let t: i64 = cols[0].bits(i).to_i64()
-        let k: u64 = clear_from(clears, t)
-        if k < clears.len() && clears[k].t == t && !clears[k].after(rank_in(cols, x, i)) { beaten[k] = true }
+    let stop: u64 = first
+    let any_left: bool = false
+    while stop < clears.len() && clears[stop].t <= x.hi {
+        if !beaten[stop] { any_left = true }
+        stop += 1
     }
+    if !any_left { return }
+    let p: view Part = parts[x.part]
+    let s: view Schema = p.o.schema_of(x.block)
+    let rows: u64 = p.o.blocks[x.block].rows.to_u64()
+    let clks: u64 = s.clocks.to_u64()
+    let place: u64 = (x.part << 32) + x.block
+    let g: Page = kit.open(parts, x.part, x.block)?
+    errdefer kit.shut_page(g)
+    let tl: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+    errdefer kit.free(tl)
+    let t_nulls: bool = tl.bits[tl.tops[0]].valid.from > 0
+    let has_loaded: bool = false
+    let has: Vec<u8> = []
+    let ids: Option<Loaded> = .None
+    if kit.sorted(g, x.clock) && !t_nulls {
+        for k in first..stop {
+            if beaten[k] { continue }
+            let ct: i64 = clears[k].t
+            let lo: u64 = kit.lower_bit(tl, 0, ct)
+            if lo >= rows || kit.bit_u64(tl, 0, lo).to_i64() != ct { continue }
+            let hi: u64 = if ct == std.i64.MAX { rows } else { kit.lower_bit(tl, 0, ct + 1) }
+            if !has_loaded {
+                has_loaded = true
+                if kit.gaps(g, x.column) { has = p.reals(mut g, x.column, mut kit)? }
+            }
+            if !s.ids {
+                let r: u64 = hi
+                while r > lo {
+                    r -= 1
+                    if has.len() > 0 && has[r] == 0 { continue }
+                    if !clears[k].after(Rank { t: ct, hi: 0, lo: 0, place, row: r }) { beaten[k] = true }
+                    break
+                }
+                continue
+            }
+            let any_real: bool = false
+            for r in lo..hi { if has.len() == 0 || has[r] != 0 { any_real = true; break } }
+            if !any_real { continue }
+            if ids.is_none() { ids = .Some(p.pull(mut g, [clks, clks + 1], [], false, mut kit)?) }
+            if ids is .Some(id_l) {
+                for r in lo..hi {
+                    if has.len() > 0 && has[r] == 0 { continue }
+                    if !clears[k].after(Rank { t: ct, hi: kit.bit_u64(id_l, 0, r), lo: kit.bit_u64(id_l, 1, r), place, row: r }) { beaten[k] = true; break }
+                }
+            }
+        }
+    } else {
+        let min_t: i64 = clears[first].t
+        let max_t: i64 = clears[stop - 1].t
+        for r in 0..rows {
+            if t_nulls && kit.at(tl.bits[tl.tops[0]].valid)[r] == 0 { continue }
+            let t: i64 = kit.bit_u64(tl, 0, r).to_i64()
+            if t < min_t || t > max_t { continue }
+            let k: u64 = clear_from(clears, t)
+            if k >= stop || clears[k].t != t || beaten[k] { continue }
+            if !has_loaded {
+                has_loaded = true
+                if kit.gaps(g, x.column) { has = p.reals(mut g, x.column, mut kit)? }
+            }
+            if has.len() > 0 && has[r] == 0 { continue }
+            if s.ids {
+                if ids.is_none() { ids = .Some(p.pull(mut g, [clks, clks + 1], [], false, mut kit)?) }
+                if ids is .Some(id_l) {
+                    if !clears[k].after(Rank { t, hi: kit.bit_u64(id_l, 0, r), lo: kit.bit_u64(id_l, 1, r), place, row: r }) { beaten[k] = true }
+                }
+            } else {
+                if !clears[k].after(Rank { t, hi: 0, lo: 0, place, row: r }) { beaten[k] = true }
+            }
+        }
+    }
+    if ids is .Some(id_l) { kit.free(id_l) }
+    kit.close(move g, move tl)
 }
 
 fn Opened.schema_of(o: view Opened, block: u64) -> view Schema from { o } { o.schemas[o.blocks[block].channel.to_u64()] }
@@ -52,22 +141,4 @@ fn clear_from(all: Vec<Rank>, t: i64) -> u64 {
     let (a, b): (u64, u64) = (0, all.len())
     while a < b { let m: u64 = (a + b) / 2; if all[m].t < t { a = m + 1 } else { b = m } }
     a
-}
-
-/// A block's clock and the column that's asked for, and its row IDs if it has them.
-fn ranked(parts: Vec<Part>, x: Place, mut kit: Kit) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let k: Block = parts[x.part].o.blocks[x.block]
-    let s: view Schema = parts[x.part].o.schema_of(x.block)
-    let want: Vec<u64> = [x.clock, x.column]
-    if s.ids { want.push(s.clocks.to_u64()); want.push(s.clocks.to_u64() + 1) }
-    let g: Page = kit.open(parts, x.part, x.block)?
-    let l: Loaded = parts[x.part].pull(mut g, want, [], false, mut kit)?
-    let out: Vec<Column> = [l.rows_of(kit, l.tops[j], 0, k.rows.to_u64()) for j in 0..want.len()]
-    kit.close(move g, move l)
-    out
-}
-
-fn rank_in(cols: Vec<Column>, x: Place, i: u64) -> Rank {
-    let ids: bool = cols.len() > 2
-    Rank { t: cols[0].bits(i).to_i64(), hi: if ids { cols[2].bits(i) } else { 0 }, lo: if ids { cols[3].bits(i) } else { 0 }, place: (x.part << 32) + x.block, row: i }
 }

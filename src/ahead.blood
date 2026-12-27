@@ -21,9 +21,11 @@ fn ask_ahead(fd: slab.Source) -> u64 needs { std.os.Libc, slab.Mem } fails { std
     let size: u64 = fd.size()?
     let x: slab.Opening = slab.Opening.new(size)
     if size <= slab.FIRST { return 0 }
-    if slab.is_front(fd.fetch(0, std.num.min(size, slab.FIRST))?) { return 0 }
-    // The start, the end and the list.
-    while x.stage is .Start | .End | .List { x.step(fd.fetch(x.from, x.to - x.from)?, x.from)? }
+    let start: Vec<u8> = fd.fetch(0, slab.FILE_HEADER)?
+    if slab.is_front(start) { return 0 }
+    x.step(start, 0)?
+    // The end and the list.
+    while x.stage is .End | .List { x.step(fd.fetch(x.from, x.to - x.from)?, x.from)? }
     if x.stage != .Parts { return 0 }
     // The list hasn't been compared with anything yet, so nothing past the end or longer than a part can be.
     for p in x.parts { if p.0 < size { fd.soon(p.0, p.0 + std.num.min(p.1, std.num.min(size - p.0, MOST_AHEAD))) } }

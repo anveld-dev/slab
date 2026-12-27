@@ -23,8 +23,11 @@ fn Once.of(parts: Vec<slab.Part>, selected: Vec<u64>) -> Once needs { std.tasks.
     for l in lanes { if l.to.note(slab.UNORDERED) != parts[l.part].o.schemas[l.channel].note(slab.UNORDERED) { out.notes.insert((l.part, l.channel), l.to.notes.clone()) } }
     let gone: std.Map<u64, u64> = std.Map.new()
     for t in all {
-        let runs: Vec<(u64, u64)> = left.lookup(t.home) ?? []
-        if runs.is_empty() && left.contains(t.home) { continue }
+        let runs: Vec<(u64, u64)> = []
+        if left.remove(t.home) is .Some(r) {
+            if r.is_empty() { continue }
+            runs = move r
+        }
         let less: u64 = parts[t.part].o.blocks[t.block].rows.to_u64()
         for r in runs { less -= r.1 - r.0 }
         out.rows.insert(t.home, move runs)

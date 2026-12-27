@@ -141,14 +141,20 @@ fn once_each(parts: Vec<Part>, mut lanes: Vec<Lane>, kits: Kits, move all: Vec<T
     let out: Vec<Take> = []
     let i: u64 = 0
     for t in move all {
-        if left[i] is .Some(runs) { if !runs.is_empty() { t.runs = runs.clone(); out.push(move t) } } else { out.push(move t) }
+        let kept_runs: Option<Vec<(u64, u64)>> = std.mem.replace(mut left[i], .None)
+        if move kept_runs is .Some(runs) { if !runs.is_empty() { t.runs = move runs; out.push(move t) } } else { out.push(move t) }
         i += 1
     }
     if clock == "" { out } else { doubt_carried(parts, lanes, kits, kin, clock, move out)? }
 }
 
 fn Take.runs_in(t: Take, parts: Vec<Part>) -> Vec<(u64, u64)> { if t.runs.is_empty() { [(0, parts[t.part].o.blocks[t.block].rows.to_u64())] } else { t.runs.clone() } }
-fn Take.size(t: Take, parts: Vec<Part>) -> u64 { let n: u64 = 0; for r in t.runs_in(parts) { n += r.1 - r.0 }; n }
+fn Take.size(t: Take, parts: Vec<Part>) -> u64 {
+    if t.runs.is_empty() { return parts[t.part].o.blocks[t.block].rows.to_u64() }
+    let n: u64 = 0
+    for r in t.runs { n += r.1 - r.0 }
+    n
+}
 
 /// How many rows there are together.
 fn rows_of_all(all: Vec<Take>, parts: Vec<Part>) -> u64 { let n: u64 = 0; for t in all { n += t.size(parts) }; n }
@@ -234,7 +240,7 @@ fn Family.only_shared(mut f: Family, kin: Kin) {
     }
     let (any, loose, said, old): (Ends, Ends, Ends, Ends) = (Ends.of(f, kin, every), Ends.of(f, kin, loose), Ends.of(f, kin, said), Ends.of(f, kin, old))
     let shelves: Map<u64, Ends> = Map.new()
-    for e in groups.entries() { shelves.insert(e.0, Ends.of(f, kin, e.1)) }
+    for e in move groups.into_entries() { let (k, v) = move e; shelves.insert(k, Ends.of(f, kin, v)) }
     let all: Vec<Look> = std.mem.take(mut f.looks)
     for l in move all {
         let s: view Strand = f.strands[l.strand]
@@ -266,7 +272,11 @@ fn match_rows(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec
         let (now, looks, starts): (Vec<Chunk>, Vec<(u64, u64)>, Vec<u64>) = (todo.slice(from, to), [], [])
         for c in 0..now.len() { starts.push(looks.len()); for i in now[c].looks { looks.push((c, i)) } }
         let near: Vec<Vec<Vec<i64>>> = [if c.alone { marks[c.family].near(c.group) } else { [] } for c in now]
-        let read: Vec<Vec<u64>> = [x.0.clone() for x in look_at(parts, lanes, kits, kin, all, some, [(now[x.0].family, x.1, x.0) for x in looks], near)?]
+        let read: Vec<Vec<u64>> = []
+        for x in move look_at(parts, lanes, kits, kin, all, some, [(now[x.0].family, x.1, x.0) for x in looks], near)? {
+            let (r, _) = move x
+            read.push(move r)
+        }
         let order: Vec<u64> = [c for c in 0..now.len()]
         let done: Vec<Sorted> = std.tasks.par_map_dynamic(order, 1) { c => some[now[c].family].compare(parts, kin, all, marks[now[c].family], now[c], read, starts[c]) }
         let c: u64 = 0
@@ -287,27 +297,27 @@ fn match_rows(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec
 struct Marked { rows: Set<u64>, times: Map<u64, Vec<i64>> }
 
 fn Marked.of(f: Family) -> Marked {
-    let out: Marked = Marked { rows: Set.new(), times: Map.new() }
+    let rows: Set<u64> = Set.new()
+    let raw: Map<u64, Vec<i64>> = Map.new()
     for i in f.marks {
         let s: view Strand = f.strands[f.looks[i].strand]
-        for r in f.looks[i].rows { let _ = out.rows.insert(r) }
+        for r in f.looks[i].rows { let _ = rows.insert(r) }
         let keys: Vec<u64> = if s.loose { [ANYONE] } else { [s.group, OLDER] }
         for key in keys {
-            let mine: Vec<i64> = out.times.remove(key) ?? []
+            let mine: Vec<i64> = raw.remove(key) ?? []
             for t in f.looks[i].times { mine.push(t) }
-            out.times.insert(key, move mine)
+            raw.insert(key, move mine)
         }
     }
     let sorted: Map<u64, Vec<i64>> = Map.new()
-    for e in out.times.entries() {
-        let mine: Vec<i64> = e.1.clone()
+    for e in move raw.into_entries() {
+        let (k, mine) = move e
         mine.sort()
         let once: Vec<i64> = []
         for t in mine { if once.is_empty() || once[once.len() - 1] != t { once.push(t) } }
-        sorted.insert(e.0, move once)
+        sorted.insert(k, move once)
     }
-    out.times = move sorted
-    out
+    Marked { rows: move rows, times: move sorted }
 }
 
 /// The times that matter to unmarked rows of a group. Which of them aren't its own only shows once rows are compared.
@@ -369,7 +379,7 @@ fn settle_blocks(parts: Vec<Part>, kin: Kin, all: Vec<Take>, some: Vec<Family>, 
             mine.push(i)
             by.insert(s.group, move mine)
         }
-        for e in by.entries() { todo.push(some[f].chunk(parts, all, f, e.0, e.1, true)) }
+        for e in move by.into_entries() { let (k, v) = move e; todo.push(some[f].chunk(parts, all, f, k, v, true)) }
     }
     todo
 }
@@ -413,7 +423,8 @@ fn Family.could_match(f: Family, parts: Vec<Part>, kin: Kin, all: Vec<Take>, som
         by.insert(f.holder(kin, i), (was.0 + 1, was.1 + t.size(parts)))
     }
     let want: (u64, u64) = by.lookup(f.holder(kin, some[0])) ?? (0, 0)
-    !by.entries().any({ e => e.1 != want })
+    for k in by.keys_view() { if by.lookup(k) != .Some(want) { return false } }
+    true
 }
 
 /// If they are, only those of one file stay. `sums` has a number for each of them.
@@ -427,9 +438,13 @@ fn Family.settle(f: Family, kin: Kin, all: Vec<Take>, some: Vec<u64>, sums: Vec<
         by.insert(who, move mine)
         if kin.seats[who] < kin.seats[best] { best = who }
     }
-    let want: Vec<u64> = by.lookup(best) ?? []
+    let want: Vec<u64> = by.remove(best) ?? []
     want.sort()
-    for e in by.entries() { let mine: Vec<u64> = e.1.clone(); mine.sort(); if mine != want { return false } }
+    for e in move by.into_entries() {
+        let (_, mine) = move e
+        mine.sort()
+        if mine != want { return false }
+    }
     for i in some { if f.holder(kin, i) != best { left[f.looks[i].take] = .Some([]) } }
     true
 }
@@ -546,21 +561,38 @@ fn Column.spell(c: Column, a: u64, b: u64, mut out: Vec<u8>) {
 
 /// A number for everything in each block, from its check values.
 fn sums_of(parts: Vec<Part>, some: Vec<(u64, u64)>) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    if some.is_empty() { return [] }
     let jobs: Vec<Vec<u64>> = neighbours(parts, some)
-    as_asked(got_all(std.tasks.par_map_dynamic(jobs, 1) { j => sums_or(parts, some, j) })?, jobs, some.len())
+    let shelves: Shelves = Shelves.new()
+    defer Shelves.done(move shelves)
+    as_asked(got_all(std.tasks.par_map_dynamic(jobs, 1) { j => sums_or(parts, some, shelves, j) })?, jobs, some.len())
 }
 
-fn sums_or(parts: Vec<Part>, some: Vec<(u64, u64)>, job: Vec<u64>) -> Tried<Vec<u64>> needs { std.os.Libc, Mem } {
-    let shelf: Shelf = Shelf.new()
-    let out: Vec<u64> = []
+fn sums_or(parts: Vec<Part>, some: Vec<(u64, u64)>, shelves: Shelves, job: Vec<u64>) -> Tried<Vec<u64>> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = shelves.take()
+    let raw: Vec<u8> = []
+    let out: Vec<u64> = Vec.with_capacity<u64>(job.len())
     try {
         for i in job {
-            let x: Slim = parts[some[i].0].slim(parts[some[i].0].o.blocks[some[i].1], [], mut shelf)?
+            let p: view Part = parts[some[i].0]
+            let k: Block = p.o.blocks[some[i].1]
+            let need: u64 = HEADER + k.dir.to_u64()
+            if p.fd.far { p.ensure(k.at, k.at + need)? }
+            if raw.len() < need { raw.resize_u8(need, 0) }
+            p.read_into(mut shelf, mut raw.slice_mut(0, need), k.at)?
+            let .Some(h) = head(raw[0..need], k.at, p.o.id) else { fail Damaged { at: k.at } }
+            if h.kind != DATA || h.seq != k.seq || h.dir != k.dir.to_u64() || h.body != k.body.to_u64() { fail Damaged { at: k.at } }
+            let .Some(d) = dir_at(raw[0..need], 0, h) else { fail Damaged { at: k.at } }
+            if d.len < 4 { fail Damaged { at: k.at } }
             // The first four bytes are the channel's number.
-            out.push(sum(x.dir[4..x.dir.len()]))
+            out.push(sum(d[4..d.len]))
         }
-        .Yes(move out)
-    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+    } catch {
+        std.os.Errno { code } => { shelves.give(move shelf); return .Failed(code) },
+        Damaged { at } => { shelves.give(move shelf); return .Bad(at) },
+    }
+    shelves.give(move shelf)
+    .Yes(move out)
 }
 
 /// How often a row is in one of the files so far, at most, and in the one that's being looked at. `turn` is which that is.
@@ -598,9 +630,10 @@ fn Family.compare(f: Family, parts: Vec<Part>, kin: Kin, all: Vec<Take>, marks: 
         for r in all[l.take].runs_in(parts) { for row in r.0..r.1 { if seen_again(mut tally, rows[i], who) { less = true } else { add_row(mut left, row) }; i += 1 } }
         if less { out.left[n] = .Some(move left) }
     }
-    for e in mine.entries() {
-        out.seen.push((c.group, e.0.1, e.1)); out.seen.push((ANYONE, e.0.1, e.1))
-        if older.contains(e.0.0) { out.seen.push((OLDER, e.0.1, e.1)) }
+    for e in move mine.into_entries() {
+        let (k, v) = move e
+        out.seen.push((c.group, k.1, v)); out.seen.push((ANYONE, k.1, v))
+        if older.contains(k.0) { out.seen.push((OLDER, k.1, v)) }
     }
     out
 }

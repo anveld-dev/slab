@@ -201,7 +201,11 @@ pub fn file_gap(parts: Vec<Part>) -> Option<str> needs { std.os.Libc, Mem } {
 pub fn known_loss(parts: Vec<Part>, n: Name) -> str needs { std.os.Libc, Mem } {
     // What was left out of a whole file is noted on the recordings it's from. Of anything else there's no telling.
     for p in parts { if p.o.is_hurt(p.known_lost) || !p.intact_end() { return "Some of a file is damaged or lost. Check it with slab check." } }
-    for r in everything_in(parts).0 { if r.is_layout == n.is_layout && r.app == n.app && r.name == n.recording && r.loss() != "" { return r.loss() } }
+    for r in everything_in(parts).0 {
+        if r.is_layout != n.is_layout || r.app != n.app || r.name != n.recording { continue }
+        let loss: str = r.loss()
+        if loss != "" { return loss }
+    }
     ""
 }
 
@@ -215,8 +219,8 @@ pub fn coverage_of(parts: Vec<Part>, names: Vec<Recording>, app: str, recording:
     if gap is .Some(why) { if notes.is_empty() || !parts.any({ p => !p.o.clean }) { notes.push(why.clone()) } }
     for r in names {
         if r.is_layout || r.app != app || r.name != recording { continue }
-        if r.loss() != "" { complete = false }
-        let note = r.caution()
+        let loss: str = r.loss()
+        let note: str = if loss != "" { complete = false; move loss } else if r.delivery() == "assumed" { ASSUMPTION } else { "" }
         if note != "" && !notes.contains(note) { notes.push(move note) }
     }
     complete

@@ -11,13 +11,31 @@ priv const LONE: u64 = std.u64.MAX
 /// value. Then all of the row counts.
 fn way_inside(f: Field, item: str) -> Option<Vec<u64>> {
     let out: Vec<u64> = []
-    if go_inside(f, item.split("."), 0, mut out) { .Some(move out) } else { .None }
+    let parts: Vec<str> = item.split(".")
+    if go_inside(f, parts, 0, mut out) { .Some(move out) } else { .None }
 }
 
-priv fn go_inside(f: Field, names: Vec<str>, at: u64, mut out: Vec<u64>) -> bool {
+/// Matches `name` (which may contain dots) against `names[at..]`, returning how many parts matched.
+priv fn match_name(name: str, names: [str], at: u64) -> Option<u64> {
+    let pos: u64 = 0
+    let k: u64 = 0
+    loop {
+        if at + k >= names.len { return .None }
+        let plen: u64 = names[at + k].len()
+        if pos + plen > name.len() { return .None }
+        for j in 0..plen { if name.byte(pos + j) != names[at + k].byte(j) { return .None } }
+        pos += plen
+        k += 1
+        if pos == name.len() { return .Some(k) }
+        if name.byte(pos) != '.' { return .None }
+        pos += 1
+    }
+}
+
+priv fn go_inside(f: Field, names: [str], at: u64, mut out: Vec<u64>) -> bool {
     if f.kind is .List | .Fixed {
         if f.kids.is_empty() { return false }
-        let n: Option<u64> = if at < names.len() { try std.num.parse_u64(names[at]) } else { .None }
+        let n: Option<u64> = if at < names.len { try std.num.parse_u64(names[at]) } else { .None }
         out.push(n ?? LONE)
         return go_inside(f.kids[0], names, if n.is_some() { at + 1 } else { at }, mut out)
     }
@@ -25,16 +43,15 @@ priv fn go_inside(f: Field, names: Vec<str>, at: u64, mut out: Vec<u64>) -> bool
         let hit: Option<(u64, u64)> = .None
         for i in 0..f.kids.len() {
             // A name can have dots in it.
-            let own: Vec<str> = f.kids[i].name.split(".")
-            if own.len() > names.len() - at || names.slice(at, at + own.len()) != own { continue }
+            let .Some(used) = match_name(f.kids[i].name, names, at) else { continue }
             if hit.is_some() { return false }
-            hit = .Some((i, own.len()))
+            hit = .Some((i, used))
         }
         let .Some((i, n)) = hit else { return false }
         out.push(i)
         return go_inside(f.kids[i], names, at + n, mut out)
     }
-    at == names.len() && !(f.kind is .Union)
+    at == names.len && !(f.kind is .Union)
 }
 
 /// What a row says at the end of a way, as `spell_listed` has it. False if it says nothing there. All of it if there are several values

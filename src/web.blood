@@ -42,7 +42,7 @@ struct Piece { a: u64, b: u64, at: u64, mem: Berth, line: u64, tries: u32, mark:
 /// The file is at `at`, and `to` is where that is on the network. We were given `first`, which may only have sent
 /// us there. `turn` counts how often that changed. `known` is where every server on the way was found, and
 /// `moved` where the last one sent us while opening. `others` is whether there's another place to try.
-pub struct Web { at: Address, to: std.sys.SocketAddr, first: Address, turn: u64, known: Vec<(str, u16, std.sys.SocketAddr)>, moved: str, others: bool, trust: Vec<Trust>, size: u64, tag: str, lines: Vec<Line>, pieces: Vec<Piece>, have: Vec<(u64, u64)>, stay: u64, mem: Space, looked: u64, patience: i32 }
+pub struct Web { at: Address, to: std.sys.SocketAddr, first: Address, turn: u64, known: Vec<(str, u16, std.sys.SocketAddr)>, moved: str, others: bool, trust: Vec<Trust>, size: u64, tag: str, lines: Vec<Line>, pieces: Vec<Piece>, next_piece: u64, have: Vec<(u64, u64)>, stay: u64, mem: Space, looked: u64, patience: i32 }
 
 /// Joins ranges that touch, in order.
 fn joined(move v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
@@ -60,25 +60,30 @@ fn joined(move v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 /// Closes the smallest gaps until every range can be asked for at once, unless that wastes too much.
 /// Then they still end up in full rounds.
 fn bridged(move v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    while v.len() > LINES {
-        let extra: u64 = v.len() - (v.len() - 1) / LINES * LINES
-        let gaps: Vec<(u64, u64)> = []
-        for i in 0..v.len() - 1 { gaps.push((v[i + 1].0 - v[i].1, i)) }
-        gaps.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let len: u64 = v.len()
+    if len <= LINES { return v }
+    let gaps: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(len - 1)
+    for i in 0..len - 1 { gaps.push((v[i + 1].0 - v[i].1, i)) }
+    gaps.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let pos: u64 = 0
+    while len > LINES {
+        let extra: u64 = len - (len - 1) / LINES * LINES
         let cost: u64 = 0
-        let close: Vec<bool> = []
-        for _ in 0..v.len() { close.push(false) }
-        for i in 0..extra { cost += gaps[i].0; close[gaps[i].1] = true }
+        for i in pos..pos + extra { cost += gaps[i].0 }
         if cost > WASTE { break }
-        let out: Vec<(u64, u64)> = []
-        for i in 0..v.len() {
-            let n: u64 = out.len()
-            if i > 0 { if close[i - 1] { out[n - 1].1 = v[i].1; continue } }
-            out.push(v[i])
-        }
-        v = move out
+        pos += extra
+        len -= extra
     }
-    v
+    if pos == 0 { return v }
+    let close: Vec<bool> = Vec.filled(v.len() - 1, false)
+    for i in 0..pos { close[gaps[i].1] = true }
+    let out: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(len)
+    for i in 0..v.len() {
+        let n: u64 = out.len()
+        if i > 0 && close[i - 1] { out[n - 1].1 = v[i].1; continue }
+        out.push(v[i])
+    }
+    out
 }
 
 /// Splits long ranges while there are connections to spare. The parts all arrive together, so the first
@@ -143,7 +148,7 @@ fn read_reply(text: str) -> Option<Reply> {
 }
 
 fn Web.new(at: Address, move trust: Vec<Trust>, patience: i32) -> Web {
-    let w: Web = Web { at: at.clone(), to: std.sys.SocketAddr.localhost(0), first: at.clone(), turn: 0, known: [], moved: "", others: false, trust, size: 0, tag: "", lines: [], pieces: [], have: [], stay: 0, mem: Space { all: [] }, looked: 0, patience }
+    let w: Web = Web { at: at.clone(), to: std.sys.SocketAddr.localhost(0), first: at.clone(), turn: 0, known: [], moved: "", others: false, trust, size: 0, tag: "", lines: [], pieces: [], next_piece: 0, have: [], stay: 0, mem: Space { all: [] }, looked: 0, patience }
     for _ in 0..LINES { w.lines.push(Line.new()) }
     w
 }
@@ -212,13 +217,14 @@ fn Web.ask(mut w: Web, want: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails {
 
 /// Gives every connection with nothing to do the next piece.
 fn Web.start(mut w: Web) needs { std.os.Libc } fails { std.os.Errno } {
-    let next: u64 = 0
     for i in 0..LINES {
         if w.lines[i].doing != .Nothing { continue }
-        while next < w.pieces.len() && (w.pieces[next].line > 0 || w.pieces[next].at == w.pieces[next].b) { next += 1 }
-        if next == w.pieces.len() { return }
-        w.pieces[next].line = i + 1
-        w.lines[i].piece = next
+        while w.next_piece < w.pieces.len() && (w.pieces[w.next_piece].line > 0 || w.pieces[w.next_piece].at == w.pieces[w.next_piece].b) { w.next_piece += 1 }
+        if w.next_piece == w.pieces.len() { return }
+        let p: u64 = w.next_piece
+        w.pieces[p].line = i + 1
+        w.lines[i].piece = p
+        w.next_piece = p + 1
         w.dial(i)?
     }
 }
@@ -363,7 +369,9 @@ fn Web.turned_away(mut w: Web, i: u64, r: Reply) needs { std.os.Libc } fails { s
     let why: i32 = if sent_on { std.os.ELOOP } else if r.status == 401 || r.status == 403 { std.os.EACCES } else if r.status == 404 || r.status == 410 { std.os.ENOENT } else if r.status == 200 { NO_PARTS } else { std.os.EPROTO }
     if w.size == 0 && sent_on {
         w.moved = r.to.clone()
-        w.pieces[w.lines[i].piece].line = 0
+        let p: u64 = w.lines[i].piece
+        w.pieces[p].line = 0
+        if p < w.next_piece { w.next_piece = p }
         w.lines[i].hang_up()
         return
     }
@@ -406,6 +414,7 @@ fn Web.forget(mut w: Web) needs { std.os.Libc } {
     if w.pieces.len() == w.stay { return }
     for i in 0..LINES { if w.lines[i].doing != .Nothing { w.lines[i].hang_up() } }
     while w.pieces.len() > w.stay { if (try w.pieces.pop()) is .Ok(p) { w.mem.give(p.mem) } }
+    w.next_piece = w.stay
     w.have.clear()
     for p in w.pieces { w.have.push((p.a, p.b)) }
     w.have = joined(std.mem.take(mut w.have))
@@ -557,6 +566,7 @@ fn Web.find(mut w: Web) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys
             if !(why == std.os.EHOSTUNREACH || why == std.os.ENETUNREACH || why == std.os.ECONNREFUSED || why == std.os.ETIMEDOUT || why == std.os.ECONNRESET) { break }
             for j in 0..LINES { w.lines[j].hang_up() }
             for j in 0..w.pieces.len() { w.pieces[j].line = 0; w.pieces[j].tries = 0 }
+            w.next_piece = 0
         }
         if !answered { fail std.os.Errno { code: why } }
         if w.moved == "" { return }

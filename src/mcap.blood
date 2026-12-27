@@ -41,7 +41,7 @@ pub struct Imported { pub messages: u64, pub bytes: u64, pub fixes: u64, pub fix
     /// The check value for the whole file, if there is one, says some of it is wrong. Which part, it can't say.
     pub doubtful: bool }
 
-struct Reading { known: Vec<Known>, topics: Vec<Topic>, slots: Vec<u32>, recording: u32, others: Vec<(slab.Recording, u32)>, extras: [Option<u32>; 2], noted: [Vec<(str, str)>; 2], bad: u64, jobs: Vec<Job>, left: Vec<u8>, spare: Vec<u8>,
+struct Reading { known: Vec<Known>, topics: Vec<Topic>, slots: Vec<u32>, by_path: std.Map<(u32, str), Vec<u64>>, clears: Vec<u64>, recording: u32, others: Vec<(slab.Recording, u32)>, extras: [Option<u32>; 2], noted: [Vec<(str, str)>; 2], bad: u64, jobs: Vec<Job>, left: Vec<u8>, spare: Vec<u8>,
     /// There are no more records, and whether that's because the file properly ended.
     over: bool, ended: bool, doubtful: bool }
 
@@ -214,13 +214,17 @@ fn scan(f: [u8], last: bool, round: u64, sum: u32) -> Round needs { std.tasks.Ta
     }
     x.used = at
     if !x.over { x.sum = std.hash.crc32_from(sum, f[0..at]) }
-    x.chunks = std.tasks.par_map_dynamic(packs, 1) { p => unpack(f, p.0, p.1) }
+    if !packs.is_empty() {
+        let pool: slab.Pool<std.compress.zstd.DecompressScratch> = slab.Pool.new<std.compress.zstd.DecompressScratch>()
+        defer slab.Pool.done(move pool)
+        x.chunks = std.tasks.par_map_dynamic(packs, 1) { p => unpack(f, p.0, p.1, pool) }
+    }
     x
 }
 
 fn Reading.new(name: str, mut w: slab.Writer) -> Reading fails { slab.Refused } {
     let n: u32 = w.record(slab.Recording { app: "mcap", name: name.clone(), is_layout: false, notes: [] }, .None)?
-    Reading { known: [], topics: [], slots: Vec.filled(65536, 0u32), recording: n, others: [], extras: [.None, .None], noted: [[], []], bad: 0, jobs: [], left: [], spare: [], over: false, ended: false, doubtful: false }
+    Reading { known: [], topics: [], slots: Vec.filled(65536, 0u32), by_path: std.Map.new(), clears: [], recording: n, others: [], extras: [.None, .None], noted: [[], []], bad: 0, jobs: [], left: [], spare: [], over: false, ended: false, doubtful: false }
 }
 
 /// Does the records that were found in `f`, and builds every block that's ready.
@@ -265,7 +269,7 @@ fn Reading.settle(mut r: Reading, k: u64) {
     if r.topics[k].waiting.len() == 0 { return }
     r.jobs.push(Job { topic: k, spots: std.mem.take(mut r.topics[k].waiting), bytes: r.topics[k].bytes, cols: [] })
     r.topics[k].bytes = 0
-    if !r.topics[k].kin.is_empty() { r.topics[k].times = std.Set.new() }
+    if !r.topics[k].kin.is_empty() && r.topics[k].times.len() > 0 { r.topics[k].times = std.Set.new() }
 }
 
 /// Builds and packs every block that's ready, on every core, then adds them in order.
@@ -287,16 +291,18 @@ fn Reading.build(mut r: Reading, f: [u8], chunks: Vec<Chunk>, mut w: slab.Writer
     let p: slab.Turns = w.turns(channels)
     // The biggest first, so that there isn't one left to wait for at the end. They're still added in order.
     p.lines.sort_by { a, b => size_of(jobs, b).cmp(size_of(jobs, a)) }
-    let made: Vec<Vec<slab.Made<Count>>> = std.tasks.par_map_dynamic(p.lines, 1) { l => make_line(r.topics[jobs[l[0]].topic].m, w, jobs, p, l, f, r.left, chunks) }
+    let pool: slab.Scratches = slab.Scratches.new()
+    defer slab.Scratches.done(move pool)
+    let made: Vec<Vec<slab.Made<Count>>> = std.tasks.par_map_dynamic(p.lines, 1) { l => make_line(r.topics[jobs[l[0]].topic].m, w, jobs, p, l, f, r.left, chunks, pool) }
     let done: Vec<Count> = w.place_all(p, move made)?
     for k in 0..jobs.len() { r.topics[jobs[k].topic].m.tally(if jobs[k].cols.len() > 0 { jobs[k].cols[0].len() } else { jobs[k].spots.len() }, done[k].fixes, done[k].fix_bytes, done[k].kept) }
 }
 
 fn size_of(jobs: Vec<Job>, l: Vec<u64>) -> u64 { let n: u64 = 0; for i in l { n += jobs[i].bytes }; n }
 
-fn make_line(like: slab.Messages, w: slab.Writer, jobs: Vec<Job>, p: slab.Turns, l: Vec<u64>, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> Vec<slab.Made<Count>> needs { std.tasks.Tasks } {
-    let out: Vec<slab.Made<Count>> = [make(like, w, jobs[l[0]], p.start(l[0]), f, left, chunks)]
-    let rest: Vec<slab.Made<Count>> = std.tasks.par_map_dynamic(l.slice(1, l.len()), 1) { i => make(like, w, jobs[i], p.after(i, out[0]), f, left, chunks) }
+fn make_line(like: slab.Messages, w: slab.Writer, jobs: Vec<Job>, p: slab.Turns, l: Vec<u64>, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>, pool: slab.Scratches) -> Vec<slab.Made<Count>> needs { std.tasks.Tasks } {
+    let out: Vec<slab.Made<Count>> = [make(like, w, jobs[l[0]], p.start(l[0]), f, left, chunks, pool)]
+    let rest: Vec<slab.Made<Count>> = std.tasks.par_map_dynamic(l.view_of()[1..l.len()], 1) { i => make(like, w, jobs[i], p.after(i, out[0]), f, left, chunks, pool) }
     for m in move rest { out.push(move m) }
     out
 }
@@ -315,29 +321,56 @@ fn rows_of(t: Topic, j: Job, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> (Vec
     (move cols, bad)
 }
 
-fn make(like: slab.Messages, w: slab.Writer, j: Job, start: slab.Start, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> slab.Made<Count> {
+fn make(like: slab.Messages, w: slab.Writer, j: Job, start: slab.Start, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>, pool: slab.Scratches) -> slab.Made<Count> {
     if j.cols.len() > 0 {
         let .Some(c) = like.channel else { return .No("a channel that isn't described yet") }
-        return try { .Yes(w.pack(c, j.cols, start)?, Count { fixes: 0, fix_bytes: 0, kept: 0 }) } catch { slab.Refused { why } => .No(why) }
+        let sc: slab.PackScratch = pool.take()
+        let out: slab.Made<Count> = try { .Yes(w.pack_with(c, j.cols, start, mut sc)?, Count { fixes: 0, fix_bytes: 0, kept: 0 }) } catch { slab.Refused { why } => .No(why) }
+        pool.give(move sc)
+        return out
     }
     let m: slab.Messages = like.another()
     for s in j.spots { m.push(s.logged, s.published, s.sequence, buffer(f, left, chunks, s.buffer)[s.at..s.at + s.len]) }
-    try { .Yes(m.pack(w, start)?, Count { fixes: m.fixes, fix_bytes: m.fix_bytes, kept: m.kept }) } catch { slab.Refused { why } => .No(why) }
+    let sc: slab.PackScratch = pool.take()
+    let out: slab.Made<Count> = try { .Yes(m.pack_with(w, start, mut sc)?, Count { fixes: m.fixes, fix_bytes: m.fix_bytes, kept: m.kept }) } catch { slab.Refused { why } => .No(why) }
+    pool.give(move sc)
+    out
 }
 
 /// Copies messages that are still waiting, before the round's buffers go.
+/// Spots already in `r.left` stay in place; `r.left` is compacted only when dead bytes grow large.
 fn Reading.keep(mut r: Reading, f: [u8], chunks: Vec<Chunk>) {
-    let kept: Vec<u8> = std.mem.take(mut r.spare)
-    kept.clear()
+    let live: u64 = 0
+    for k in 0..r.topics.len() { live += r.topics[k].bytes }
+    if live == 0 { r.left.clear(); return }
+    if r.left.len() > 2 * live + 4_194_304 {
+        let kept: Vec<u8> = std.mem.take(mut r.spare)
+        kept.clear()
+        kept.reserve(live)
+        for k in 0..r.topics.len() {
+            for i in 0..r.topics[k].waiting.len() {
+                let s: Spot = r.topics[k].waiting[i]
+                r.topics[k].waiting[i].buffer = LEFT
+                r.topics[k].waiting[i].at = kept.len()
+                kept.push_bytes(buffer(f, r.left, chunks, s.buffer)[s.at..s.at + s.len])
+            }
+        }
+        r.spare = std.mem.replace(mut r.left, move kept)
+        return
+    }
     for k in 0..r.topics.len() {
-        for i in 0..r.topics[k].waiting.len() {
+        let n: u64 = r.topics[k].waiting.len()
+        if n == 0 || r.topics[k].waiting[n - 1].buffer == LEFT { continue }
+        let from: u64 = n
+        while from > 0 && r.topics[k].waiting[from - 1].buffer != LEFT { from -= 1 }
+        for i in from..n {
             let s: Spot = r.topics[k].waiting[i]
             r.topics[k].waiting[i].buffer = LEFT
-            r.topics[k].waiting[i].at = kept.len()
-            kept.push_bytes(buffer(f, r.left, chunks, s.buffer)[s.at..s.at + s.len])
+            r.topics[k].waiting[i].at = r.left.len()
+            let src: [u8] = if s.buffer == FILE { f } else { match chunks[(s.buffer - CHUNKS).to_u64()] { .Out(b) => b[0..b.len()], _ => f[0..0] } }
+            r.left.push_bytes(src[s.at..s.at + s.len])
         }
     }
-    r.spare = std.mem.replace(mut r.left, move kept)
 }
 
 /// What kind of record comes next and where it starts. `at` moves to its end.
@@ -348,9 +381,9 @@ fn record_at(b: [u8], mut at: u64) -> (u8, u64) fails { slab.Damaged } {
 }
 
 /// Unpacks the chunk at `a..b`.
-fn unpack(f: [u8], a: u64, b: u64) -> Chunk { try { unpack_or(f, a, b)? } catch { slab.Damaged { .. } => .Bad, slab.Refused { why } => .No(why) } }
+fn unpack(f: [u8], a: u64, b: u64, pool: slab.Pool<std.compress.zstd.DecompressScratch>) -> Chunk { try { unpack_or(f, a, b, pool)? } catch { slab.Damaged { .. } => .Bad, slab.Refused { why } => .No(why) } }
 
-fn unpack_or(f: [u8], a: u64, b: u64) -> Chunk fails { slab.Damaged, slab.Refused } {
+fn unpack_or(f: [u8], a: u64, b: u64, pool: slab.Pool<std.compress.zstd.DecompressScratch>) -> Chunk fails { slab.Damaged, slab.Refused } {
     let x: [u8] = f[a..b]
     let i: u64 = 0
     let _ = need(x, mut i, 16)?
@@ -361,9 +394,16 @@ fn unpack_or(f: [u8], a: u64, b: u64) -> Chunk fails { slab.Damaged, slab.Refuse
     let k: u64 = need(x, mut i, n)?
     if full > 2_000_000_000 { fail slab.Damaged { at: k } }
     let raw: Vec<u8> = []
-    if how == "zstd" { raw = std.compress.zstd.decompress(x[k..k + n], full) catch { _ => { fail slab.Damaged { at: k } } } }
-    else if how == "lz4" { unframe(x[k..k + n], full, mut raw)? }
-    else if how != "" { fail slab.Refused { why: "a kind of packing we don't know" } }
+    if how == "zstd" {
+        let sc: std.compress.zstd.DecompressScratch = pool.pop() ?? std.compress.zstd.DecompressScratch.new()
+        let ok: bool = try { let _ = std.compress.zstd.decompress_with_scratch_into(x[k..k + n], full, mut sc, mut raw)?; true } catch { _ => false }
+        pool.push(move sc)
+        if !ok { fail slab.Damaged { at: k } }
+    } else if how == "lz4" {
+        let cap: u64 = std.num.min(full, std.num.max(std.num.min(n, full) * 8, 65_536))
+        raw = Vec.with_capacity<u8>(cap)
+        unframe(x[k..k + n], full, mut raw)?
+    } else if how != "" { fail slab.Refused { why: "a kind of packing we don't know" } }
     let b: [u8] = if how == "" { x[k..k + n] } else { raw[0..raw.len()] }
     // 0 means whoever wrote it didn't work it out.
     if b.len != full || (crc != 0 && std.hash.crc32(b) != crc) { fail slab.Damaged { at: k } }
@@ -489,29 +529,52 @@ fn Reading.inside(mut r: Reading, op: u8, b: [u8], a: u64, z: u64, n: u32, mut w
 /// above with what it's about.
 fn Reading.meet(mut r: Reading) {
     let n: u64 = r.topics.len() - 1
-    let s: slab.Schema = r.topics[n].m.schema.clone()
-    if s.ids || s.role != slab.READINGS { return }
-    for i in 0..n {
-        let x: slab.Schema = r.topics[i].m.schema.clone()
-        if x.ids || x.role != slab.READINGS || x.recording != s.recording { continue }
-        if x.path == s.path || (x.find(slab.CLEAR).is_some() && slab.under(s.path, x.path)) || (s.find(slab.CLEAR).is_some() && slab.under(x.path, s.path)) {
-            r.topics[i].kin.push(n)
-            r.topics[n].kin.push(i)
+    if r.topics[n].m.schema.ids || r.topics[n].m.schema.role != slab.READINGS { return }
+    let rec: u32 = r.topics[n].m.schema.recording
+    let path: str = r.topics[n].m.schema.path.clone()
+    let is_clear: bool = r.topics[n].m.schema.find(slab.CLEAR).is_some()
+    let same: Vec<u64> = r.by_path.remove((rec, path.clone())) ?? []
+    if is_clear {
+        for i in 0..n {
+            let hit: bool = {
+                let x: view slab.Schema = r.topics[i].m.schema
+                !x.ids && x.role == slab.READINGS && x.recording == rec && (x.path == path || slab.under(x.path, path) || (x.find(slab.CLEAR).is_some() && slab.under(path, x.path)))
+            }
+            if hit { r.topics[i].kin.push(n); r.topics[n].kin.push(i) }
         }
+        r.clears.push(n)
+    } else {
+        for i in same { r.topics[i].kin.push(n); r.topics[n].kin.push(i) }
+        let added_clear: bool = false
+        for ci in 0..r.clears.len() {
+            let i: u64 = r.clears[ci]
+            let hit: bool = {
+                let x: view slab.Schema = r.topics[i].m.schema
+                x.recording == rec && x.path != path && slab.under(path, x.path)
+            }
+            if hit { r.topics[i].kin.push(n); r.topics[n].kin.push(i); added_clear = true }
+        }
+        if added_clear && !same.is_empty() { r.topics[n].kin.sort() }
     }
+    same.push(n)
+    r.by_path.insert((rec, move path), move same)
 }
 
 /// A block is written once it's full, so a row that came later could end up before one that's still waiting on another
 /// channel. If both are at one moment, that changes which is last. So what's waiting there goes first. Rows in JSON
 /// can have any clock, so for those that's always.
 fn Reading.go_first(mut r: Reading, k: u64, logged: i64, published: i64) {
-    let kin: Vec<u64> = r.topics[k].kin.clone()
     let rows: bool = r.topics[k].rows.is_some()
-    for i in kin {
+    let n: u64 = r.topics[k].kin.len()
+    for j in 0..n {
+        let i: u64 = r.topics[k].kin[j]
         if r.topics[i].waiting.is_empty() { continue }
-        if rows || r.topics[i].rows.is_some() || r.topics[i].times.contains(logged) || r.topics[i].times.contains(published) { r.settle(i) }
+        if rows || r.topics[i].rows.is_some() || r.topics[i].times.contains(logged) || (published != logged && r.topics[i].times.contains(published)) { r.settle(i) }
     }
-    if !rows { let _ = r.topics[k].times.insert(logged); let _ = r.topics[k].times.insert(published) }
+    if !rows {
+        let _ = r.topics[k].times.insert(logged)
+        if published != logged { let _ = r.topics[k].times.insert(published) }
+    }
 }
 
 fn slab.Definition.is_ours(d: slab.Definition) -> bool { d.encoding == "jsonschema" && d.name.starts_with(OURS) }
@@ -681,6 +744,8 @@ pub fn save(parts: Vec<slab.Part>, to: str) -> Saved needs { std.tasks.Tasks, st
     {
         let fd: std.os.Fd = s.open()?
         defer std.sys.Fs.close_quiet(move fd)
+        let shelves: slab.Shelves = slab.Shelves.new()
+        defer slab.Shelves.done(move shelves)
         let pen: Pen = Pen { sum: 0, bytes: 0 }
         let made: Vec<Vec<u8>> = [opening()]
         let next: u64 = 0
@@ -688,9 +753,10 @@ pub fn save(parts: Vec<slab.Part>, to: str) -> Saved needs { std.tasks.Tasks, st
             let to: u64 = next
             let n: u64 = 0
             while to < pieces.len() && (to == next || n + pieces[to].heft <= HEAP) { n += pieces[to].heft; to += 1 }
+            let spans: Vec<(u64, u64)> = piece_batches(pieces.view_of(), next, to)
             // While these are made, the ones before are written.
             let (now, put) = scope {
-                let a = fork { std.tasks.par_map_dynamic(pieces.slice(next, to), 1) { q => make_records(parts, lines, clocks, q) } }
+                let a = fork { std.tasks.par_map_dynamic(spans, 1) { r => make_records_batch(parts, lines, clocks, pieces.view_of()[r.0..r.1], shelves) } }
                 let b: std.Result<(), std.sys.IoError> = try pen.put(s, fd, made)
                 (std.tasks.Task.join_ok(move a), move b)
             }
@@ -843,21 +909,40 @@ fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, m
     let origins: Origins = Origins.of(parts, selected, once)
     let apart: bool = origins.name_channels(parts, selected, from.len(), done.told > 0)
     if !apart { done.mixed = from.len() }
+    let defs: std.Map<u64, slab.Definition> = std.Map.new()
+    let codecs: std.Map<(str, u64), slab.Codec> = std.Map.new()
+    let key_id: std.Map<u64, u16> = std.Map.new()
     let out: Vec<Line> = []
-    let keys: Vec<u64> = []
     for i in selected {
         let p: view slab.Part = parts[i]
         for s in p.o.schemas {
             let .Some(m) = s.message else { continue }
-            let codec: Option<slab.Codec> = slab.codec_for(parts, s, mut kit)?
+            let codec: Option<slab.Codec> = .None
+            if m.rules != 0 {
+                if m.rules > slab.RULES { fail slab.Unsupported { major: slab.MAJOR, features: m.rules.to_u32() } }
+                let ck: (str, u64) = (m.encoding.clone(), m.definition)
+                if codecs.lookup(ck) is .Some(cached) {
+                    codec = .Some(move cached)
+                } else {
+                    ensure_def(parts, m.definition, mut defs, mut kit)?
+                    let .Some(d) = defs.get_view(m.definition) else { fail slab.Damaged { at: 0 } }
+                    let .Some(c) = slab.Codec.of(m.encoding, d) else { fail slab.Damaged { at: 0 } }
+                    codecs.insert(move ck, c.clone())
+                    codec = .Some(move c)
+                }
+            }
             let head: Vec<u8> = []
             let of: u16 = 0
-            for j in 0..keys.len() { if keys[j] == m.definition { of = small(j + 1)? } }
-            if of == 0 && m.definition != 0 {
-                let .Some(d) = slab.definition(parts, m.definition, mut kit)? else { fail slab.Damaged { at: 0 } }
-                keys.push(m.definition)
-                of = small(keys.len())?
-                definition_record(of, d.name, d.encoding, d.data, mut head)
+            if m.definition != 0 {
+                if key_id.lookup(m.definition) is .Some(existing) {
+                    of = existing
+                } else {
+                    ensure_def(parts, m.definition, mut defs, mut kit)?
+                    let .Some(d) = defs.get_view(m.definition) else { fail slab.Damaged { at: 0 } }
+                    of = small(key_id.len() + 1)?
+                    key_id.insert(m.definition, of)
+                    definition_record(of, d.name, d.encoding, d.data, mut head)
+                }
             }
             let notes = origins.message_notes(i, p.o, once.channel(i, s), apart)?
             let id: u16 = small(out.len())?
@@ -865,8 +950,8 @@ fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, m
             out.push(Line { part: i, channel: s.channel.to_u64(), id, way: .Message(move codec), head: move head })
         }
     }
-    done.unused = unused(parts, keys)?
-    let of: u64 = keys.len()
+    done.unused = unused(parts, key_id)?
+    let of: u64 = key_id.len()
     for i in selected {
         for s in parts[i].o.schemas {
             if s.role == slab.DEFINITIONS || s.message.is_some() || is_extra(s) { continue }
@@ -876,6 +961,31 @@ fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, m
     }
     for i in selected { for s in parts[i].o.schemas { if is_extra(s) { out.push(Line { part: i, channel: s.channel.to_u64(), id: 0, way: if s.path == ATTACHED { .Attached } else { .Noted }, head: noted_on(once.channel(i, s)) }) } } }
     out
+}
+
+/// Loads a referenced definition once, leaving unreferenced definition blocks unread.
+fn ensure_def(parts: Vec<slab.Part>, key: u64, mut defs: std.Map<u64, slab.Definition>, mut kit: slab.Kit) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    if defs.contains(key) { return }
+    let .Some(d) = slab.definition(parts, key, mut kit)? else { fail slab.Damaged { at: 0 } }
+    defs.insert(key, move d)
+}
+
+/// How many definitions there are that aren't in `used`.
+fn unused(parts: Vec<slab.Part>, used: std.Map<u64, u16>) -> u64 needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    let shelf: slab.Shelf = slab.Shelf.new()
+    let seen: std.Set<u64> = std.Set.new()
+    let n: u64 = 0
+    for k in used.keys_view() { let _ = seen.insert(k) }
+    for p in parts {
+        for s in p.o.schemas {
+            if s.role != slab.DEFINITIONS { continue }
+            for b in p.by_channel[s.channel.to_u64()] {
+                let c: Vec<slab.Column> = p.columns(p.o.blocks[b], 0, 1, mut shelf)?
+                for i in 0..c[0].len() { if seen.insert(c[0].bits(i)) { n += 1 } }
+            }
+        }
+    }
+    n
 }
 
 /// The record that says what's in doubt about attachments or metadata. Mostly that's nothing, and there's none.
@@ -890,24 +1000,6 @@ priv fn noted_on(s: slab.Schema) -> Vec<u8> {
     put_blob(mut b, m)
     put(mut out, 12, b)
     out
-}
-
-/// How many definitions there are that aren't one of these.
-fn unused(parts: Vec<slab.Part>, keys: Vec<u64>) -> u64 needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
-    let shelf: slab.Shelf = slab.Shelf.new()
-    let seen: std.Set<u64> = std.Set.new()
-    let n: u64 = 0
-    for k in keys { let _ = seen.insert(k) }
-    for p in parts {
-        for s in p.o.schemas {
-            if s.role != slab.DEFINITIONS { continue }
-            for b in p.by_channel[s.channel.to_u64()] {
-                let c: Vec<slab.Column> = p.columns(p.o.blocks[b], 0, 1, mut shelf)?
-                for i in 0..c[0].len() { if seen.insert(c[0].bits(i)) { n += 1 } }
-            }
-        }
-    }
-    n
 }
 
 fn json_line(r: slab.Recording, part: u64, s: slab.Schema, clocks: Clocks, id: u16, of: u16) -> Line {
@@ -931,13 +1023,33 @@ fn json_line(r: slab.Recording, part: u64, s: slab.Schema, clocks: Clocks, id: u
     Line { part, channel: s.channel.to_u64(), id, way: .Json(Told { keys: move keys, clock }), head: move head }
 }
 
+/// Groups contiguous pieces into batches so each worker reuses one `Shelf` across small blocks without serializing large ones.
+fn piece_batches(pieces: [Piece], from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = from
+    while i < to {
+        let j: u64 = i
+        let heft: u64 = 0
+        while j < to && j - i < 16 && (j == i || heft + pieces[j].heft <= 1_048_576) {
+            heft += pieces[j].heft
+            j += 1
+        }
+        out.push((i, j))
+        i = j
+    }
+    out
+}
+
 /// Splits what there is to write into pieces.
 fn cut(parts: Vec<slab.Part>, lines: Vec<Line>, once: Once, mut done: Saved) -> Vec<Piece> needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let shelves: slab.Shelves = slab.Shelves.new()
+    defer slab.Shelves.done(move shelves)
     let rooms: Vec<Vec<u64>> = []
     for p in parts {
-        let every: Vec<slab.Got<u64>> = std.tasks.par_map_dynamic(p.o.blocks, 16) { k => room(p, k) }
-        let l: Vec<u64> = []
-        for x in move every { l.push(slab.Got.out(move x)?) }
+        let spans: Vec<(u64, u64)> = slab.chunk_ranges(p.o.blocks.len(), std.num.min(64u64, (p.o.blocks.len() + 31) / 32))
+        let every: Vec<slab.Got<Vec<u64>>> = std.tasks.par_map_dynamic(spans, 1) { r => room_batch(p, p.o.blocks.view_of()[r.0..r.1], shelves) }
+        let l: Vec<u64> = Vec.with_capacity<u64>(p.o.blocks.len())
+        for x in move every { for v in slab.Got.out(move x)? { l.push(v) } }
         rooms.push(move l)
     }
     let out: Vec<Piece> = []
@@ -959,32 +1071,53 @@ fn cut(parts: Vec<slab.Part>, lines: Vec<Line>, once: Once, mut done: Saved) -> 
     out
 }
 
-fn room(p: slab.Part, k: slab.Block) -> slab.Got<u64> needs { std.os.Libc, slab.Mem } {
-    try {
-        let shelf: slab.Shelf = slab.Shelf.new()
-        let n: u64 = 0
-        for c in p.listing(k, mut shelf)? { n += c.room() }
-        .Yes(n)
+fn room_batch(p: slab.Part, blocks: [slab.Block], shelves: slab.Shelves) -> slab.Got<Vec<u64>> needs { std.os.Libc, slab.Mem } {
+    let shelf: slab.Shelf = shelves.take()
+    let res: slab.Got<Vec<u64>> = try {
+        let out: Vec<u64> = Vec.with_capacity<u64>(blocks.len)
+        for k in blocks {
+            let n: u64 = 0
+            for c in p.listing(k, mut shelf)? { n += c.room() }
+            out.push(n)
+        }
+        .Yes(move out)
     } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+    shelves.give(move shelf)
+    res
 }
 
-fn make_records(parts: Vec<slab.Part>, lines: Vec<Line>, clocks: Clocks, q: Piece) -> slab.Got<Vec<u8>> needs { std.os.Libc, slab.Mem } {
+fn make_records_batch(parts: Vec<slab.Part>, lines: Vec<Line>, clocks: Clocks, batch: [Piece], shelves: slab.Shelves) -> slab.Got<Vec<u8>> needs { std.os.Libc, slab.Mem } {
+    if batch.len == 1 && batch[0].block.is_none() { return .Yes(lines[batch[0].line].head.clone()) }
+    let shelf: slab.Shelf = shelves.take()
+    let res: slab.Got<Vec<u8>> = try {
+        if batch.len == 1 {
+            .Yes(make_records_with(parts, lines, clocks, batch[0], mut shelf)?)
+        } else {
+            let cap: u64 = 0
+            for q in batch { cap += q.heft }
+            let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+            for q in batch { out.push_bytes(make_records_with(parts, lines, clocks, q, mut shelf)?) }
+            .Yes(move out)
+        }
+    } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code), slab.Refused { why } => .No(why) }
+    shelves.give(move shelf)
+    res
+}
+
+fn make_records_with(parts: Vec<slab.Part>, lines: Vec<Line>, clocks: Clocks, q: Piece, mut shelf: slab.Shelf) -> Vec<u8> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let l: view Line = lines[q.line]
-    let .Some(b) = q.block else { return .Yes(l.head.clone()) }
+    let .Some(b) = q.block else { return l.head.clone() }
     let p: view slab.Part = parts[l.part]
     let k: slab.Block = p.o.blocks[b]
     let s: view slab.Schema = p.o.schemas[l.channel]
-    try {
-        let shelf: slab.Shelf = slab.Shelf.new()
-        let c: Vec<slab.Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
-        if q.runs.len() > 0 { c = thinned(c, q.runs) }
-        .Yes(match l.way {
-            .Message(codec) => messages(s, c, codec, l.id, q.heft)?,
-            .Json(t) => told(c, t, clocks, l.id, q),
-            .Attached => attachments(c),
-            .Noted => metadata(c),
-        })
-    } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+    let c: Vec<slab.Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
+    if q.runs.len() > 0 { c = thinned(c, q.runs) }
+    match l.way {
+        .Message(codec) => messages(s, c, codec, l.id, q.heft)?,
+        .Json(t) => told(c, t, clocks, l.id, q),
+        .Attached => attachments(c),
+        .Noted => metadata(c),
+    }
 }
 
 /// Starts a message. How long it is comes later, from `sized`.
@@ -1005,9 +1138,8 @@ fn messages(s: slab.Schema, c: Vec<slab.Column>, codec: Option<slab.Codec>, id: 
         let from: u64 = start(mut out, id, c[sequence].bits(i).to_u32(), c[0].bits(i), c[1].bits(i))
         if codec is .Some(x) { x.give(c, 2, i, mut out) }
         if !c[fix].is_null(i) {
-            let made: Vec<u8> = out[from + 22..out.len()].to_vec()
-            out.truncate(from + 22)
-            out.push_bytes(slab.fixed(move made, c[fix].blob(i))?)
+            let (fa, fz) = c[fix].range_at(i)
+            slab.apply_fix(mut out, from + 22, c[fix].data[fa..fz])?
         }
         sized(mut out, from)
     }
@@ -1034,9 +1166,9 @@ fn attachments(c: Vec<slab.Column>) -> Vec<u8> {
     for i in 0..c[0].len() {
         let b: Vec<u8> = []
         b.push_u64_le(c[0].bits(i)); b.push_u64_le(c[1].bits(i))
-        for x in 2..4 { put_blob(mut b, c[x].blob(i)) }
-        let t: Vec<u8> = c[4].blob(i)
-        b.push_u64_le(t.len()); b.push_bytes(t)
+        for x in 2..4 { let (a, z) = c[x].range_at(i); put_blob(mut b, c[x].data[a..z]) }
+        let (ta, tz) = c[4].range_at(i)
+        b.push_u64_le(tz - ta); b.push_bytes(c[4].data[ta..tz])
         b.push_u32_le(std.hash.crc32(b))
         put(mut out, 9, b)
     }
@@ -1047,10 +1179,11 @@ fn metadata(c: Vec<slab.Column>) -> Vec<u8> {
     let out: Vec<u8> = []
     for i in 0..c[0].len() {
         let b: Vec<u8> = []
-        put_blob(mut b, c[0].blob(i))
+        let (na, nz) = c[0].range_at(i)
+        put_blob(mut b, c[0].data[na..nz])
         let m: Vec<u8> = []
         let (a, z) = c[1].range_at(i)
-        for j in a..z { for x in 1..3 { put_blob(mut m, c[x].kids[0].blob(j)) } }
+        for j in a..z { for x in 1..3 { let (ka, kz) = c[x].kids[0].range_at(j); put_blob(mut m, c[x].kids[0].data[ka..kz]) } }
         put_blob(mut b, m)
         put(mut out, 12, b)
     }

@@ -249,16 +249,49 @@ fn Opening.walk_from(mut x: Opening, at: u64, seq: u64) {
 
 fn Opening.walk_to(mut x: Opening, at: u64) { if at < x.size { x.want(.Walk, at, at + HEADER) } else { x.finish() } }
 
+/// The first place in `from..to` where a block could start, going by the first four bytes.
+/// There are always at least 3 bytes after `to`.
+fn first_start(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let i: u64 = from
+    let zeros: simd<u8, 32> = std.simd.u8x32.splat(0)
+    let m0: simd<u8, 32> = std.simd.u8x32.splat(0x5F)
+    let m1: simd<u8, 32> = std.simd.u8x32.splat(0x0C)
+    let m2: simd<u8, 32> = std.simd.u8x32.splat(0xB1)
+    let m3: simd<u8, 32> = std.simd.u8x32.splat(0xA7)
+    while i + 32 <= to {
+        let eq: simd<u8, 32> = (std.simd.u8x32.load(b, i) ^ m0) | (std.simd.u8x32.load(b, i + 1) ^ m1) | (std.simd.u8x32.load(b, i + 2) ^ m2) | (std.simd.u8x32.load(b, i + 3) ^ m3)
+        let m: u32 = (eq == zeros).bitmask()
+        if m != 0 { return .Some(i + m.trailing_zeros().to_u64()) }
+        i += 32
+    }
+    while i < to {
+        if std.bytes.load_u32_le(b, i) == BLOCK_MAGIC { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn Opening.walk_head(x: Opening, b: [u8], base: u64, at: u64) -> Option<Head> {
+    let .Some(h) = x.head(b, base, at) else { return .None }
+    // Numbers only go up. A lower one is a leftover, not part of this recording.
+    if h.seq < x.seq { .None } else { .Some(move h) }
+}
+
 /// Goes over blocks one at a time, reading headers and directories but not column data.
 fn Opening.walk(mut x: Opening, b: [u8], base: u64) {
     let at: u64 = x.from
     let end: u64 = base + b.len
+    let limit: u64 = std.num.min(end, x.size)
     while at < x.size {
         if x.size - at < HEADER { x.o.lost += x.size - at; at = x.size; break }
         if at + HEADER > end { break }
-        let .Some(h) = x.head(b, base, at) else { at += 1; x.o.lost += 1; continue }
-        // Numbers only go up. A lower one is a leftover, not part of this recording.
-        if h.seq < x.seq { at += 1; x.o.lost += 1; continue }
+        let .Some(h) = x.walk_head(b, base, at) else {
+            let stop: u64 = limit - HEADER + 1
+            let next: u64 = if first_start(b, at + 1 - base, stop - base) is .Some(i) { base + i } else { stop }
+            x.o.lost += next - at
+            at = next
+            continue
+        }
         if at + HEADER + h.dir > end { x.want(.Walk, at, at + HEADER + h.dir); return }
         x.o.lost_blocks += h.seq - x.seq
         x.seq = h.seq + 1

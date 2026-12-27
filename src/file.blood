@@ -398,9 +398,12 @@ pub fn Writer.record(mut w: Writer, r: Recording, again: Option<u32>) -> u32 fai
 }
 
 /// Smallest and largest value as raw bits, or nothing if every value is null or NaN.
-fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
+fn range_of(c: Column, n: u64) -> Option<(u64, u64)> { range_of_span(c, 0, n) }
+
+fn range_of_span(c: Column, a: u64, b: u64) -> Option<(u64, u64)> {
     let w: u64 = c.kind.width()
-    if w == 0 || n == 0 { return .None }
+    if w == 0 || a >= b { return .None }
+    let n: u64 = b - a
     if c.repr == REPR_CONST {
         if c.kind.is_float() || c.kind is .F16 {
             let x: f64 = plot_value(c.kind, c.repr_a)
@@ -410,10 +413,11 @@ fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
         return .Some((v, v))
     }
     if c.repr == REPR_LINEAR {
-        let last: u64 = linear_end(c.repr_a, c.repr_b, n)
-        return if c.repr_b.to_i64() >= 0 { .Some((c.repr_a, last)) } else { .Some((last, c.repr_a)) }
+        let first_v: u64 = linear_end(c.repr_a, c.repr_b, a + 1)
+        let last_v: u64 = linear_end(c.repr_a, c.repr_b, b)
+        return if c.repr_b.to_i64() >= 0 { .Some((first_v, last_v)) } else { .Some((last_v, first_v)) }
     }
-    if c.valid.len() == 0 { if bounds(c.kind, c.data, n) is .Some(r) { return r } }
+    if c.valid.len() == 0 { if bounds(c.kind, c.data[a * w..b * w], n) is .Some(r) { return r } }
     let any: bool = false
     let nulls: bool = c.valid.len() > 0
     if c.kind.is_float() || c.kind is .F16 {
@@ -421,7 +425,7 @@ fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
         let hi: f64 = 0.0
         let li: u64 = 0
         let hi_i: u64 = 0
-        for i in 0..n {
+        for i in a..b {
             if nulls && c.valid[i] == 0 { continue }
             let x: f64 = plot_value(c.kind, bits_at(c.data, i, w))
             if x != x { continue }
@@ -434,7 +438,7 @@ fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
     if c.kind.is_signed() {
         let lo: i64 = std.i64.MAX
         let hi: i64 = std.i64.MIN
-        for i in 0..n {
+        for i in a..b {
             if nulls && c.valid[i] == 0 { continue }
             let x: i64 = widen(c.kind, bits_at(c.data, i, w)).to_i64()
             if x < lo { lo = x }
@@ -445,7 +449,7 @@ fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
     }
     let lo: u64 = std.u64.MAX
     let hi: u64 = 0
-    for i in 0..n {
+    for i in a..b {
         if nulls && c.valid[i] == 0 { continue }
         let x: u64 = bits_at(c.data, i, w)
         if x < lo { lo = x }
@@ -455,15 +459,55 @@ fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
     if any { .Some((lo, hi)) } else { .None }
 }
 
+/// Combines two ranges in row order, preserving the earlier zero for floats.
+fn merge_range(kind: Kind, acc: Option<(u64, u64)>, next: Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let .Some((blo, bhi)) = next else { return acc }
+    let .Some((alo, ahi)) = acc else { return next }
+    if kind.is_float() || kind is .F16 {
+        let lo: u64 = if plot_value(kind, blo) < plot_value(kind, alo) { blo } else { alo }
+        let hi: u64 = if plot_value(kind, bhi) > plot_value(kind, ahi) { bhi } else { ahi }
+        return .Some((lo, hi))
+    }
+    if kind.is_signed() {
+        let lo: u64 = if blo.to_i64() < alo.to_i64() { blo } else { alo }
+        let hi: u64 = if bhi.to_i64() > ahi.to_i64() { bhi } else { ahi }
+        return .Some((lo, hi))
+    }
+    .Some((std.num.min(alo, blo), std.num.max(ahi, bhi)))
+}
+
+/// Smallest and largest number in rows `a..b` of `c`, skipping null `Fixed` rows without copying.
+fn range_in(c: Column, a: u64, b: u64) -> Option<(u64, u64)> {
+    if a >= b { return .None }
+    if c.kind is .List {
+        let (start, _) = c.span(a)
+        let (_, end) = c.span(b - 1)
+        return range_in(c.kids[0], start, end)
+    }
+    if c.kind is .Fixed {
+        let s: u64 = c.size.to_u64()
+        if c.valid.len() == 0 { return range_in(c.kids[0], a * s, b * s) }
+        let plot: Kind = c.plots()
+        if plot.width() == 0 { return .None }
+        let acc: Option<(u64, u64)> = .None
+        let i: u64 = a
+        while i < b {
+            while i < b && c.valid[i] == 0 { i += 1 }
+            let from: u64 = i
+            while i < b && c.valid[i] != 0 { i += 1 }
+            if i > from { acc = merge_range(plot, acc, range_in(c.kids[0], from * s, i * s)) }
+        }
+        return acc
+    }
+    range_of_span(c, a, b)
+}
+
 /// The same for the numbers inside lists and vectors.
 fn range_within(c: Column) -> Option<(u64, u64)> {
     // A null list is always empty, but a null vector still takes up room that has to be left out.
     if c.kind is .List || (c.kind is .Fixed && c.valid.len() == 0) { return range_within(c.kids[0]) }
     if !(c.kind is .Fixed) { return range_of(c, c.len()) }
-    let real: Column = c.like()
-    for i in 0..c.len() { if c.valid[i] != 0 { real.append(c, i, i + 1) } }
-    real.valid.clear()
-    range_within(real)
+    range_in(c, 0, c.len())
 }
 
 /// Which plain kind a column's own values are stored as. Kids are stored separately.
@@ -578,8 +622,8 @@ fn Writer.put_column(w: Writer, c: Column, expect: u64, flags: u8, mut to: Pile,
     let nested: bool = c.kind.nests() || c.kind.is_blob()
     let e: (u8, u64, u64) = if nested { w.put_run(c.kind, c.own(n), n, expect, c.size, c.kids.len(), flags, mut to, mut sc)? } else { w.put_run(c.kind, c, n, expect, 0, 0, flags, mut to, mut sc)? }
     if c.kind.is_blob() {
-        if is_picture(c.data.len(), w.depth) { to.list(encode_picture(c.data, w.hint(to), w.depth, mut sc), .U8, 1, c.data.len(), n, 0, 0, 0)? }
-        else { let _ = w.put_run(.U8, Column.of(.U8, c.data.clone()), c.data.len(), n, 0, 0, 0, mut to, mut sc)? }
+        let e_b: Encoded = encode_bytes_slice(c.data, w.hint(to), w.depth, mut sc)
+        to.list(move e_b, .U8, 1, c.data.len(), n, 0, 0, 0)?
     }
     for k in c.kids { let _ = w.put_column(k, if c.kind is .Fixed { n * c.size.to_u64() } else { n }, 0, mut to, mut sc)? }
     e
@@ -621,7 +665,21 @@ fn Writer.pack_with(w: Writer, channel: u32, columns: Vec<Column>, start: Start,
     }
     let first: i64 = 0
     let last: i64 = 0
-    if clocks > 0 { if range_of(columns[0], rows) is .Some(r) { first = r.0.to_i64(); last = r.1.to_i64() } }
+    let clock0_sorted: bool = false
+    let clock0_range: Option<(u64, u64)> = .None
+    if clocks > 0 {
+        clock0_sorted = rising(columns[0], rows)
+        if clock0_sorted {
+            let a: u64 = columns[0].bits(0)
+            let b: u64 = columns[0].bits(rows - 1)
+            first = a.to_i64()
+            last = b.to_i64()
+            clock0_range = .Some((a, b))
+        } else {
+            clock0_range = range_of(columns[0], rows)
+            if clock0_range is .Some(r) { first = r.0.to_i64(); last = r.1.to_i64() }
+        }
+    }
     let dir: Vec<u8> = []
     dir.push_u32_le(channel)
     dir.push_u32_le(rows.to_u32())
@@ -637,13 +695,13 @@ fn Writer.pack_with(w: Writer, channel: u32, columns: Vec<Column>, start: Start,
     let brief: Vec<u8> = []
     for k in 0..columns.len() {
         let c: view Column = columns[k]
+        let main: bool = k == 0 && clocks > 0
         let flags: u8 = 0
-        let r: Option<(u64, u64)> = if c.plots().width() > 0 { range_within(c) } else { .None }
+        let r: Option<(u64, u64)> = if main { clock0_range } else if c.plots().width() > 0 { range_within(c) } else { .None }
         if r.is_some() { flags |= HAS_RANGE }
         if c.valid.len() > 0 && !any_real(c) { flags |= ALL_NULL }
-        if k < clocks && rising(c, rows) { flags |= SORTED }
+        if (if main { clock0_sorted } else { k < clocks && rising(c, rows) }) { flags |= SORTED }
         let e: (u8, u64, u64) = w.put_column(c, rows, flags, mut to, mut sc)?
-        let main: bool = k == 0 && clocks > 0
         // The main clock's range is already in the directory, and the other two are worked out.
         if r is .Some(x) { if !main && (c.kind.nests() || (e.0 != CONST && e.0 != LINEAR)) { push_low(mut to.dir, x.0, c.plots().width()); push_low(mut to.dir, x.1, c.plots().width()) } }
         push_range(mut brief, c.plots(), flags, r ?? (0, 0), main)
@@ -818,6 +876,7 @@ fn unpacked(c: Column) -> u64 {
 }
 
 fn whole_text(c: Column, n: u64) -> bool {
+    if ascii(c.data) { return true }
     if !std.bytes.is_valid_utf8(c.data) { return false }
     for i in 0..n { let (a, _) = c.span(i); if a < c.data.len() && c.data[a] & 0xC0 == 0x80 { return false } }
     true
@@ -1065,15 +1124,6 @@ fn read_columns(b: [u8], at: u64, h: Head) -> (Block, Vec<ColumnInfo>) fails { D
 
 @overflow(wrap) fn linear_end(a: u64, step: u64, n: u64) -> u64 { a + step * (n - 1) }
 
-/// Whether a block's columns are the ones its channel promised, going by the kinds they plot as.
-fn fits(schemas: Vec<Schema>, k: Block, kinds: [Kind]) -> bool {
-    if k.channel.to_u64() >= schemas.len() { return false }
-    let s: view Schema = schemas[k.channel.to_u64()]
-    if s.fields.len() != kinds.len || (s.clocks == 0) != k.still { return false }
-    for i in 0..kinds.len { if s.fields[i].plots() != kinds[i] { return false } }
-    true
-}
-
 fn Field.plots(f: Field) -> Kind {
     if f.kind is .List | .Fixed { f.kids[0].plots() } else if f.kind.width() > 0 { f.kind } else { .Text }
 }
@@ -1144,14 +1194,19 @@ fn read_part(f: [u8], at: u64, mut pos: u64, mut seq: u64, mut o: Opened) fails 
             k.dir = dir
             k.body = body
             k.ranges = o.ranges.len()
-            let kinds: Vec<Kind> = []
-            for i in 0..cols {
-                let code: u8 = q.u8(brief)?
-                kinds.push(Kind.from_code(code & 63)?)
-                if code & 128 != 0 && kinds[i].width() == 0 { fail Damaged { at } }
-                if code & 128 != 0 && (i > 0 || k.still) { let _ = q.skip(kinds[i].width() * 2)? }
+            if k.channel.to_u64() >= o.schemas.len() { fail Damaged { at } }
+            {
+                let s: view Schema = o.schemas[k.channel.to_u64()]
+                if s.fields.len() != cols || (s.clocks == 0) != k.still { fail Damaged { at } }
+                for i in 0..cols {
+                    let code: u8 = q.u8(brief)?
+                    let col_kind: Kind = Kind.from_code(code & 63)?
+                    if col_kind != s.fields[i].plots() { fail Damaged { at } }
+                    if code & 128 != 0 && col_kind.width() == 0 { fail Damaged { at } }
+                    if code & 128 != 0 && (i > 0 || k.still) { let _ = q.skip(col_kind.width() * 2)? }
+                }
             }
-            if q.at != len || !fits(o.schemas, k, kinds) { fail Damaged { at } }
+            if q.at != len { fail Damaged { at } }
             o.ranges.push_bytes(brief[DATA_FIXED..len])
             o.blocks.push(k)
         }
@@ -1196,18 +1251,19 @@ fn take_block(d: [u8], at: u64, h: Head, mut o: Opened) -> bool {
     } else if h.kind == DATA {
         let .Ok(r) = try read_columns(d, at, h) else { return false }
         let (k, cols) = move r
-        let kinds: Vec<Kind> = []
-        for c in cols { kinds.push(c.plots()) }
         if k.channel > MAX_GAP { return false }
+        let ch: u64 = k.channel.to_u64()
         o.stand_in(k.channel + 1)
         // If its schema was lost, the directory still says how to read the values. Only the names
         // are gone.
-        let s: Schema = o.schemas[k.channel.to_u64()].clone()
-        if s.fields.len() == 0 { s.clocks = if k.still { 0 } else { 1 }; for c in cols { s.fields.push(c.nameless()) }; o.schemas[k.channel.to_u64()] = move s }
-        if !fits(o.schemas, k, kinds) { return false }
-        for i in 0..cols.len() { if !cols[i].is_a(o.schemas[k.channel.to_u64()].fields[i]) { return false } }
+        if o.schemas[ch].fields.len() == 0 {
+            o.schemas[ch].clocks = if k.still { 0 } else { 1 }
+            for c in cols { o.schemas[ch].fields.push(c.nameless()) }
+        }
+        if o.schemas[ch].fields.len() != cols.len() || (o.schemas[ch].clocks == 0) != k.still { return false }
+        for i in 0..cols.len() { if !cols[i].is_a(o.schemas[ch].fields[i]) { return false } }
         k.ranges = o.ranges.len()
-        for i in 0..cols.len() { push_range(mut o.ranges, kinds[i], (if cols[i].has_range { HAS_RANGE } else { 0 }) | (if cols[i].all_null { ALL_NULL } else { 0 }), (cols[i].lo, cols[i].hi), i == 0 && !k.still) }
+        for i in 0..cols.len() { push_range(mut o.ranges, cols[i].plots(), (if cols[i].has_range { HAS_RANGE } else { 0 }) | (if cols[i].all_null { ALL_NULL } else { 0 }), (cols[i].lo, cols[i].hi), i == 0 && !k.still) }
         o.blocks.push(k)
     }
     true
@@ -1229,6 +1285,20 @@ pub fn Opened.range(o: Opened, b: Block, column: u64) -> Option<(Kind, u64, u64)
         at += if code & 128 != 0 && (i > 0 || b.still) { 1 + 2 * w } else { 1 }
         i += 1
     }
+}
+
+/// Decodes one entry at `at` in `o.ranges`: `(next_at, all_null, has_range, lo, hi)`.
+/// For `main_clock`, `lo` and `hi` are 0 because the block header holds them.
+fn Opened.range_step(o: Opened, at: u64, main_clock: bool) -> (u64, bool, bool, u64, u64) {
+    let code: u8 = o.ranges[at]
+    let all_null: bool = code & 64 != 0
+    let has_range: bool = code & 128 != 0
+    if !has_range || main_clock { return (at + 1, all_null, has_range, 0, 0) }
+    let .Ok(kind) = try Kind.from_code(code & 63) else { return (at + 1, all_null, false, 0, 0) }
+    let w: u64 = kind.width()
+    let lo: u64 = widen(kind, bits_at(o.ranges[at + 1..at + 1 + w], 0, w))
+    let hi: u64 = widen(kind, bits_at(o.ranges[at + 1 + w..at + 1 + 2 * w], 0, w))
+    (at + 1 + 2 * w, all_null, true, lo, hi)
 }
 
 /// The part of `ranges` that's about one block.
@@ -1278,6 +1348,10 @@ pub fn checked_run(run: [u8], sums: [u8], size: u64, a: u64, b: u64) -> bool {
 /// column's bytes and check values go. Damage is always reported, never returned as data.
 pub fn decode_column(f: [u8], base: u64, c: ColumnInfo) -> Column fails { Damaged } {
     let s: Shop = Shop.new()
+    decode_column_with(f, base, c, mut s)?
+}
+
+fn decode_column_with(f: [u8], base: u64, c: ColumnInfo, mut s: Shop) -> Column fails { Damaged } {
     try { decode_tree(f, base, c, mut s)? } catch { Damaged { .. } => { fail Damaged { at: c.from } } }
 }
 

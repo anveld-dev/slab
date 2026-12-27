@@ -47,9 +47,15 @@ fn found_in(fd: Source, long: u64) -> (Front, Opened, u64, u64) needs { std.os.L
         x.run(false, fd, Reach.for_file(fd))?
         return (Front.empty(), Opening.done(move x), 0, 0)
     }
-    if faults == 0 && !front.ends_well(fd.fetch(0, front.index)?, spare, long) { faults = 1 }
-    let torn: u64 = 0
-    for p in front.packs { if p.at + p.len <= long { if std.hash.crc32c(fd.fetch(p.at, p.len)?) != p.crc { torn += 1 } } }
+    if faults == 0 {
+        let ok: bool = if spare is .Some(s) {
+            if long < SPARE_END || long - SPARE_END < front.stop || long - SPARE_END - front.stop != s.len() { false }
+            else if front.index <= first.len() { s.view_of() == first[0..front.index] }
+            else { let idx: Vec<u8> = fd.fetch(0, front.index)?; s.view_of() == idx.view_of() }
+        } else { false }
+        if !ok { faults = 1 }
+    }
+    let torn: u64 = front.torn_packs(fd, first, long)?
     (move front, move o, faults + torn, torn)
 }
 
@@ -84,6 +90,10 @@ pub fn Remains.check(r: Remains) -> Report needs { std.os.Libc, std.tasks.Tasks,
 fn Remains.check_by(r: Remains, most: u64) -> Report needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
     if r.front.on() { return r.check_sealed()? }
     let c: Checking = Checking.new(r.o.clone(), r.size)
+    if r.data.len() > 0 {
+        while c.want() is .Some(_) { c.step(r.data, 0)? }
+        return Checking.done(move c)
+    }
     let b: Vec<u8> = []
     while c.want() is .Some((from, to)) {
         // A block can be bigger than that.
@@ -95,15 +105,36 @@ fn Remains.check_by(r: Remains, most: u64) -> Report needs { std.os.Libc, std.ta
     Checking.done(move c)
 }
 
+/// Checks blocks `from..to` of a sealed file using one local `Shelf`, `Shop`, and read buffer.
+fn Remains.check_sealed_range(r: Remains, from: u64, to: u64) -> Got<Vec<Looked>> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = Shelf.new()
+    let shop: Shop = Shop.new()
+    let buf: Vec<u8> = []
+    let out: Vec<Looked> = Vec.with_capacity<Looked>(to - from)
+    for i in from..to {
+        let k: Block = r.o.blocks[i]
+        let len: u64 = k.end() - k.at
+        if buf.len() < len { buf.resize_u8(len, 0) }
+        let e: i32 = r.read(mut shelf, mut buf.slice_mut(0, len), k.at)
+        if e == NOT_READ { return .Bad(k.at) }
+        if e != 0 { return .Failed(e) }
+        out.push(look_at_with(r.o, buf[0..len], k.at, k, mut shop))
+    }
+    .Yes(move out)
+}
+
 /// The same for a sealed one. There's nothing between the blocks, and the index has check values of its own, so what's
 /// left is whether each block is right, and what the index says about it.
 fn Remains.check_sealed(r: Remains) -> Report needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
-    let found: Vec<Got<Looked>> = std.tasks.par_map_dynamic(r.o.blocks, 1) { k =>
-        let b: Vec<u8> = Vec.zeroed_u8(k.end() - k.at)
-        match r.read(mut Shelf.new(), mut b.view_of_mut(), k.at) { 0 => .Yes(r.o.look_at(b, k.at, k)), -1 => .Bad(k.at), e => .Failed(e) }
+    let n: u64 = r.o.blocks.len()
+    if n == 0 { return r.o.report([], r.faults) }
+    let ranges: Vec<(u64, u64)> = chunk_ranges(n, 64)
+    let parts: Vec<Got<Vec<Looked>>> = std.tasks.par_map_dynamic(ranges, 1) { span => r.check_sealed_range(span.0, span.1) }
+    let all: Vec<Looked> = Vec.with_capacity<Looked>(n)
+    for part in move parts {
+        let chunk: Vec<Looked> = (move part).out() catch { Refused { .. } => { fail Damaged { at: 0 } }, _ => ? }
+        for x in move chunk { all.push(move x) }
     }
-    let all: Vec<Looked> = []
-    for x in move found { all.push((move x).out() catch { Refused { .. } => { fail Damaged { at: 0 } }, _ => ? }) }
     r.o.report(all, r.faults)
 }
 
@@ -118,9 +149,16 @@ pub fn Remains.seal(r: Remains, path: str) -> u64 needs { std.os.Libc, std.sys.R
     }?
     let safe: bool = true
     let starts: Vec<u64> = s.starts()
+    let shelves: Shelves = Shelves.new()
+    defer Shelves.done(move shelves)
     write_sealed(path, s, safe) { mut to, from =>
         let bad: std.sync.Atomic<i32> = std.sync.Atomic.new(0i32)
-        std.tasks.par_for_chunks_mut(mut to, TILE_OUT) { j, mut some => let e: i32 = s.tile(starts, from + j * TILE_OUT, mut some) { mut x, a => r.read(mut Shelf.new(), mut x, a) }; if e != 0 { bad.store(e, .Relaxed) } }
+        std.tasks.par_for_chunks_mut(mut to, TILE_OUT) { j, mut some =>
+            let sh: Shelf = shelves.take()
+            let e: i32 = s.tile(starts, from + j * TILE_OUT, mut some) { mut x, a => r.read(mut sh, mut x, a) }
+            shelves.give(move sh)
+            if e != 0 { bad.store(e, .Relaxed) }
+        }
         bad.load(.Relaxed)
     }?
 }
@@ -150,16 +188,19 @@ fn Part.leave_bad_by(mut p: Part, most: u64) -> Left needs { std.os.Libc, std.ta
         // As many at once as fit, but at least one.
         let (from, size) = (i, 0u64)
         while i < n && (i == from || size + p.o.blocks[i].end() - p.o.blocks[i].at <= most) { size += p.o.blocks[i].end() - p.o.blocks[i].at; i += 1 }
-        let found: Vec<Got<Option<Vec<u64>>>> = std.tasks.par_map_dynamic(p.o.blocks[from..i], 1) { k => p.harm(k) }
+        let ranges: Vec<(u64, u64)> = chunk_ranges(i - from, 64)
+        let parts: Vec<Got<Vec<Option<Vec<u64>>>>> = std.tasks.par_map_dynamic(ranges, 1) { span => p.harm_range(from + span.0, from + span.1) }
         let at: u64 = from
-        for x in move found {
-            let k: Block = p.o.blocks[at]
-            at += 1
-            let harm: Option<Vec<u64>> = (move x).out()?
-            if harm is .Some(h) { if h.is_empty() { kept.push(k); continue } }
-            bad.push(k)
-            let less: Option<Block> = if harm is .Some(h) { p.without(k, h, mut out.lost)? } else { .None }
-            if less is .Some(b) { kept.push(b) } else { out.gone += 1; add_loss(mut out.lost, p.o.schemas[k.channel.to_u64()].path, "", k.rows) }
+        for part in move parts {
+            let chunk: Vec<Option<Vec<u64>>> = (move part).out()?
+            for harm in move chunk {
+                let k: Block = p.o.blocks[at]
+                at += 1
+                if harm is .Some(h) { if h.is_empty() { kept.push(k); continue } }
+                bad.push(k)
+                let less: Option<Block> = if harm is .Some(h) { p.without(k, h, mut out.lost)? } else { .None }
+                if less is .Some(b) { kept.push(b) } else { out.gone += 1; add_loss(mut out.lost, p.o.schemas[k.channel.to_u64()].path, "", k.rows) }
+            }
         }
     }
     // Blocks in a damaged pack have check values of their own, so by now it's clear which of them are good.
@@ -168,6 +209,7 @@ fn Part.leave_bad_by(mut p: Part, most: u64) -> Left needs { std.os.Libc, std.ta
     out.damaged = bad.len()
     p.o.blocks = move kept
     p.by_channel = p.o.by_channel()
+    p.reindex_paths()
     p.o.lost_blocks += out.gone
     if whole { for k in bad { p.o.blame(k) }; p.known_lost += out.gone }
     out
@@ -209,11 +251,27 @@ fn Part.without(mut p: Part, k: Block, harm: Vec<u64>, mut lost: Vec<Loss>) -> O
     .Some(less)
 }
 
-/// Which columns of a block are damaged, or nothing if all of it is.
-fn Part.harm(p: Part, k: Block) -> Got<Option<Vec<u64>>> needs { std.os.Libc, Mem } {
+/// Which columns of blocks `from..to` are damaged, or nothing for a block if all of it is.
+fn Part.harm_range(p: Part, from: u64, to: u64) -> Got<Vec<Option<Vec<u64>>>> needs { std.os.Libc, Mem } {
     try {
-        let b: Vec<u8> = p.bytes(k.at, k.end() - k.at)?
-        .Yes(health(b, k.at, p.o, k))
+        let shelf: Shelf = Shelf.new()
+        let shop: Shop = Shop.new()
+        let buf: Vec<u8> = []
+        let out: Vec<Option<Vec<u64>>> = Vec.with_capacity<Option<Vec<u64>>>(to - from)
+        for i in from..to {
+            let k: Block = p.o.blocks[i]
+            let n: u64 = k.end() - k.at
+            if !p.fd.on() {
+                if k.at > p.data.len() || n > p.data.len() - k.at { fail Damaged { at: k.at } }
+                out.push(health_with(p.data, 0, p.o, k, mut shop))
+            } else {
+                p.ensure(k.at, k.at + n)?
+                if buf.len() < n { buf.resize_u8(n, 0) }
+                p.front.read(p.fd, mut shelf, mut buf.slice_mut(0, n), k.at)?
+                out.push(health_with(buf[0..n], k.at, p.o, k, mut shop))
+            }
+        }
+        .Yes(move out)
     } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
 }
 
@@ -239,6 +297,7 @@ fn Part.tidy_by(p: Part, path: str, id: u64, remark: bool, small: u64, put_at: u
     for k in p.o.blocks { biggest = std.num.max(biggest, k.end() - k.at) }
     let q: Queue = Queue.up_to(UNPACKED - std.num.min(biggest, UNPACKED * 3 / 4))
     if p.long <= small {
+        if p.long > 0 { w.expect(p.long + p.long / 8) }
         tidy_by(p.o, p.broken(), remark, mut w, move q, { k, a, b => p.got(k, a, b, mut shelf) }, { mut _ => .Yes(true) })?
         w.close()?
         let b: Vec<u8> = w.take()

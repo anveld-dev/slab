@@ -5,7 +5,7 @@
 /// a range of rows, and a field in a table can be handed over as it is. The files aren't needed after.
 namespace slab
 
-pub struct Memory { parts: Vec<Part>, kit: Kit, roads: Vec<Road>, tracks: Vec<Seek>, slots: Vec<u32>, lists: Vec<List>, scenes: Vec<Scene> }
+pub struct Memory { parts: Vec<Part>, kit: Kit, roads: Vec<Road>, tracks: Vec<Seek>, slots: Vec<u32>, lists: Vec<List>, list_by: Map<(u64, u64), u64>, scenes: Vec<Scene> }
 
 /// Where to find the channels of a path. In order of `hash`, then as `places` would list them.
 @derive(Copy)
@@ -177,10 +177,12 @@ fn Part.move_in(p: Part, v: Mover, c: ColumnInfo, mut lots: Vec<Lot>, mut i: u64
         let (arena, at) = p.packed_run(v, c, mut kit)?
         if c.has_nulls {
             // Unpacked with the nulls straight after the values, so not in place.
-            let both: Vec<u8> = Vec.zeroed_u8(n * w + n)
-            decode_into(stored, c.tag, c.a, c.b, true, kit.raw.all[arena].mem[at..at + c.size.to_u64()], n, mut kit.shop, mut both.slice_mut(0, n * w + n)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
-            if !(c.kind is .Fixed | .Struct) { let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * w), both[0..n * w]) }
-            let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + x.valid + x.done, v.to.at + x.valid + x.done + n), both[n * w..n * w + n])
+            let need: u64 = n * w + n
+            kit.ensure_tmp(need)
+            let base: u64 = kit.tmp_skip
+            decode_into(stored, c.tag, c.a, c.b, true, kit.raw.all[arena].mem[at..at + c.size.to_u64()], n, mut kit.shop, mut kit.tmp.slice_mut(base, base + need)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+            if !(c.kind is .Fixed | .Struct) { let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * w), kit.tmp[base..base + n * w]) }
+            let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + x.valid + x.done, v.to.at + x.valid + x.done + n), kit.tmp[base + n * w..base + need])
         } else {
             decode_into(stored, c.tag, c.a, c.b, false, kit.raw.all[arena].mem[at..at + c.size.to_u64()], n, mut kit.shop, mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * w)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
         }
@@ -217,17 +219,62 @@ fn Part.move_in(p: Part, v: Mover, c: ColumnInfo, mut lots: Vec<Lot>, mut i: u64
 /// One file's channels, each in as few blocks as they fit in.
 struct Merged { blocks: Vec<Block>, ranges: Vec<u8> }
 
+/// Without IDs, rows that share a moment go by where they were written, on any channel of the
+/// path or any clear on an ancestor path. Returns which channels must keep their blocks separate.
+fn Part.apart_channels(p: Part) -> Vec<bool> {
+    let n: u64 = p.by_channel.len()
+    let out: Vec<bool> = Vec.filled(n, false)
+    let any_no_ids: bool = false
+    for ch in 0..n { if p.by_channel[ch].len() > 1 && !p.o.schemas[ch].ids && p.o.schemas[ch].role == READINGS { any_no_ids = true; break } }
+    if !any_no_ids { return out }
+    let path_count: Map<(u32, str), u64> = Map.new()
+    let clear_paths: Set<(u32, str)> = Set.new()
+    let has_clear: Vec<bool> = Vec.filled(n, false)
+    for ch in 0..n {
+        if p.by_channel[ch].is_empty() { continue }
+        let s: view Schema = p.o.schemas[ch]
+        if s.role != READINGS { continue }
+        let key: (u32, str) = (s.recording, s.path.clone())
+        let prev: u64 = path_count.lookup(key) ?? 0
+        path_count.insert(key.clone(), prev + 1)
+        if s.find(CLEAR).is_some() { has_clear[ch] = true; let _ = clear_paths.insert(move key) }
+    }
+    let has_child: Set<(u32, str)> = Set.new()
+    if !clear_paths.is_empty() {
+        for k in path_count.keys_view() {
+            let at: str = k.1.clone()
+            while parent(at) is .Some(up) {
+                if !has_child.insert((k.0, up.clone())) { break }
+                at = up
+            }
+        }
+    }
+    for ch in 0..n {
+        if p.by_channel[ch].len() <= 1 { continue }
+        let s: view Schema = p.o.schemas[ch]
+        if s.ids || s.role != READINGS { continue }
+        let key: (u32, str) = (s.recording, s.path.clone())
+        if (path_count.lookup(key) ?? 0) > 1 || (has_clear[ch] && has_child.contains(key)) { out[ch] = true; continue }
+        if !clear_paths.is_empty() {
+            let at: str = s.path.clone()
+            while parent(at) is .Some(up) {
+                if clear_paths.contains((s.recording, up.clone())) { out[ch] = true; break }
+                at = up
+            }
+        }
+    }
+    out
+}
+
 fn Part.merge(p: Part, mut kit: Kit) -> Merged needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let h: Heads = p.heads(mut kit)?
     let all: Vec<Chain> = []
     let home: Vec<u64> = Vec.filled(p.o.blocks.len(), 0u64)
     let spare: u64 = 0
+    let aparts: Vec<bool> = p.apart_channels()
     for ch in 0..p.by_channel.len() {
         let s: view Schema = p.o.schemas[ch]
-        // Without IDs, rows that share a moment go by where they were written, on any channel of the
-        // path. A clear can reach down to other paths too.
-        let apart: bool = false
-        if !s.ids { for o in p.o.schemas { apart = apart || (o.channel != s.channel && o.recording == s.recording && (o.path == s.path || o.find(CLEAR).is_some() || s.find(CLEAR).is_some())) } }
+        let apart: bool = aparts[ch]
         let fresh: bool = true
         for b in p.by_channel[ch] {
             let bytes: u64 = 0
@@ -357,6 +404,8 @@ pub fn Memory.load(move files: Vec<Part>) -> Memory needs { std.os.Libc, Mem } f
     // What was only needed on the way here goes back to the system.
     m.kit.raw = Space { all: [] }
     m.kit.shelf = Shelf.new()
+    m.kit.tmp = []
+    m.kit.tmp_skip = 0
     m
 }
 
@@ -366,7 +415,7 @@ pub fn Memory.load_with(move files: Vec<Part>, move kit: Kit) -> Memory needs { 
         std.os.Errno { code } => { close_all(move files); fail std.os.Errno { code } },
         Damaged { at } => { close_all(move files); fail Damaged { at } },
     }
-    let m: Memory = Memory { parts: [], kit: move kit, roads: [], tracks: [], slots: Vec.filled(256, 0u32), lists: [], scenes: [] }
+    let m: Memory = Memory { parts: [], kit: move kit, roads: [], tracks: [], slots: Vec.filled(256, 0u32), lists: [], list_by: Map.new(), scenes: [] }
     let i: u64 = 0
     for p in move files {
         let Part { fd, o, .. } = move p
@@ -449,8 +498,8 @@ struct Seek { hash: u64, name: Name, clock: str, rule: u8, how: How, row: u64, a
 @derive(Copy)
 struct Moment { t: i64, load: u32, row: u32 }
 
-/// Fields whose rows are the same share one of these. `key` is the block and the clock, if it's shared.
-struct List { key: (u64, u64), all: Vec<Moment> }
+/// Fields whose rows are the same share one of these.
+struct List { all: Vec<Moment> }
 
 /// Which rows count, and what hides them: any, unless a clear on the same path came later; or on any
 /// path above too, if it reaches down; any at all; or only those that say yes.
@@ -467,7 +516,7 @@ priv const YES: u8 = 3
 /// Sixteen bytes at a time. For telling names apart, not for keeping anyone out.
 @overflow(wrap)
 fn stir(h: u64, s: str) -> u64 {
-    let b: [u8] = std.bytes.of_str(s)
+    let b: [u8] = s
     let n: u64 = b.len
     let x: u64 = h ^ n
     let i: u64 = 0
@@ -527,8 +576,9 @@ fn Memory.learn(mut m: Memory, move n: Name, clock: str, rule: u8) -> Seek needs
     let s: Seek = Seek { hash: 0, name: move n, clock: clock.clone(), rule, how: .Never, row: 0, arena: 0, times: 0, n: 0, lo: 0, hi: 0, per: 0.0, ids: .None, list: 0, scene: 0, from: [] }
     if all.len() == 0 { return s }
     let clears: bool = false
-    for p in m.parts { clears = clears || p.clears }
-    clears = clears && rule < BARE && s.name.field != CLEAR
+    if rule < BARE && s.name.field != CLEAR {
+        for p in m.parts { if p.has_clear(s.name.path, rule == ABOVE) { clears = true; break } }
+    }
     if rule != YES { for x in all { if x.still {
         // Nothing with a clock can show or hide this.
         let got: Option<Hit> = if clears { last_seen(m.parts, mut m.kit, s.name, clock, 0, rule == ABOVE)? } else { last_of(m.parts, mut m.kit, all, 0, .Any)? }
@@ -563,11 +613,13 @@ fn Memory.learn(mut m: Memory, move n: Name, clock: str, rule: u8) -> Seek needs
         if s.how == .Plain { return s }
     } else { for x in all { s.from.push(m.root_of(x, x.column)) } }
     s.how = .Listed
-    let key: (u64, u64) = if alone && !nulls { (k, all[0].clock) } else { (std.u64.MAX, 0) }
-    for i in 0..m.lists.len() { if key.0 != std.u64.MAX && m.lists[i].key == key { s.list = i; return s } }
+    let shared: bool = alone && !nulls
+    let key: (u64, u64) = (k, all[0].clock)
+    if shared { if m.list_by.lookup(key) is .Some(i) { s.list = i; return s } }
+    let l: List = List { all: m.moments(all, gone, reach, rule == YES)? }
     s.list = m.lists.len()
-    let l: List = List { key, all: m.moments(all, gone, reach, rule == YES)? }
     m.lists.push(move l)
+    if shared { m.list_by.insert(key, s.list) }
     s
 }
 
@@ -590,14 +642,17 @@ fn Memory.moments(mut m: Memory, all: Vec<Place>, gone: Vec<Place>, reach: Vec<P
             if s.ids { want.push(c); want.push(c + 1) }
             let l: Loaded = m.parts[x.part].pull(mut g, want, [], true, mut m.kit)?
             let rows: u64 = g.k.rows.to_u64()
-            let yes: Vec<u8> = []
-            if which == 2 || only_yes { let v: Column = l.rows_of(m.kit, l.tops[0], 0, rows); for r in 0..rows { yes.push(if says_yes(v, r) { 1 } else { 0 }) } }
-            else if m.kit.gaps(g, x.column) { yes = m.kit.at(l.bits[l.tops[0]].valid).to_vec() }
+            let check_yes: bool = which == 2 || only_yes
+            let valid: [u8] = if !check_yes && m.kit.gaps(g, x.column) { m.kit.at(l.bits[l.tops[0]].valid) } else { m.kit.none[0..0] }
             let times: [u8] = m.kit.data(l, 1)
+            let (hi_d, lo_d): ([u8], [u8]) = if s.ids { (m.kit.data(l, 2), m.kit.data(l, 3)) } else { (m.kit.none[0..0], m.kit.none[0..0]) }
+            let place: u64 = (x.part << 32) + x.block
+            let load: u32 = if which == 0 { i.to_u32() } else { EMPTY }
             for r in 0..rows {
-                if yes.len() > 0 && yes[r] == 0 { continue }
-                let k: Rank = Rank { t: u64_at(times, r).to_i64(), hi: if s.ids { u64_at(m.kit.data(l, 2), r) } else { 0 }, lo: if s.ids { u64_at(m.kit.data(l, 3), r) } else { 0 }, place: (x.part << 32) + x.block, row: r }
-                said.push(Said { rank: k, load: if which == 0 { i.to_u32() } else { EMPTY } })
+                if check_yes { if !says_yes_in(m.kit, l, l.tops[0], r) { continue } }
+                else if valid.len > 0 && valid[r] == 0 { continue }
+                let k: Rank = Rank { t: u64_at(times, r).to_i64(), hi: if s.ids { u64_at(hi_d, r) } else { 0 }, lo: if s.ids { u64_at(lo_d, r) } else { 0 }, place, row: r }
+                said.push(Said { rank: k, load })
             }
             m.kit.close(move g, move l)
         }
@@ -768,7 +823,7 @@ pub fn Memory.clip(mut m: Memory, video: u64, t: i64) -> Option<Clip> needs { st
     let x: u64 = m.tracks[video].scene - 1
     let codec: u64 = if m.at(m.scenes[x].codec, t) is .Some(c) { m.number(c) } else { 0 }
     if last.still { return .Some(Clip { codec, rows: Rows { n: 1, cols: [m.value(last)], still: true } }) }
-    if m.at(m.scenes[x].marks, last.time) is .Some(k) { if m.cut(video, codec, k.time, last.time)? is .Some(r) { return .Some(Clip { codec, rows: r.clone() }) } }
+    if m.at(m.scenes[x].marks, last.time) is .Some(k) { if m.cut(video, codec, k.time, last.time)? is .Some(r) { return .Some(Clip { codec, rows: move r }) } }
     let all: Vec<Place> = m.places(m.tracks[video].name.at(FRAME), m.tracks[video].clock)
     let .Some(from) = find_keyframe(m.parts, mut m.kit, all, codec, last.time)? else { return .None }
     let .Some(rows) = m.cut(video, codec, from, last.time)? else { return .None }

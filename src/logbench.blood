@@ -18,17 +18,26 @@ fn log(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Rand
         for k in 1..s.cols.len() { d.field(s.cols[k].name, "", s.cols[k].kind) }
         schemas.push(move d)
     }
-    let order: Vec<(i64, u64)> = []
-    for c in 0..src.len() {
-        for j in 0..src[c].rows { order.push((std.bytes.load_u64_le(src[c].cols[0].data, j * 8).to_i64(), (c << 32) | j)) }
+    let total_rows: u64 = 0
+    for s in src { total_rows += s.rows }
+    if total_rows == 0 { fail slab.Refused { why: "empty log" } }
+    let order: Vec<(i64, u64)> = if a[3] == "row" { Vec.with_capacity<(i64, u64)>(total_rows) } else { [] }
+    if a[3] == "row" {
+        for c in 0..src.len() {
+            for j in 0..src[c].rows { order.push((std.bytes.load_u64_le(src[c].cols[0].data, j * 8).to_i64(), (c << 32) | j)) }
+        }
+        order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
     }
-    if order.is_empty() { fail slab.Refused { why: "empty log" } }
-    order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
     let start_cpu: u64 = cpu()
     let t: u64 = std.perf.now_ns()
     let fd: std.os.Fd = std.os.open(a[2], std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420)?
     defer std.os.close_quiet(move fd)
-    let calls: Vec<u32> = []
+    let n_calls: u64 = if a[3] == "row" { order.len() * repeat } else {
+        let per: u64 = 0
+        for s in src { per += (s.rows + batch - 1) / batch }
+        per * repeat
+    }
+    let calls: Vec<u32> = Vec.with_capacity<u32>(n_calls)
     let buffers: Vec<Vec<u64>> = []
     for s in src { buffers.push(Vec.filled(s.cols.len(), 0)) }
     let id = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)

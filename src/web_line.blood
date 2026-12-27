@@ -10,8 +10,8 @@ priv const NO_PARTS: i32 = 95
 priv const NO_ROOTS: i32 = 126
 priv const TOO_OLD: i32 = 127
 priv const NOT_THEM: i32 = 129
-/// As much as is taken off a private connection at once: four of TLS's biggest records.
-priv const GULP: u64 = 66_600
+/// As much as is taken off a private connection at once: sixteen of TLS's biggest records.
+priv const GULP: u64 = 262_144
 
 /// What a connection is doing: nothing, connecting, agreeing on keys, waiting for a reply, or taking in its bytes.
 @derive(Copy, Eq)
@@ -22,9 +22,9 @@ enum Doing { Nothing, Connecting, Greeting, Waiting, Taking }
 ///
 /// A private connection has a `greeting` until there are `keys`, and then one of those. What's `coming` has
 /// arrived but is still locked, `clear` is unlocked and used up to `used`, and `going` has to be sent.
-struct Line { fd: Option<std.os.Fd>, doing: Doing, piece: u64, reply: Vec<u8>, last: bool, turn: u64, greeting: Option<tls.TlsHandshake>, keys: Vec<tls.Session>, coming: std.bytes.Bytes, clear: std.bytes.Bytes, used: u64, going: std.bytes.Bytes }
+struct Line { fd: Option<std.os.Fd>, doing: Doing, piece: u64, reply: Vec<u8>, last: bool, turn: u64, greeting: Option<tls.TlsHandshake>, keys: Vec<tls.Session>, coming: std.bytes.Bytes, clear: std.bytes.Bytes, used: u64, going: std.bytes.Bytes, peer_closed: bool }
 
-fn Line.new() -> Line { Line { fd: .None, doing: .Nothing, piece: 0, reply: [], last: false, turn: 0, greeting: .None, keys: Vec.new_linear<tls.Session>(), coming: std.bytes.Bytes.new(), clear: std.bytes.Bytes.new(), used: 0, going: std.bytes.Bytes.new() } }
+fn Line.new() -> Line { Line { fd: .None, doing: .Nothing, piece: 0, reply: [], last: false, turn: 0, greeting: .None, keys: Vec.new_linear<tls.Session>(), coming: std.bytes.Bytes.new(), clear: std.bytes.Bytes.new(), used: 0, going: std.bytes.Bytes.new(), peer_closed: false } }
 
 /// What it takes to know that a server is the right one, and to agree on keys with it: the certificates this
 /// computer trusts, what time it was `at` some point, and random bytes nobody else knows.
@@ -83,6 +83,7 @@ fn Line.hang_up(mut l: Line) needs { std.os.Libc } {
     l.clear.clear()
     l.used = 0
     l.going.clear()
+    l.peer_closed = false
 }
 
 /// For one that has hung up.
@@ -134,7 +135,7 @@ fn Line.listen(mut l: Line) -> Option<bool> needs { std.os.Libc } fails { std.os
 /// Whether there's something to go on with that has already come off the connection.
 fn Line.has_more(l: Line) -> bool {
     if !(l.doing == .Waiting || l.doing == .Taking) || l.keys.len() == 0 { return false }
-    if l.used < l.clear.len() { return true }
+    if l.used < l.clear.len() || l.peer_closed { return true }
     if l.coming.len() == 0 { return false }
     // Something that isn't a record at all has to be looked at too, and refused.
     match try tls.record_frame(l.coming) { .Ok(.Partial) => false, _ => true }
@@ -160,17 +161,22 @@ fn Line.take(mut l: Line, mut to: [u8]) -> Option<u64> needs { std.os.Libc } fai
         return nothing_yet(try std.os.recv(fd, mut to))?
     }
     if l.used == l.clear.len() {
+        if l.peer_closed { return .Some(0) }
         l.clear.clear()
         l.used = 0
         let heard: bool = false
-        while l.clear.len() == 0 {
+        while l.clear.len() < to.len {
             let r: Option<tls.Opened> = (try l.keys[0].open(mut l.coming, mut l.clear, mut l.going)).ok()
             // Now and then a server wants new keys, which takes an answer.
             l.flush()
             match r {
                 // Bytes that were changed on the way, or a goodbye. Either way there's no more from this one.
-                .None | .Some(.PeerClosed) => return .Some(0),
+                .None | .Some(.PeerClosed) => {
+                    if l.clear.len() > 0 { l.peer_closed = true; break }
+                    return .Some(0)
+                },
                 .Some(.NeedMore) => {
+                    if l.clear.len() > 0 { break }
                     if heard { return .None }
                     let n: u64 = l.hear()? ?? return .None
                     if n == 0 { return .Some(0) }

@@ -11,41 +11,74 @@ fn Part.ensure(p: Part, a: u64, b: u64) needs { std.os.Libc, Mem } fails { std.o
 }
 
 /// The same for everything a question might read. Only a guess: what's missing is asked for later.
-fn Kit.send(mut kit: Kit, p: Part, ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+fn Kit.send(mut kit: Kit, p: Part, move ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno } {
     if !p.fd.far { return }
+    let n_ranges: u64 = ranges.len()
     let spans: Vec<(u64, u64)> = []
     // A table can touch one block for dozens of fields.
-    for r in joined(ranges.clone()) { p.front.plan(r.0, r.1, mut spans) }
+    for r in joined(move ranges) { p.front.plan(r.0, r.1, mut spans) }
     if spans.len() == 0 { return }
     p.fd.ask(spans)?
     // Touch the memory it goes to while waiting for the first bytes.
     let bytes: u64 = 0
     for r in spans { bytes += r.1 - r.0 }
-    if bytes >= 4_194_304 { kit.warm(std.num.min(bytes + ranges.len() * 4096, 33_554_432)) }
+    if bytes >= 4_194_304 { kit.warm(std.num.min(bytes + n_ranges * 4096, 33_554_432)) }
 }
 
-fn candidates(parts: Vec<Part>, n: Name, clock: str, at: Option<i64>, mut kit: Kit, mut ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let ps: Vec<Place> = places(parts, n, clock)
-    let best: i64 = std.i64.MIN
+/// Filters `ps` for a single moment `at` or a `[lo, hi]` range (plus carry-forward before `lo` when `fill`).
+fn pick_places(ps: Vec<Place>, lo: i64, hi: i64, fill: bool, at: Option<i64>, mut out: Vec<Place>) {
     if at is .Some(t) {
+        let best: i64 = std.i64.MIN
         for x in ps { if x.still { best = std.i64.MAX } else if x.lo <= t { best = std.num.max(best, std.num.min(x.hi, t)) } }
+        for x in ps { if x.still || (x.lo <= t && std.num.min(x.hi, t) >= best) { out.push(x) } }
+        return
+    }
+    let has_prev: bool = fill && lo > std.i64.MIN
+    let prev: i64 = if has_prev { lo - 1 } else { std.i64.MIN }
+    let best: i64 = std.i64.MIN
+    if has_prev {
+        for x in ps { if x.still { best = std.i64.MAX } else if x.lo <= prev { best = std.num.max(best, std.num.min(x.hi, prev)) } }
     }
     for x in ps {
-        if at is .Some(t) { if !x.still && (x.lo > t || std.num.min(x.hi, t) < best) { continue } }
-        let p: view Part = parts[x.part]
-        let k: Block = p.o.blocks[x.block]
+        if x.still || (x.lo <= hi && x.hi >= lo) || (has_prev && x.lo <= prev && std.num.min(x.hi, prev) >= best) { out.push(x) }
+    }
+}
+
+/// Turns candidate places into byte ranges, deduplicating blocks before calling `p.listing`.
+fn plan_places(parts: Vec<Part>, move ps: Vec<Place>, point: bool, mut kit: Kit, mut ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if ps.len() == 0 { return }
+    ps.sort_by { a, b =>
+        if a.part != b.part { a.part.cmp(b.part) }
+        else if a.block != b.block { a.block.cmp(b.block) }
+        else { a.column.cmp(b.column) }
+    }
+    let i: u64 = 0
+    while i < ps.len() {
+        let (part, block) = (ps[i].part, ps[i].block)
+        let j: u64 = i + 1
+        while j < ps.len() && ps[j].part == part && ps[j].block == block { j += 1 }
+        let p: view Part = parts[part]
+        let k: Block = p.o.blocks[block]
         // Where each column is, is known if the start of the block came with the first read.
-        if at.is_none() && p.front.is_here(k.at, k.at + HEADER + k.dir.to_u64()) {
+        if !point && p.front.is_here(k.at, k.at + HEADER + k.dir.to_u64()) {
             let cols: Vec<ColumnInfo> = p.listing(k, mut kit.shelf)?
             ranges.push((k.at, k.at + k.head()))
             let big: Vec<(u64, u64, u64)> = []
-            if !x.still && x.clock != x.column { cols[x.clock].bigs(mut big) }
-            cols[x.column].bigs(mut big)
+            if !ps[i].still { cols[ps[i].clock].bigs(mut big) }
+            let last_col: u64 = std.u64.MAX
+            for m in i..j {
+                let col: u64 = ps[m].column
+                if col != last_col && (ps[m].still || col != ps[m].clock) {
+                    cols[col].bigs(mut big)
+                    last_col = col
+                }
+            }
             for b in big { ranges.push((b.0, b.0 + b.1)) }
-            continue
+        } else {
+            let end: u64 = if point && k.body > 131072 { k.at + k.head() } else { k.end() }
+            ranges.push((k.at, end))
         }
-        let end: u64 = if at.is_some() && k.body > 131072 { k.at + k.head() } else { k.end() }
-        ranges.push((k.at, end))
+        i = j
     }
 }
 
@@ -55,27 +88,46 @@ fn far_one(parts: Vec<Part>, mode: str, line: str, mut kit: Kit, audit: bool, mu
     let plan: Vec<(u64, u64)> = []
     if mode == "all" {
         if more { for k in parts[0].o.blocks { plan.push((k.at, k.end())) } }
-        kit.send(parts[0], plan)?
+        kit.send(parts[0], move plan)?
         let n: u64 = 0
         for k in parts[0].o.blocks { let (g, l) = parts[0].whole(k, mut kit)?; n += k.rows.to_u64(); kit.done(move g, move l) }
         return n
     }
     if mode == "table" {
         let a: Ask = slab.bench.question(line)?
-        if more { for f in a.fields {
-            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), is_layout: false, path: f.0.clone(), field: f.1.clone() }
-            candidates(parts, n, a.clock, .None, mut kit, mut plan)?
-        } }
-        kit.send(parts[0], plan)?
+        if more {
+            let (lo, hi) = (a.from, if a.to == std.i64.MIN || a.to == std.i64.MAX { a.to } else { a.to - 1 })
+            let empty: bool = lo > hi || !before(a.from, a.to)
+            if a.at is .Some(v) {
+                if v.len() == 0 {
+                    empty = true
+                } else {
+                    lo = v[0]; hi = v[0]
+                    for t in v { if t < lo { lo = t }; if t > hi { hi = t } }
+                    empty = false
+                }
+            }
+            if !empty {
+                let ps: Vec<Place> = []
+                for f in a.fields {
+                    let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), is_layout: false, path: f.0.clone(), field: f.1.clone() }
+                    pick_places(places(parts, n, a.clock), lo, hi, a.fill, .None, mut ps)
+                }
+                plan_places(parts, move ps, false, mut kit, mut plan)?
+            }
+        }
+        kit.send(parts[0], move plan)?
         let t: Laid = lay_with(parts, a, std.mem.replace(mut kit, Kit.new()))?
-        return t.times.len()
+        let count: u64 = t.times.len()
+        kit = Laid.done(move t)
+        return count
     }
     let q: Vec<str> = line.split("\t")
     if q.len() < 5 { fail Damaged { at: 0 } }
     let n: Name = Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: q[3].clone(), is_layout: false }
     if mode == "field" {
-        if more { candidates(parts, n, q[4], .None, mut kit, mut plan)? }
-        kit.send(parts[0], plan)?
+        if more { plan_places(parts, places(parts, n, q[4]), false, mut kit, mut plan)? }
+        kit.send(parts[0], move plan)?
         let .Some(s) = series(parts, n, q[4], std.i64.MIN, std.i64.MAX, mut kit)? else {
             slow += 1
             let r = between_in(parts, mut kit, n, q[4], std.i64.MIN, std.i64.MAX)?
@@ -92,8 +144,12 @@ fn far_one(parts: Vec<Part>, mode: str, line: str, mut kit: Kit, audit: bool, mu
     }
     if mode == "video" {
         let .Some(at) = slab.bench.whole(q[4]) else { fail Damaged { at: 0 } }
-        if more { for field in [FRAME, CODEC, KEYFRAME] { candidates(parts, n.at(field), q[3], .Some(at), mut kit, mut plan)? } }
-        kit.send(parts[0], plan)?
+        if more {
+            let ps: Vec<Place> = []
+            for field in [FRAME, CODEC, KEYFRAME] { pick_places(places(parts, n.at(field), q[3]), 0, 0, false, .Some(at), mut ps) }
+            plan_places(parts, move ps, true, mut kit, mut plan)?
+        }
+        kit.send(parts[0], move plan)?
         match video_at(parts, n, q[3], at, false, mut kit)? {
             .InPlace(f) => {
                 if audit { answer.push_u64_le(f.codec); for col in f.frames.rows(kit).cols { slab.bench.plain(col, mut answer) } }
@@ -111,8 +167,12 @@ fn far_one(parts: Vec<Part>, mode: str, line: str, mut kit: Kit, audit: bool, mu
     }
     if q.len() != 6 { fail Damaged { at: 0 } }
     let .Some(at) = slab.bench.whole(q[5]) else { fail Damaged { at: 0 } }
-    if more { candidates(parts, n, q[4], .Some(at), mut kit, mut plan)? }
-    kit.send(parts[0], plan)?
+    if more {
+        let ps: Vec<Place> = []
+        pick_places(places(parts, n, q[4]), 0, 0, false, .Some(at), mut ps)
+        plan_places(parts, move ps, true, mut kit, mut plan)?
+    }
+    kit.send(parts[0], move plan)?
     if latest_in(parts, mut kit, n, q[4], at, false)?.is_some() { 1 } else { 0 }
 }
 

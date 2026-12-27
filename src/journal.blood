@@ -34,6 +34,7 @@ pub linear struct Journal {
     size: u64
     ahead: Vec<u8>
     used: u64
+    chunk: std.bytes.Bytes
     /// The end of the last whole commit.
     kept: (u64, u64, str)
 }
@@ -47,9 +48,16 @@ fn failed(path: str, what: str, code: i32) -> slab.Refused { slab.Refused { why:
 
 /// Adds the number and the check to a JSON object. `chain` is the check of the line before.
 fn sealed(body: str, seq: u64, chain: str) -> (str, str) {
-    let front: str = "${body[0..body.len() - 1]}$NUMBER$seq"
-    let check: str = slab.artifacts.hex(std.crypto.sha256(std.bytes.of_str("$chain$front")))
-    ("$front$CHECK$check\"}", check)
+    let body_b: [u8] = body
+    let mid: str = "$NUMBER$seq"
+    let chain_b: [u8] = chain
+    let mid_b: [u8] = mid
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(chain_b)
+    h.update(body_b[0..body_b.len - 1])
+    h.update(mid_b)
+    let check: str = slab.artifacts.hex(h.finish())
+    ("${body[0..body.len() - 1]}$mid$CHECK$check\"}", check)
 }
 
 fn lock(fd: std.os.Fd, path: str) needs { std.os.Libc } fails { slab.Refused } {
@@ -78,7 +86,7 @@ pub fn create(path: str, body: str) -> Journal needs { std.sys.Fs, std.sys.Rando
     std.os.sync_dir(slab.folder_of(path)) catch { std.os.Errno { code } => { fail failed(path, "save the name of", code) } }
     let file = std.sys.Fs.stat_fd(fd)?.file_id()
     let end: u64 = text.len() + 1
-    Journal { fd: move fd, path: path.clone(), file, end, seq: 1, chain: chain.clone(), pending: [], too_long: false, size: end, ahead: [], used: 0, kept: (end, 1, chain) }
+    Journal { fd: move fd, path: path.clone(), file, end, seq: 1, chain: chain.clone(), pending: [], too_long: false, size: end, ahead: [], used: 0, chunk: std.bytes.Bytes.new(), kept: (end, 1, chain) }
 }
 
 /// Opens a journal to go on with it. Read it with `next` first. Nothing is changed before `cut`.
@@ -95,7 +103,7 @@ pub fn open(path: str) -> Journal needs { std.sys.Fs, std.os.Libc } fails { slab
     // Whoever held the lock may have added to it since.
     stat = std.sys.Fs.stat_fd(fd)?
     still_there(path, stat.file_id(), stat.len)?
-    Journal { fd: move fd, path: path.clone(), file: stat.file_id(), end: 0, seq: 0, chain: "", pending: [], too_long: false, size: stat.len, ahead: [], used: 0, kept: (0, 0, "") }
+    Journal { fd: move fd, path: path.clone(), file: stat.file_id(), end: 0, seq: 0, chain: "", pending: [], too_long: false, size: stat.len, ahead: [], used: 0, chunk: std.bytes.Bytes.new(), kept: (0, 0, "") }
 }
 
 pub fn Journal.close(move j: Journal) needs { std.os.Libc } {
@@ -109,14 +117,21 @@ pub fn Journal.next(mut j: Journal) -> Option<Line> needs { std.sys.Fs } fails {
     loop {
         while from < j.ahead.len() && j.ahead[from] != '\n' { from += 1 }
         if from < j.ahead.len() { break }
-        if from - j.used > LONGEST { fail bad(j.path, "has a line that's too long to be one of ours. Nothing was changed.") }
-        let at: u64 = j.end + (from - j.used)
+        let keep: u64 = from - j.used
+        if keep > LONGEST { fail bad(j.path, "has a line that's too long to be one of ours. Nothing was changed.") }
+        let at: u64 = j.end + keep
         if at == j.size { return .None }
-        let rest: Vec<u8> = j.ahead.slice(j.used, from)
-        rest.push_bytes(std.sys.Fs.read_exact_at(j.fd, at, std.num.min(STEP, j.size - at))?)
-        from -= j.used
-        j.used = 0
-        j.ahead = move rest
+        if j.used > 0 {
+            if keep > 0 { std.slice.copy_within(mut j.ahead.view_of_mut(), 0, j.used, keep) }
+            j.ahead.truncate(keep)
+            from = keep
+            j.used = 0
+        }
+        let want: u64 = std.num.min(std.num.min(std.num.max(STEP, keep), 4_194_304), std.num.min(j.size - at, LONGEST + 1 - keep))
+        j.chunk.clear()
+        let n: u64 = std.sys.Fs.read_at(j.fd, at, want, mut j.chunk)?
+        if n == 0 { fail bad(j.path, "changed while it was being read. Nothing was changed.") }
+        j.ahead.push_bytes(j.chunk.view_of())
     }
     let .Some(line) = j.fitting(j.ahead[j.used..from]) else { fail bad(j.path, "is damaged at line ${j.seq + 1}, or isn't a journal. Nothing was changed.") }
     j.end += from + 1 - j.used
@@ -128,11 +143,27 @@ pub fn Journal.next(mut j: Journal) -> Option<Line> needs { std.sys.Fs } fails {
 
 /// A line, if it's the one that belongs here. Making it again from what's in it leaves no room for differences.
 fn Journal.fitting(j: Journal, b: [u8]) -> Option<Line> {
-    let text: str = std.bytes.to_str(b) ?? ""
-    let tail: u64 = NUMBER.len() + "${j.seq}".len() + CHECK.len() + 66
-    if text.len() <= tail || !text.is_char_boundary(text.len() - tail) { return .None }
-    let body: str = "${text[0..text.len() - tail]}}"
-    if sealed(body, j.seq, j.chain).0 != text { return .None }
+    let mid: str = "$NUMBER${j.seq}"
+    let mid_b: [u8] = mid
+    let chk_s: str = CHECK
+    let chk_b: [u8] = chk_s
+    let tail: u64 = mid_b.len + chk_b.len + 66
+    if b.len <= tail { return .None }
+    let prefix_len: u64 = b.len - tail
+    let front_end: u64 = prefix_len + mid_b.len
+    if b[prefix_len..front_end] != mid_b { return .None }
+    if b[front_end..front_end + chk_b.len] != chk_b { return .None }
+    if b[b.len - 2] != '"' || b[b.len - 1] != '}' { return .None }
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let chain_b: [u8] = j.chain
+    h.update(chain_b)
+    h.update(b[0..front_end])
+    let check: str = slab.artifacts.hex(h.finish())
+    let check_b: [u8] = check
+    if b[b.len - 66..b.len - 2] != check_b { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(b) else { return .None }
+    if !text.is_char_boundary(prefix_len) { return .None }
+    let body: str = "${text[0..prefix_len]}}"
     .Some(Line { body, seq: j.seq, text })
 }
 
@@ -151,6 +182,7 @@ pub fn Journal.cut(mut j: Journal) -> u64 needs { std.sys.Fs, std.os.Libc } fail
     j.size = j.end
     j.ahead = []
     j.used = 0
+    j.chunk = std.bytes.Bytes.new()
     if extra > 0 { std.os.ftruncate(mut j.fd, j.end) catch { std.os.Errno { code } => { fail failed(j.path, "shorten", code) } } }
     // What was read may have been in memory only, if the last writer was stopped before it was saved.
     std.os.sync(j.fd) catch { std.os.Errno { code } => { fail failed(j.path, "save", code) } }
@@ -163,7 +195,7 @@ pub fn Journal.put(mut j: Journal, body: str) -> str {
     j.too_long = j.too_long || text.len() > LONGEST
     j.seq += 1
     j.chain = chain
-    j.pending.push_bytes(std.bytes.of_str(text))
+    j.pending.push_str(text)
     j.pending.push('\n')
     text
 }

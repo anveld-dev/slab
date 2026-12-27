@@ -92,16 +92,33 @@ fn Burst.of(from: i64, to: i64, rows: u64) -> Burst {
     Burst { from, to, every: if kept_on { took / (rows - 1) } else { std.u64.MAX } }
 }
 
-/// Puts bursts in order, and those without a pause between them together.
-fn put_together(move all: Vec<Burst>) -> Vec<Burst> {
-    all.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
-    let out: Vec<Burst> = []
-    for x in all {
+/// Merges two sorted lists of bursts, putting those without a pause between them together.
+fn merge_bursts(a: [Burst], b: [Burst]) -> Vec<Burst> {
+    let out: Vec<Burst> = Vec.with_capacity<Burst>(a.len + b.len)
+    let (i, j): (u64, u64) = (0, 0)
+    while i < a.len || j < b.len {
+        let x: Burst = if j == b.len || (i < a.len && (a[i].from < b[j].from || (a[i].from == b[j].from && a[i].to <= b[j].to))) {
+            let v: Burst = a[i]; i += 1; v
+        } else {
+            let v: Burst = b[j]; j += 1; v
+        }
         let n: u64 = out.len()
-        if n > 0 { let y: Burst = out[n - 1]; if x.from <= y.to || since(y.to, x.from) <= NO_PAUSE { out[n - 1] = Burst { from: y.from, to: std.num.max(x.to, y.to), every: std.num.min(x.every, y.every) }; continue } }
+        if n > 0 {
+            let y: Burst = out[n - 1]
+            if x.from <= y.to || since(y.to, x.from) <= NO_PAUSE {
+                out[n - 1] = Burst { from: y.from, to: std.num.max(x.to, y.to), every: std.num.min(x.every, y.every) }
+                continue
+            }
+        }
         out.push(x)
     }
     out
+}
+
+fn bursts_have_all(known: [Burst], from: i64, to: i64) -> bool {
+    let (a, z): (u64, u64) = (0, known.len)
+    while a < z { let m: u64 = (a + z) / 2; if known[m].from <= from { a = m + 1 } else { z = m } }
+    a > 0 && to <= known[a - 1].to
 }
 
 /// One clock of a channel. `every` is the time between two rows, as far as the index can tell.
@@ -120,30 +137,36 @@ fn RanStrand.of(parts: Vec<Part>, part: u64, channel: u64, at: u64) -> RanStrand
 
 /// The moments of a block's rows on one of its clocks, in order. With `field`, only of those that have something in it.
 fn Part.moments_of(p: Part, k: Block, clock: u64, field: Option<u64>, mut kit: Kit) -> Vec<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let want: Vec<u64> = [clock]
-    if field is .Some(f) { want.push(f) }
-    let r: Rows = p.some(k, want, mut kit)?
-    let (out, sorted): (Vec<i64>, bool) = (Vec.with_capacity<i64>(r.n), true)
-    for i in 0..r.n {
-        if r.cols.any({ c => c.is_null(i) }) { continue }
-        let t: i64 = r.cols[0].bits(i).to_i64()
-        if !out.is_empty() { sorted = sorted && out[out.len() - 1] <= t }
+    let g: Page = p.page(k, false, mut kit)?
+    errdefer kit.shut_page(g)
+    let real: Vec<u8> = if field is .Some(f) { p.reals(mut g, f, mut kit)? } else { [] }
+    let l: Loaded = p.pull(mut g, [clock], [], false, mut kit)?
+    let n: u64 = k.rows.to_u64()
+    let bit: Bit = l.bits[l.tops[0]]
+    let clk_nulls: bool = bit.valid.from > 0
+    let already_sorted: bool = kit.sorted(g, clock)
+    let (out, sorted): (Vec<i64>, bool) = (Vec.with_capacity<i64>(n), true)
+    for i in 0..n {
+        if (clk_nulls && kit.at(bit.valid)[i] == 0) || (real.len() > 0 && real[i] == 0) { continue }
+        let t: i64 = kit.bit_u64(l, 0, i).to_i64()
+        if !already_sorted && !out.is_empty() { sorted = sorted && out[out.len() - 1] <= t }
         out.push(t)
     }
+    kit.free(l)
+    kit.shut_page(g)
     if !sorted { out.sort() }
     out
 }
 
 /// The bursts of one signal. Blocks aren't read if the index says enough: they're short, or in a stretch that's `known`.
-fn RanStrand.bursts(s: RanStrand, p: Part, known: Vec<Burst>, mut kit: Kit) -> Vec<Burst> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+fn RanStrand.bursts(s: RanStrand, p: Part, known: [Burst], mut kit: Kit) -> Vec<Burst> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let rows: Vec<(i64, i64, u64)> = []
-    let ran: Ran = Ran { clock: "", all: [(x.from, x.to) for x in known] }
     for b in p.by_channel[s.channel] {
         let k: Block = p.o.blocks[b]
         if k.rows == 0 || p.o.all_null(k, s.at) { continue }
         if p.o.range(k, s.at) is .Some(r) {
             let (from, to): (i64, i64) = (r.1.to_i64(), r.2.to_i64())
-            if since(from, to) <= NO_PAUSE || ran.has_all(from, to) { rows.push((from, to, k.rows.to_u64())); continue }
+            if since(from, to) <= NO_PAUSE || bursts_have_all(known, from, to) { rows.push((from, to, k.rows.to_u64())); continue }
         }
         for t in p.moments_of(k, s.at, .None, mut kit)? {
             let n: u64 = rows.len()
@@ -210,8 +233,7 @@ fn ran_in(parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) -> Vec<Ran> needs
         for s in all[i] {
             let more: Vec<Burst> = s.bursts(parts[s.part], known, mut kit)?
             if more.is_empty() { continue }
-            known.append_move(move more)
-            known = put_together(move known)
+            known = if known.is_empty() { move more } else { merge_bursts(known, more) }
         }
         if known.is_empty() { continue }
         let r: Ran = Ran { clock: names[i].clone(), all: stretches_of(known), seen: [(x.from, x.to) for x in known] }

@@ -170,12 +170,14 @@ fn apart(mut out: Vec<Leaf>, path: Vec<str>, f: slab.Field, c: slab.Column, move
 
 /// The values of lists and vectors, each a place of its own.
 fn inside(mut out: Vec<Leaf>, path: Vec<str>, f: slab.Field, c: slab.Column, move p: Places, d: u8, r: u8) fails { slab.Refused } {
-    let q: Places = Places { at: [], def: [], rep: [] }
     let size: u64 = f.size.to_u64()
+    let est: u64 = std.num.max(p.at.len(), if c.kind is .Bytes { c.data.len() } else { c.kids[0].len() })
+    let q: Places = Places { at: Vec.with_capacity<u32>(est), def: Vec.with_capacity<u8>(est), rep: Vec.with_capacity<u8>(est) }
     for i in 0..p.at.len() {
+        let pr: u8 = if r == 0 { 0 } else { p.rep[i] }
         let (a, b): (u64, u64) = if p.at[i] == GONE { (0, 0) } else if f.kind is .Fixed { (p.at[i].to_u64() * size, p.at[i].to_u64() * size + size) } else { c.range_at(p.at[i].to_u64()) }
-        if a == b { q.at.push(GONE); q.def.push(p.def[i]); q.rep.push(p.rep[i]); continue }
-        for j in a..b { q.at.push(j.to_u32()); q.def.push(d + 1); q.rep.push(if j == a { p.rep[i] } else { r + 1 }) }
+        if a == b { q.at.push(GONE); q.def.push(p.def[i]); q.rep.push(pr); continue }
+        for j in a..b { q.at.push(j.to_u32()); q.def.push(d + 1); q.rep.push(if j == a { pr } else { r + 1 }) }
     }
     let here: Vec<str> = path.clone()
     here.push("list")
@@ -200,7 +202,7 @@ fn leaf(mut out: Vec<Leaf>, move path: Vec<str>, f: slab.Field, c: slab.Column, 
 
 // ---- Encodings ----
 
-fn bits_for(most: u64) -> u64 { let n: u64 = 0; while n < 64 && (most >> n) != 0 { n += 1 }; n }
+@inline fn bits_for(most: u64) -> u64 { if most == 0 { 0 } else { 64 - most.leading_zeros() } }
 
 /// Packs numbers of `w` bits each, lowest bit first.
 struct Bits { b: Vec<u8>, now: u64, have: u64 }
@@ -238,48 +240,113 @@ fn runs(v: [u32], w: u64) -> Vec<u8> {
     b
 }
 
-fn packed(mut out: Out, v: [u32], w: u64) {
-    if v.len == 0 { return }
-    let groups: u64 = (v.len + 7) / 8
+fn packed_with(mut out: Out, n: u64, w: u64, at: (u64) -> u64) {
+    if n == 0 { return }
+    let groups: u64 = (n + 7) / 8
     out.varint((groups << 1) | 1)
-    let o: Bits = Bits { b: [], now: 0, have: 0 }
-    for x in v { o.put(x.to_u64(), w) }
-    for _ in v.len..groups * 8 { o.put(0, w) }
-    out.b.push_bytes(o.done())
+    if w == 0 { return }
+    let from: u64 = out.b.len()
+    out.b.reserve(groups * w)
+    let now: u64 = 0
+    let have: u64 = 0
+    for i in 0..n {
+        now |= at(i) << have
+        have += w
+        while have >= 8 { out.b.push((now & 255).to_u8()); now >>= 8; have -= 8 }
+    }
+    if have > 0 { out.b.push((now & 255).to_u8()) }
+    out.b.resize_u8(from + groups * w, 0)
+}
+
+fn packed(mut out: Out, v: [u32], w: u64) { packed_with(mut out, v.len, w) { i => v[i].to_u64() } }
+fn packed_u8(mut out: Out, v: [u8], w: u64) { packed_with(mut out, v.len, w) { i => v[i].to_u64() } }
+
+/// Byte-level RLE / bit-packed encoder, avoiding widening `[u8]` levels to `Vec<u32>`.
+fn runs_u8_into(mut out: Out, v: [u8], w: u64) {
+    let i: u64 = 0
+    let loose: u64 = 0
+    while i < v.len {
+        let j: u64 = i + 1
+        while j < v.len && v[j] == v[i] { j += 1 }
+        let spare: u64 = (8 - (i - loose) % 8) % 8
+        if j - i >= spare + 8 {
+            packed_u8(mut out, v[loose..i + spare], w)
+            out.varint((j - i - spare) << 1)
+            if w > 0 { out.b.push(v[i]) }
+            loose = j
+        }
+        i = j
+    }
+    packed_u8(mut out, v[loose..v.len], w)
 }
 
 /// A page's levels, with their size in front.
 fn levels(mut out: Vec<u8>, v: [u8], most: u8) {
     if most == 0 { return }
-    let wide: Vec<u32> = Vec.with_capacity<u32>(v.len)
-    for x in v { wide.push(x.to_u32()) }
-    let b: Vec<u8> = runs(wide, bits_for(most.to_u64()))
-    out.push_u32_le(b.len().to_u32()); out.push_bytes(b)
+    let size_at: u64 = out.len()
+    out.push_u32_le(0)
+    let start: u64 = out.len()
+    let o: Out = Out { b: std.mem.take(mut out), last: 0 }
+    runs_u8_into(mut o, v, bits_for(most.to_u64()))
+    let Out { b, .. } = move o
+    out = move b
+    std.bytes.store_u32_le(mut out.items, size_at, (out.len() - start).to_u32())
+}
+
+/// Packs 32 values of `w` bits directly onto `out` (always exact `4 * w` bytes).
+@overflow(wrap)
+fn pack_32(mut out: Vec<u8>, d: [u64; 128], from: u64, n: u64, w: u64) {
+    if w == 0 { return }
+    let now: u64 = 0
+    let have: u64 = 0
+    for k in from..from + 32 {
+        let val: u64 = if k < n { d[k] } else { 0 }
+        if w > 32 {
+            now |= (val & 0xFFFF_FFFF) << have
+            have += 32
+            while have >= 8 { out.push((now & 255).to_u8()); now >>= 8; have -= 8 }
+            now |= (val >> 32) << have
+            have += w - 32
+            while have >= 8 { out.push((now & 255).to_u8()); now >>= 8; have -= 8 }
+        } else {
+            now |= val << have
+            have += w
+            while have >= 8 { out.push((now & 255).to_u8()); now >>= 8; have -= 8 }
+        }
+    }
 }
 
 /// Whole numbers as their steps, in blocks of 128 with 4 widths each.
 @overflow(wrap)
 fn steps(v: [u64], narrow: bool) -> Vec<u8> {
-    let out: Out = Out.new()
+    let out: Out = Out { b: Vec.with_capacity<u8>(v.len * 2 + 32), last: 0 }
     out.varint(128); out.varint(4); out.varint(v.len)
     out.varint(zigzag(if v.len > 0 { v[0] } else { 0 }))
+    let d: [u64; 128] = [0; 128]
     let i: u64 = 1
     while i < v.len {
         let n: u64 = std.num.min(128, v.len - i)
-        let d: Vec<u64> = Vec.with_capacity<u64>(128)
+        let least: u64 = 0
         // 32-bit numbers step in 32 bits, going round if they have to.
-        for k in 0..n { let x: u64 = v[i + k] - v[i + k - 1]; d.push(if narrow { signed32(x) } else { x }) }
-        let least: u64 = d[0]
-        for x in d { if x.to_i64() < least.to_i64() { least = x } }
+        for k in 0..n {
+            let x: u64 = v[i + k] - v[i + k - 1]
+            let delta: u64 = if narrow { signed32(x) } else { x }
+            d[k] = delta
+            if k == 0 || delta.to_i64() < least.to_i64() { least = delta }
+        }
         out.varint(zigzag(least))
+        let any: [u64; 4] = [0, 0, 0, 0]
+        for k in 0..n {
+            let adj: u64 = d[k] - least
+            if narrow { adj &= 0xFFFF_FFFF }
+            d[k] = adj
+            any[k >> 5] |= adj
+        }
         let w: [u64; 4] = [0, 0, 0, 0]
-        for k in 0..n { d[k] -= least; if narrow { d[k] &= 0xFFFF_FFFF }; w[k / 32] = std.num.max(w[k / 32], bits_for(d[k])) }
-        for x in w { out.b.push(x.to_u8()) }
+        for q in 0..4 { w[q] = bits_for(any[q]); out.b.push(w[q].to_u8()) }
         for q in 0..4 {
             if q * 32 >= n { break }
-            let o: Bits = Bits { b: [], now: 0, have: 0 }
-            for k in q * 32..q * 32 + 32 { o.put(if k < n { d[k] } else { 0 }, w[q]) }
-            out.b.push_bytes(o.done())
+            pack_32(mut out.b, d, q * 32, n, w[q])
         }
         i += n
     }
@@ -320,11 +387,117 @@ fn plain(l: Leaf, a: u64, b: u64) -> Vec<u8> {
 fn whole_at(l: Leaf, i: u64) -> u64 { let v: u64 = slab.widen(l.f.kind, l.values.bits(i)); if l.f.kind is .U32 { signed32(v) } else { v } }
 
 /// The first bytes of all values, then the second, and so on. Makes measurements pack better.
-fn split(b: Vec<u8>, w: u64) -> Vec<u8> {
-    let n: u64 = b.len() / w
-    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+fn split(b: [u8], w: u64) -> Vec<u8> {
+    let n: u64 = b.len / w
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len)
     for k in 0..w { for i in 0..n { out.push(b[i * w + k]) } }
     out
+}
+
+priv const EMPTY_SLOT: u32 = 0xFFFF_FFFF
+
+@inline @overflow(wrap) fn mix64(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let h2: u64 = (h ^ (h >> 27)) * 0x94D0_49BB_1331_11EB
+    h2 ^ (h2 >> 31)
+}
+
+fn codes_blobs(l: Leaf, n: u64, most: u64) -> Option<(slab.Column, Vec<u32>)> {
+    let c: view slab.Column = l.values
+    let which: Vec<u32> = Vec.with_capacity<u32>(std.num.min(n, 4096))
+    let hashes: Vec<u64> = []
+    let spans: Vec<(u64, u64)> = []
+    let cap: u64 = 1024
+    let mask: u64 = cap - 1
+    let slots: Vec<u32> = Vec.filled(cap, EMPTY_SLOT)
+    let bytes: u64 = 0
+    for i in 0..n {
+        let (a, b) = c.range_at(i)
+        let cur: [u8] = c.data[a..b]
+        let h: u64 = slab.sum(cur)
+        let pos: u64 = h & mask
+        let found: u32 = EMPTY_SLOT
+        loop {
+            let e: u32 = slots[pos]
+            if e == EMPTY_SLOT { break }
+            let idx: u64 = e.to_u64()
+            if hashes[idx] == h {
+                let sp: (u64, u64) = spans[idx]
+                if sp.1 - sp.0 == b - a && c.data[sp.0..sp.1] == cur { found = e; break }
+            }
+            pos = (pos + 1) & mask
+        }
+        if found == EMPTY_SLOT {
+            if spans.len() == most { return .None }
+            bytes += b - a
+            if bytes > 1_000_000 { return .None }
+            let k: u32 = spans.len().to_u32()
+            hashes.push(h)
+            spans.push((a, b))
+            slots[pos] = k
+            found = k
+            if spans.len() * 2 >= cap {
+                cap *= 2
+                mask = cap - 1
+                let grown: Vec<u32> = Vec.filled(cap, EMPTY_SLOT)
+                for code in 0..spans.len() {
+                    let p: u64 = hashes[code] & mask
+                    while grown[p] != EMPTY_SLOT { p = (p + 1) & mask }
+                    grown[p] = code.to_u32()
+                }
+                slots = move grown
+            }
+        }
+        which.push(found)
+    }
+    let out: slab.Column = c.like()
+    out.data.reserve(bytes)
+    out.ends.reserve(spans.len() * 4)
+    for sp in spans { out.push_blob(c.data[sp.0..sp.1]) }
+    .Some((move out, move which))
+}
+
+fn codes_numbers(l: Leaf, n: u64, most: u64) -> Option<(slab.Column, Vec<u32>)> {
+    let c: view slab.Column = l.values
+    let which: Vec<u32> = Vec.with_capacity<u32>(std.num.min(n, 4096))
+    let keys: Vec<u64> = []
+    let cap: u64 = 1024
+    let mask: u64 = cap - 1
+    let slots: Vec<u32> = Vec.filled(cap, EMPTY_SLOT)
+    for i in 0..n {
+        let v: u64 = c.bits(i)
+        let pos: u64 = mix64(v) & mask
+        let found: u32 = EMPTY_SLOT
+        loop {
+            let e: u32 = slots[pos]
+            if e == EMPTY_SLOT { break }
+            if keys[e.to_u64()] == v { found = e; break }
+            pos = (pos + 1) & mask
+        }
+        if found == EMPTY_SLOT {
+            if keys.len() == most { return .None }
+            let k: u32 = keys.len().to_u32()
+            keys.push(v)
+            slots[pos] = k
+            found = k
+            if keys.len() * 2 >= cap {
+                cap *= 2
+                mask = cap - 1
+                let grown: Vec<u32> = Vec.filled(cap, EMPTY_SLOT)
+                for code in 0..keys.len() {
+                    let p: u64 = mix64(keys[code]) & mask
+                    while grown[p] != EMPTY_SLOT { p = (p + 1) & mask }
+                    grown[p] = code.to_u32()
+                }
+                slots = move grown
+            }
+        }
+        which.push(found)
+    }
+    let out: slab.Column = c.like()
+    out.data.reserve(keys.len() * l.f.kind.width())
+    for v in keys { out.push_bits(v) }
+    .Some((move out, move which))
 }
 
 /// The different values in a column, and which of them each one is. Gives up when there are too many
@@ -333,25 +506,7 @@ fn codes(l: Leaf) -> Option<(slab.Column, Vec<u32>)> {
     let n: u64 = l.values.len()
     let most: u64 = std.num.min(n / 4, 65_536)
     if most < 2 || l.f.kind is .Bool | .Fixed { return .None }
-    let which: Vec<u32> = Vec.with_capacity<u32>(n)
-    let first: Vec<u64> = []
-    let numbers: std.Map<u64, u32> = std.Map.new()
-    let texts: std.Map<Vec<u8>, u32> = std.Map.new()
-    let bytes: u64 = 0
-    for i in 0..n {
-        let next: u32 = first.len().to_u32()
-        let k: u32 = if l.f.kind.is_blob() { let b: Vec<u8> = l.values.blob(i); texts.lookup(b) ?? next } else { numbers.lookup(l.values.bits(i)) ?? next }
-        if k == next {
-            if first.len() == most { return .None }
-            first.push(i)
-            if l.f.kind.is_blob() { let b: Vec<u8> = l.values.blob(i); bytes += b.len(); if bytes > 1_000_000 { return .None }; texts.insert(move b, k) } else { numbers.insert(l.values.bits(i), k) }
-        }
-        which.push(k)
-    }
-    let out: slab.Column = l.values.like()
-    for i in first { out.append(l.values, i, i + 1) }
-    out.materialize()
-    .Some((move out, move which))
+    if l.f.kind.is_blob() { codes_blobs(l, n, most) } else { codes_numbers(l, n, most) }
 }
 
 // ---- Pages ----
@@ -363,23 +518,26 @@ struct Chunk { path: Vec<str>, kind: u64, ways: Vec<u64>, values: u64, at: u64, 
 /// A page, with its header. `full` is how big it was before packing.
 struct Page { b: Vec<u8>, full: u64 }
 
-fn Page.of(kind: u64, raw: Vec<u8>, about: Vec<u8>) -> Page {
-    let small: Vec<u8> = std.compress.zstd.compress(raw)
+fn Page.of_compressed(kind: u64, raw_len: u64, small: [u8], about: Vec<u8>) -> Page {
     let h: Out = Out.new()
-    h.number(1, I32, kind); h.number(2, I32, raw.len()); h.number(3, I32, small.len())
+    h.number(1, I32, kind); h.number(2, I32, raw_len); h.number(3, I32, small.len)
     h.head(4, I32)
     h.varint(zigzag(signed32(std.hash.crc32(small).to_u64())))
     h.inside(if kind == 0 { 5 } else { 7 }, about)
     let b: Vec<u8> = h.done()
-    let full: u64 = b.len() + raw.len()
+    let full: u64 = b.len() + raw_len
     b.push_bytes(small)
     Page { b: move b, full }
+}
+
+fn Page.of(kind: u64, raw: Vec<u8>, about: Vec<u8>, mut sc: std.compress.zstd.CompressScratch) -> Page {
+    Page.of_compressed(kind, raw.len(), std.compress.zstd.compress_with_scratch(raw, mut sc), about)
 }
 
 /// The values from `a` to `b`, encoded one way.
 fn encoded(l: Leaf, way: u64, which: Vec<u32>, wide: u64, a: u64, b: u64) -> Vec<u8> {
     if way == BY_CODE { let out: Vec<u8> = [wide.to_u8()]; out.push_bytes(runs(which.view_of()[a..b], wide)); return out }
-    if way == SPLIT { return split(plain(l, a, b), width(l)) }
+    if way == SPLIT { let w: u64 = l.f.kind.width(); return split(l.values.data[a * w..b * w], w) }
     if way == DELTA { let v: Vec<u64> = Vec.with_capacity<u64>(b - a); for i in a..b { v.push(whole_at(l, i)) }; return steps(v, width(l) == 4) }
     plain(l, a, b)
 }
@@ -393,8 +551,8 @@ const PAGE_BYTES: u64 = 1_000_000
 struct Span { i: u64, to: u64, a: u64, b: u64 }
 
 /// One column of a group, as pages in order.
-fn column(l: Leaf) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
-    let n: u64 = l.def.len()
+fn column(l: Leaf, zpool: slab.Pool<std.compress.zstd.CompressScratch>) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
+    let n: u64 = if l.most_def == 0 { l.values.len() } else { l.def.len() }
     let have: u64 = l.values.len()
     let kind: u64 = physical(l.f)
     // Tries every way that suits it on the first values, and keeps the smallest.
@@ -408,12 +566,25 @@ fn column(l: Leaf) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
     let entry: Leaf = Leaf { path: [], f: l.f.clone(), values: move book, def: [], rep: [], most_def: 0, most_rep: 0 }
     let some: u64 = std.num.min(have, 20_000)
     let best: (u64, u64) = (PLAIN, std.u64.MAX)
+    let sc: std.compress.zstd.CompressScratch = zpool.pop() ?? std.compress.zstd.CompressScratch.new()
+    let zbuf: Vec<u8> = []
+    let dict_raw_len: u64 = 0
+    let dict_small: Vec<u8> = []
     for w in ways {
         // Pictures only have one way, and packing them twice would take twice as long.
         if ways.len() == 1 { break }
-        let size: u64 = if some == 0 { 0 } else { std.compress.zstd.compress(encoded(l, w, which, wide, 0, some)).len() }
+        let size: u64 = 0
+        if some > 0 {
+            zbuf.clear()
+            size = std.compress.zstd.compress_with_scratch_into(encoded(l, w, which, wide, 0, some), mut sc, mut zbuf)
+        }
         // The list of different values counts in proportion.
-        if w == BY_CODE { size += std.compress.zstd.compress(plain(entry, 0, entry.values.len())).len() * some / have }
+        if w == BY_CODE {
+            let dict_raw: Vec<u8> = plain(entry, 0, entry.values.len())
+            dict_raw_len = dict_raw.len()
+            dict_small = std.compress.zstd.compress_with_scratch(dict_raw, mut sc)
+            size += dict_small.len() * some / have
+        }
         if size < best.1 { best = (w, size) }
     }
     let way: u64 = best.0
@@ -425,7 +596,7 @@ fn column(l: Leaf) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
         c.book = .Some(0)
         let about: Out = Out.new()
         about.number(1, I32, entry.values.len()); about.number(2, I32, PLAIN)
-        out.push(Page.of(2, plain(entry, 0, entry.values.len()), about.done()))
+        out.push(Page.of_compressed(2, dict_raw_len, dict_small, about.done()))
         c.at = out[0].b.len()
     }
     let each: u64 = if l.f.kind.is_blob() && have > 0 { l.values.data.len() / have + 4 } else { std.num.max(1, width(l)) }
@@ -435,30 +606,38 @@ fn column(l: Leaf) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
     loop {
         // Up to the last row that starts within reach, but always at least one.
         let to: u64 = std.num.min(n, i + most)
-        while to < n && l.rep[to] != 0 { to += 1 }
+        if l.most_rep > 0 { while to < n && l.rep[to] != 0 { to += 1 } }
         let next: u64 = v
         if l.most_def == 0 { next += to - i } else { for k in i..to { if l.def[k] == l.most_def { next += 1 } } }
         spans.push(Span { i, to, a: v, b: next })
         i = to; v = next
         if i >= n { break }
     }
-    if spans.len() == 1 { out.push(values_page(l, way, which, wide, spans[0])) }
-    else {
-        let made: Vec<Page> = std.tasks.par_map_dynamic(spans, 1) { s => values_page(l, way, which, wide, s) }
+    if spans.len() == 1 {
+        out.push(values_page(l, way, which, wide, spans[0], mut sc))
+        zpool.push(move sc)
+    } else {
+        zpool.push(move sc)
+        let made: Vec<Page> = std.tasks.par_map_dynamic(spans, 1) { s =>
+            let wsc: std.compress.zstd.CompressScratch = zpool.pop() ?? std.compress.zstd.CompressScratch.new()
+            let pg: Page = values_page(l, way, which, wide, s, mut wsc)
+            zpool.push(move wsc)
+            pg
+        }
         for x in move made { out.push(move x) }
     }
     for x in out { c.size += x.b.len(); c.full += x.full }
     (move out, move c)
 }
 
-fn values_page(l: Leaf, way: u64, which: Vec<u32>, wide: u64, s: Span) -> Page {
+fn values_page(l: Leaf, way: u64, which: Vec<u32>, wide: u64, s: Span, mut sc: std.compress.zstd.CompressScratch) -> Page {
     let raw: Vec<u8> = []
-    levels(mut raw, l.rep.view_of()[s.i..s.to], l.most_rep)
-    levels(mut raw, l.def.view_of()[s.i..s.to], l.most_def)
+    if l.most_rep > 0 { levels(mut raw, l.rep.view_of()[s.i..s.to], l.most_rep) }
+    if l.most_def > 0 { levels(mut raw, l.def.view_of()[s.i..s.to], l.most_def) }
     raw.push_bytes(encoded(l, way, which, wide, s.a, s.b))
     let about: Out = Out.new()
     about.number(1, I32, s.to - s.i); about.number(2, I32, way); about.number(3, I32, RLE); about.number(4, I32, RLE)
-    Page.of(0, raw, about.done())
+    Page.of(0, raw, about.done(), mut sc)
 }
 
 fn physical(f: slab.Field) -> u64 { let x: Vec<Node> = []; shape(mut x, f, MUST); x[0].kind ?? BYTES }
@@ -466,31 +645,50 @@ fn physical(f: slab.Field) -> u64 { let x: Vec<Node> = []; shape(mut x, f, MUST)
 /// How many nulls, and the lowest and highest number, so a reader can skip what it doesn't need.
 fn stats(l: Leaf) -> Vec<u8> {
     let o: Out = Out.new()
-    let nulls: u64 = 0
-    if l.most_def > 0 { for x in l.def { if x < l.most_def { nulls += 1 } } }
+    let nulls: u64 = if l.most_def > 0 { l.def.len() - l.values.len() } else { 0 }
     o.number(3, I64, nulls)
     let c: view slab.Column = l.values
     let k: slab.Kind = l.f.kind
-    if c.len() == 0 || k.is_blob() || k is .Fixed | .F16 | .Bool { return o.done() }
+    let n: u64 = c.len()
+    if n == 0 || k.is_blob() || k is .Fixed | .F16 | .Bool { return o.done() }
     let (lo, hi): (u64, u64) = (0, 0)
-    for i in 0..c.len() {
-        // Something that isn't a number makes them useless.
-        if k.is_float() && !(value(c, i) == value(c, i)) { return o.done() }
-        if i == 0 || less(c, k, i, lo) { lo = i }
-        if i == 0 || less(c, k, hi, i) { hi = i }
+    if k.is_float() {
+        let lo_v: f64 = slab.plot_value(k, c.bits(0))
+        if !(lo_v == lo_v) { return o.done() }
+        let hi_v: f64 = lo_v
+        for i in 1..n {
+            let x: f64 = slab.plot_value(k, c.bits(i))
+            if !(x == x) { return o.done() }
+            if x < lo_v { lo_v = x; lo = i }
+            if x > hi_v { hi_v = x; hi = i }
+        }
+        let (a, b): (Vec<u8>, Vec<u8>) = (plain(l, lo, lo + 1), plain(l, hi, hi + 1))
+        // Zero can be there with either sign, and only one of them would be found.
+        if lo_v == 0.0 { a[a.len() - 1] = 0x80 }
+        if hi_v == 0.0 { b[b.len() - 1] = 0 }
+        o.blob(5, b); o.blob(6, a)
+        return o.done()
+    }
+    if k.is_signed() {
+        let lo_v: i64 = slab.widen(k, c.bits(0)).to_i64()
+        let hi_v: i64 = lo_v
+        for i in 1..n {
+            let x: i64 = slab.widen(k, c.bits(i)).to_i64()
+            if x < lo_v { lo_v = x; lo = i }
+            if x > hi_v { hi_v = x; hi = i }
+        }
+    } else {
+        let lo_v: u64 = c.bits(0)
+        let hi_v: u64 = lo_v
+        for i in 1..n {
+            let x: u64 = c.bits(i)
+            if x < lo_v { lo_v = x; lo = i }
+            if x > hi_v { hi_v = x; hi = i }
+        }
     }
     let (a, b): (Vec<u8>, Vec<u8>) = (plain(l, lo, lo + 1), plain(l, hi, hi + 1))
-    // Zero can be there with either sign, and only one of them would be found.
-    if k.is_float() && value(c, lo) == 0.0 { a[a.len() - 1] = 0x80 }
-    if k.is_float() && value(c, hi) == 0.0 { b[b.len() - 1] = 0 }
     o.blob(5, b); o.blob(6, a)
     o.done()
-}
-
-fn value(c: slab.Column, i: u64) -> f64 { slab.plot_value(c.kind, c.bits(i)) }
-
-fn less(c: slab.Column, k: slab.Kind, i: u64, j: u64) -> bool {
-    if k.is_float() { value(c, i) < value(c, j) } else if k.is_signed() { slab.widen(k, c.bits(i)).to_i64() < slab.widen(k, c.bits(j)).to_i64() } else { c.bits(i) < c.bits(j) }
 }
 
 // ---- Tables ----
@@ -534,14 +732,16 @@ fn heft(c: slab.ColumnInfo, small: bool) -> u64 {
 /// Whether bytes will look like a list of numbers.
 fn spelled_out(f: slab.Field) -> bool { f.kind is .Bytes && (f.note(slab.rrd.TYPE) ?? "").starts_with("list<uint8") }
 
-fn sizes(p: slab.Part, k: slab.Block) -> slab.Got<Vec<Size>> needs { std.os.Libc, slab.Mem } {
-    try {
-        let shelf: slab.Shelf = slab.Shelf.new()
+fn sizes(p: slab.Part, k: slab.Block, shelves: slab.Shelves) -> slab.Got<Vec<Size>> needs { std.os.Libc, slab.Mem } {
+    let shelf: slab.Shelf = shelves.take()
+    let res: slab.Got<Vec<Size>> = try {
         let out: Vec<Size> = []
         let f: view Vec<slab.Field> = p.o.schemas[k.channel.to_u64()].fields
         for c in p.listing(k, mut shelf)? { out.push(Size { room: c.room(), heft: heft(c, spelled_out(f[out.len()])), none: c.all_null || (c.kind.is_blob() && c.kids[0].count == 0) }) }
         .Yes(move out)
     } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+    shelves.give(move shelf)
+    res
 }
 
 fn Table.new(name: str, part: u64, clocks: u64, path: str, app: str, recording: str) -> Table {
@@ -650,6 +850,8 @@ fn Table.jobs(t: Table, which: u64, mut out: Vec<Job>) {
 /// main clock, goes up all the way from `first` to `last`.
 struct Cut { leaves: Vec<Leaf>, sorted: bool, first: i64, last: i64 }
 
+fn is_flat_leaf(f: slab.Field) -> bool { !(f.kind is .List | .Struct) && (!(f.kind is .Fixed) || raw_bytes(f)) }
+
 fn cut(t: Table, j: Job, move got: Vec<slab.Column>) -> Cut fails { slab.Refused } {
     let x: Cut = Cut { leaves: [], sorted: j.a == 0 && t.clocks > 0, first: std.i64.MAX, last: std.i64.MIN }
     let i: u64 = j.a
@@ -660,22 +862,53 @@ fn cut(t: Table, j: Job, move got: Vec<slab.Column>) -> Cut fails { slab.Refused
             for k in 0..n { let v: i64 = c.bits(k).to_i64(); if v < x.last { x.sorted = false; break }; x.last = v }
             if n > 0 { x.first = c.bits(0).to_i64() }
         }
-        let p: Places = Places { at: Vec.with_capacity<u32>(n), def: Vec.zeroed_u8(n), rep: Vec.zeroed_u8(n) }
-        for k in 0..n { p.at.push(k.to_u32()) }
-        apart(mut x.leaves, [], t.fields[i], c, move p, 0, 0, i < t.clocks)?
+        let must: bool = i < t.clocks
+        if is_flat_leaf(t.fields[i]) {
+            if c.valid.len() == 0 {
+                let def: Vec<u8> = if must { [] } else { Vec.filled(n, 1u8) }
+                x.leaves.push(Leaf { path: [t.fields[i].name.clone()], f: t.fields[i].clone(), values: move c, def: move def, rep: [], most_def: if must { 0 } else { 1 }, most_rep: 0 })
+            } else {
+                let all_valid: bool = true
+                for b in c.valid { if b == 0 { all_valid = false; break } }
+                if all_valid {
+                    let def: Vec<u8> = if must { [] } else { std.mem.take(mut c.valid) }
+                    c.valid.clear()
+                    x.leaves.push(Leaf { path: [t.fields[i].name.clone()], f: t.fields[i].clone(), values: move c, def: move def, rep: [], most_def: if must { 0 } else { 1 }, most_rep: 0 })
+                } else {
+                    let values: slab.Column = c.like()
+                    let k: u64 = 0
+                    while k < n {
+                        if c.valid[k] == 0 { k += 1; continue }
+                        let end: u64 = k + 1
+                        while end < n && c.valid[end] != 0 { end += 1 }
+                        values.append(c, k, end)
+                        k = end
+                    }
+                    values.valid.clear()
+                    let def: Vec<u8> = if must { [] } else { std.mem.take(mut c.valid) }
+                    x.leaves.push(Leaf { path: [t.fields[i].name.clone()], f: t.fields[i].clone(), values: move values, def: move def, rep: [], most_def: if must { 0 } else { 1 }, most_rep: 0 })
+                }
+            }
+        } else {
+            let p: Places = Places { at: Vec.with_capacity<u32>(n), def: Vec.zeroed_u8(n), rep: [] }
+            for k in 0..n { p.at.push(k.to_u32()) }
+            apart(mut x.leaves, [], t.fields[i], c, move p, 0, 0, must)?
+        }
         i += 1
     }
     x
 }
 
-fn cut_block(p: slab.Part, k: slab.Block, t: Table, j: Job) -> slab.Got<Cut> needs { std.os.Libc, slab.Mem } {
+fn cut_block(p: slab.Part, k: slab.Block, t: Table, j: Job, shelves: slab.Shelves) -> slab.Got<Cut> needs { std.os.Libc, slab.Mem } {
     try {
-        let shelf: slab.Shelf = slab.Shelf.new()
-        .Yes(cut(t, j, p.columns(k, t.pick[j.a], t.pick[j.b - 1] + 1, mut shelf)?)?)
+        let shelf: slab.Shelf = shelves.take()
+        let got: slab.Got<Vec<slab.Column>> = try { .Yes(p.columns(k, t.pick[j.a], t.pick[j.b - 1] + 1, mut shelf)?) } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+        shelves.give(move shelf)
+        .Yes(cut(t, j, slab.Got.out(move got)?)?)
     } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
 }
 
-fn make(parts: Vec<slab.Part>, t: Table, j: Job) -> slab.Got<Bundle> needs { std.tasks.Tasks, std.os.Libc, slab.Mem } {
+fn make(parts: Vec<slab.Part>, t: Table, j: Job, shelves: slab.Shelves, zpool: slab.Pool<std.compress.zstd.CompressScratch>) -> slab.Got<Bundle> needs { std.tasks.Tasks, std.os.Libc, slab.Mem } {
     try {
         let x: Bundle = Bundle { pages: [], chunks: [], sorted: false }
         if j.a == j.b { return .Yes(move x) }
@@ -686,12 +919,12 @@ fn make(parts: Vec<slab.Part>, t: Table, j: Job) -> slab.Got<Bundle> needs { std
         let at: u64 = 0
         while at < turn.blocks.len() {
             let to: u64 = std.num.min(turn.blocks.len(), at + std.num.max(1, turn.blocks.len() * STEP / std.num.max(STEP, j.heft)))
-            let some: Vec<slab.Got<Cut>> = std.tasks.par_map_dynamic(turn.blocks.slice(at, to), 1) { b => cut_block(parts[t.part], parts[t.part].o.blocks[b], t, j) }
+            let some: Vec<slab.Got<Cut>> = std.tasks.par_map_dynamic(turn.blocks.view_of()[at..to], 1) { b => cut_block(parts[t.part], parts[t.part].o.blocks[b], t, j, shelves) }
             for m in move some { all.add(slab.Got.out(move m)?, if at == 0 { turn.blocks.len() } else { 1 }) }
             at = to
         }
         x.sorted = all.sorted
-        let done: Vec<(Vec<Page>, Chunk)> = std.tasks.par_map_dynamic(all.leaves, 1) { l => column(l) }
+        let done: Vec<(Vec<Page>, Chunk)> = std.tasks.par_map_dynamic(all.leaves, 1) { l => column(l, zpool) }
         for d in move done { let (pages, c) = move d; for p in move pages { x.pages.push(move p) }; x.chunks.push(move c) }
         .Yes(move x)
     } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
@@ -923,9 +1156,11 @@ fn Plan.name(mut o: Plan, path: str) -> str {
 
 fn plan(parts: Vec<slab.Part>, mut done: Saved) -> Plan needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let o: Plan = Plan { tables: [], used: std.Set.new() }
+    let shelves: slab.Shelves = slab.Shelves.new()
+    defer slab.Shelves.done(move shelves)
     for i in 0..parts.len() {
         let p: view slab.Part = parts[i]
-        let every: Vec<slab.Got<Vec<Size>>> = std.tasks.par_map_dynamic(p.o.blocks, 16) { k => sizes(p, k) }
+        let every: Vec<slab.Got<Vec<Size>>> = std.tasks.par_map_dynamic(p.o.blocks, 16) { k => sizes(p, k, shelves) }
         let known: Vec<Vec<Size>> = []
         for x in move every { known.push(slab.Got.out(move x)?) }
         for c in 0..p.o.schemas.len() {
@@ -975,6 +1210,10 @@ fn write(parts: Vec<slab.Part>, to: slab.Swap) -> Saved needs { std.tasks.Tasks,
         if tables[i].name.contains("/") { std.sys.Fs.make_dir_all("${to.draft}/${std.path.parent(tables[i].name) ?? ""}")? }
     }
 
+    let shelves: slab.Shelves = slab.Shelves.new()
+    defer slab.Shelves.done(move shelves)
+    let zpool: slab.Pool<std.compress.zstd.CompressScratch> = slab.Pool.new<std.compress.zstd.CompressScratch>()
+    defer slab.Pool.done(move zpool)
     let pen: Pen = Pen.new()
     let made: Vec<Bundle> = []
     let (from, next): (u64, u64) = (0, 0)
@@ -984,8 +1223,8 @@ fn write(parts: Vec<slab.Part>, to: slab.Swap) -> Saved needs { std.tasks.Tasks,
         while end < jobs.len() && (end == next || n + jobs[end].heft <= ROUND) { n += jobs[end].heft; end += 1 }
         // While this round is made, the one before is written.
         let (now, put) = scope {
-            let a = fork { std.tasks.par_map_dynamic(jobs.slice(next, end), 1) { j => make(parts, tables[j.table], j) } }
-            let b: std.Result<(), std.sys.IoError> = try pen.put(to, tables, jobs.slice(from, next), move made)
+            let a = fork { std.tasks.par_map_dynamic(jobs.view_of()[next..end], 1) { j => make(parts, tables[j.table], j, shelves, zpool) } }
+            let b: std.Result<(), std.sys.IoError> = try pen.put(to, tables, jobs.view_of()[from..next], move made)
             (std.tasks.Task.join_ok(move a), move b)
         }
         let _ = put?

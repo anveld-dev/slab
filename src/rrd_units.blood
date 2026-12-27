@@ -28,7 +28,13 @@ struct Measures { path: str, tables: Vec<Vec<Measure>>, known: std.Map<str, u64>
 fn Measures.new(path: str) -> Measures { Measures { path: path.clone(), tables: [], known: std.Map.new(), runs: [], tidy: true } }
 
 /// A table as text, which is another one for every other table.
-fn key_of(table: Vec<Measure>) -> str { let out: str = ""; for m in table { for s in [m.component.clone(), m.unit.clone(), m.item.clone(), m.derived.clone()] { out.push("${s.len()} $s") } }; out }
+fn key_of(table: Vec<Measure>) -> str {
+    let out: str = ""
+    for m in table {
+        out.push("${m.component.len()} ${m.component}${m.unit.len()} ${m.unit}${m.item.len()} ${m.item}${m.derived.len()} ${m.derived}")
+    }
+    out
+}
 
 fn Measures.table(mut m: Measures, move t: Vec<Measure>) -> u64 {
     let key: str = key_of(t)
@@ -163,10 +169,10 @@ fn measured_paths(o: slab.Opened, stores: Vec<u64>) -> (Vec<(u64, Measures)>, Ve
 
 /// Writes down which units a file's rows are in. `firsts` are the numbers of each block's first row, for rows that
 /// don't have an ID yet.
-fn Export.units(mut e: Export, p: slab.Part, stores: Vec<u64>, hi: u64, firsts: Vec<u64>) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+fn Export.units(mut e: Export, p: slab.Part, stores: Vec<u64>, hi: u64, firsts: Vec<u64>, shelves: slab.Shelves, lz4: slab.Pool<Lz4Work>) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let (all, to) = measured_paths(p.o, stores)
     if all.is_empty() { return }
-    let shelf: slab.Shelf = slab.Shelf.new()
+    let shelf: slab.Shelf = shelves.take()
     for i in 0..p.o.blocks.len() {
         let b: slab.Block = p.o.blocks[i]
         let (k, table) = to[b.channel.to_u64()]
@@ -174,15 +180,25 @@ fn Export.units(mut e: Export, p: slab.Part, stores: Vec<u64>, hi: u64, firsts: 
         let s: view slab.Schema = p.o.schemas[b.channel.to_u64()]
         if !s.ids { all[k].1.add(Run { hi, lo: firsts[i], n: b.rows.to_u64(), table }); continue }
         let ids: Vec<slab.Column> = p.columns(b, s.clocks.to_u64(), s.first_value(), mut shelf)?
-        for j in 0..ids[0].len() { let lo: u64 = ids[1].bits(j); if lo < std.u64.MAX { all[k].1.add(Run { hi: ids[0].bits(j), lo, n: 1, table }) } }
+        let n: u64 = ids[0].len()
+        if n > 0 && ids[0].repr == slab.REPR_CONST && ids[1].repr == slab.REPR_LINEAR && ids[1].repr_b == 1 && ids[1].repr_a <= std.u64.MAX - n {
+            all[k].1.add(Run { hi: ids[0].repr_a, lo: ids[1].repr_a, n, table })
+        } else {
+            for j in 0..n { let lo: u64 = ids[1].bits(j); if lo < std.u64.MAX { all[k].1.add(Run { hi: ids[0].bits(j), lo, n: 1, table }) } }
+        }
     }
-    for store in 0..e.stores.len() {
-        let mine: Vec<Measures> = [x.1.in_order() for x in all if x.0 == store]
-        if !mine.is_empty() { e.say_units(store, move mine)? }
+    shelves.give(move shelf)
+    let by_store: Vec<Vec<Measures>> = [[] for _ in 0..e.stores.len()]
+    for (store, m) in move all { m.in_order(); by_store[store].push(move m) }
+    let work: Lz4Work = lz4.pop() ?? Lz4Work.new()
+    for store in 0..by_store.len() {
+        let mine: Vec<Measures> = std.mem.take(mut by_store[store])
+        if !mine.is_empty() { e.say_units(store, move mine, mut work)? }
     }
+    give_lz4(lz4, move work)
 }
 
-fn Export.say_units(mut e: Export, store: u64, move all: Vec<Measures>) fails { slab.Refused } {
+fn Export.say_units(mut e: Export, store: u64, move all: Vec<Measures>, mut work: Lz4Work) fails { slab.Refused } {
     let runs: u64 = 0
     for m in all { runs += m.runs.len() }
     if runs > MOST_RUNS { return }
@@ -190,47 +206,54 @@ fn Export.say_units(mut e: Export, store: u64, move all: Vec<Measures>) fails { 
     let (s, cols) = units_property(all)
     // Rerun puts chunks in the order of their IDs. With one this low it comes before the rows it's about.
     let lo: u64 = own_number(e.stores[store].0, s.path, []) >> 16
-    let (b, look, said) = arrow_message(s, move cols, e.stores[store].0, Marks { hi: 0, lo, first_row: lo })?
+    let (b, look, said) = arrow_message_with(s, move cols, e.stores[store].0, Marks { hi: 0, lo, first_row: lo }, mut work)?
     e.put(store, move b, move look, move said, mut .None)
 }
 
-/// The same with its tables sorted, so that the order of a file's channels makes no difference.
-fn Measures.in_order(m: Measures) -> Measures {
-    let old: Measures = m.clone()
-    old.settle()
-    let out: Measures = Measures.new(m.path)
-    let keys: Vec<(str, u64)> = [(key_of(old.tables[i]), i) for i in 0..old.tables.len()]
+/// Sorts its tables in place, so that the order of a file's channels makes no difference.
+fn Measures.in_order(mut m: Measures) {
+    m.settle()
+    let n: u64 = m.tables.len()
+    if n <= 1 { return }
+    let keys: Vec<(str, u64)> = [(key_of(m.tables[i]), i) for i in 0..n]
     keys.sort_by { a, b => std.text.cmp(a.0, b.0) }
-    let now: Vec<u64> = Vec.filled(keys.len(), 0u64)
-    for k in keys { now[k.1] = out.table(old.tables[k.1].clone()) }
-    for r in old.runs { out.runs.push(Run { hi: r.hi, lo: r.lo, n: r.n, table: now[r.table] }) }
-    out
+    let old_tables: Vec<Vec<Measure>> = std.mem.take(mut m.tables)
+    m.known = std.Map.new()
+    let now: Vec<u64> = Vec.filled(n, 0u64)
+    for (key, orig) in move keys {
+        let idx: u64 = m.tables.len()
+        now[orig] = idx
+        m.known.insert(move key, idx)
+        m.tables.push(std.mem.take(mut old_tables[orig]))
+    }
+    for r in mut m.runs { r.table = now[r.table] }
 }
 
 // ---- And back ----
 
-/// What's in one of the property's lists, or nothing if it isn't as we write it.
-fn units_list(s: slab.Schema, cols: Vec<slab.Column>, name: str, kind: slab.Kind) -> Option<slab.Column> {
+/// Which column holds one of the property's lists, or nothing if it isn't as we write it.
+fn units_col(s: slab.Schema, cols: Vec<slab.Column>, name: str, kind: slab.Kind) -> Option<u64> {
     let .Some(i) = s.find("$UNITS_OF:$name") else { return .None }
     if !(cols[i].kind is .List) || cols[i].len() != 1 || cols[i].is_null(0) { return .None }
-    let kid: slab.Column = cols[i].kids[0].clone()
+    let kid: view slab.Column = cols[i].kids[0]
     if kid.kind != kind || kid.valid.len() > 0 || cols[i].range_at(0) != (0, kid.len()) { return .None }
-    .Some(move kid)
+    .Some(i)
 }
 
 /// The units in a chunk, or nothing if it isn't a property of ours that makes sense. Then it's a reading like any other.
 fn units_in(s: slab.Schema, cols: Vec<slab.Column>) -> Option<Vec<Measures>> {
     if !s.path.starts_with(PROPERTIES) || s.clocks != 0 { return .None }
-    let .Some(paths) = units_list(s, cols, "path", .Text) else { return .None }
-    let .Some(components) = units_list(s, cols, "component", .Text) else { return .None }
-    let .Some(units) = units_list(s, cols, "unit", .Text) else { return .None }
-    let .Some(items) = units_list(s, cols, "item_unit", .Text) else { return .None }
-    let .Some(sets) = units_list(s, cols, "set", .U64) else { return .None }
-    let .Some(rows) = units_list(s, cols, "rows", .U64) else { return .None }
+    let .Some(i_paths) = units_col(s, cols, "path", .Text) else { return .None }
+    let .Some(i_components) = units_col(s, cols, "component", .Text) else { return .None }
+    let .Some(i_units) = units_col(s, cols, "unit", .Text) else { return .None }
+    let .Some(i_items) = units_col(s, cols, "item_unit", .Text) else { return .None }
+    let .Some(i_sets) = units_col(s, cols, "set", .U64) else { return .None }
+    let .Some(i_rows) = units_col(s, cols, "rows", .U64) else { return .None }
+    let rows: view slab.Column = cols[i_rows].kids[0]
     if rows.len() % 4 != 0 { return .None }
-    let marks: Option<slab.Column> = units_list(s, cols, "derived", .Text)
-    if marks.is_none() && s.find("$UNITS_OF:derived").is_some() { return .None }
-    let .Some(tables) = read_tables(paths, components, units, items, sets, marks) else { return .None }
+    let i_marks: Option<u64> = units_col(s, cols, "derived", .Text)
+    if i_marks.is_none() && s.find("$UNITS_OF:derived").is_some() { return .None }
+    let .Some(tables) = read_tables(cols, [i_paths, i_components, i_units, i_items, i_sets], i_marks) else { return .None }
     let out: Vec<Measures> = []
     let at: Vec<(u64, u64)> = []
     for (path, t) in move tables {
@@ -247,9 +270,14 @@ fn units_in(s: slab.Schema, cols: Vec<slab.Column>) -> Option<Vec<Measures>> {
 }
 
 /// The co-indexed lists of the property have one entry for each component.
-priv fn read_tables(paths: slab.Column, components: slab.Column, units: slab.Column, items: slab.Column, sets: slab.Column, marks: Option<slab.Column>) -> Option<Vec<(str, Vec<Measure>)>> {
+priv fn read_tables(cols: Vec<slab.Column>, ids: [u64; 5], marks: Option<u64>) -> Option<Vec<(str, Vec<Measure>)>> {
+    let paths: view slab.Column = cols[ids[0]].kids[0]
+    let components: view slab.Column = cols[ids[1]].kids[0]
+    let units: view slab.Column = cols[ids[2]].kids[0]
+    let items: view slab.Column = cols[ids[3]].kids[0]
+    let sets: view slab.Column = cols[ids[4]].kids[0]
     let n: u64 = paths.len()
-    if marks is .Some(c) && c.len() != n { return .None }
+    if marks is .Some(m) && cols[m].kids[0].len() != n { return .None }
     if components.len() != n || units.len() != n || items.len() != n || sets.len() != n { return .None }
     // The tables come one after the other, and have a path each.
     let tables: Vec<(str, Vec<Measure>)> = []
@@ -257,7 +285,7 @@ priv fn read_tables(paths: slab.Column, components: slab.Column, units: slab.Col
         let k: u64 = sets.bits(i)
         if k == tables.len() { tables.push((paths.text(i), [])) }
         if k >= tables.len() || k != tables.len() - 1 || tables[k].0 != paths.text(i) { return .None }
-        let mark: str = if marks is .Some(c) { c.text(i) } else { "" }
+        let mark: str = if marks is .Some(m) { cols[m].kids[0].text(i) } else { "" }
         if mark != "" && slab.Derived.read(mark).is_none() { return .None }
         let x: Measure = Measure { component: components.text(i), unit: units.text(i), item: items.text(i), derived: move mark }
         // They're sorted, so none is there twice.
@@ -274,9 +302,11 @@ fn Reading.learn(mut r: Reading, recording: u32, move all: Vec<Measures>) {
     for m in move all {
         let key: str = "$recording ${m.path}"
         let .Some(k) = r.measured.lookup(key) else { r.measured.insert(move key, r.units.len()); r.units.push(move m); continue }
-        for x in m.runs { let t: u64 = r.units[k].table(m.tables[x.table].clone()); r.units[k].add(Run { hi: x.hi, lo: x.lo, n: x.n, table: t }) }
-        // One without any rows counts too, see `Measures.agreed`.
-        for t in m.tables { let _ = r.units[k].table(t.clone()) }
+        let Measures { tables, runs, .. } = move m
+        let remap: Vec<u64> = Vec.with_capacity<u64>(tables.len())
+        // Every table counts even without rows, see `Measures.agreed`.
+        for t in move tables { remap.push(r.units[k].table(move t)) }
+        for x in runs { r.units[k].add(Run { hi: x.hi, lo: x.lo, n: x.n, table: remap[x.table] }) }
     }
 }
 
@@ -344,7 +374,25 @@ priv fn Measures.by_origin(m: Measures, move w: Work) -> Vec<Work> {
 
 fn Measures.give(m: Measures, move x: Piece, bare: Vec<u64>) -> Vec<Piece> {
     let (clocks, near): (u64, u64) = (x.s.clocks.to_u64(), 0)
-    let rows: Vec<u64> = [m.find(x.cols[clocks].bits(j), x.cols[clocks + 1].bits(j), mut near) for j in 0..x.cols[clocks].len()]
+    let n: u64 = x.cols[clocks].len()
+    // Common fast path: one table covers every row in the chunk (so `agreed` equals table 0 too).
+    if m.tables.len() == 1 && !m.runs.is_empty() && n > 0 {
+        let all_zero: bool = true
+        for j in 0..n {
+            if m.find(x.cols[clocks].bits(j), x.cols[clocks + 1].bits(j), mut near) != 0 { all_zero = false; break }
+        }
+        if all_zero {
+            if x.s.note(slab.DERIVED).is_none() && m.calculations() {
+                let mark: str = m.origin(0)
+                if mark != "" { x.s.notes.push((slab.DERIVED, move mark)) }
+            }
+            for i in bare { put_unit(unit_in(m.tables[0], x.s.fields[i].name), mut x.s.fields[i], mut x.cols[i]) }
+            x.key = x.s.packed()
+            return [move x]
+        }
+        near = 0
+    }
+    let rows: Vec<u64> = if m.runs.is_empty() { Vec.filled(n, NOBODY) } else { [m.find(x.cols[clocks].bits(j), x.cols[clocks + 1].bits(j), mut near) for j in 0..n] }
     let todo: Vec<Work> = m.by_origin(Work { x: move x, rows: move rows, next: 0 })
     let out: Vec<Piece> = []
     while (try todo.pop()) is .Ok(w) {

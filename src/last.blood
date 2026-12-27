@@ -128,10 +128,14 @@ pub fn blur_between(parts: Vec<Part>, n: Name, clock: str, from_above: bool, fro
 fn blurs_in(parts: Vec<Part>, some: (u64, u64), mut kit: Kit) -> Vec<(Name, str, Blur)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let out: Vec<(Name, str, Blur)> = []
     let known: Set<str> = Set.new()
+    let single: bool = some.1 - some.0 == 1
     for p in some.0..some.1 {
-        if some.1 - some.0 == 1 && !parts[p].blurred { continue }
+        if single && !parts[p].blurred { continue }
         for s in parts[p].o.schemas {
             if s.role != READINGS || parts[p].by_channel[s.channel.to_u64()].is_empty() { continue }
+            if single && s.notes.is_empty() && !parts[p].has_clear(s.path, true) {
+                if parts[p].by_path.lookup(s.path) is .Some(at) { if parts[p].path_channels[at].len() == 1 { continue } }
+            }
             let r: view Recording = parts[p].o.recordings[s.recording.to_u64()]
             let clocks: Vec<str> = if s.clocks == 0 { [""] } else { [s.fields[c].name.clone() for c in 0..s.clocks.to_u64()] }
             for i in s.first_value()..s.fields.len() { for clock in clocks {
@@ -146,14 +150,25 @@ fn blurs_in(parts: Vec<Part>, some: (u64, u64), mut kit: Kit) -> Vec<(Name, str,
 }
 
 fn Heard.blur(h: Heard, parts: Vec<Part>, from: i64, to: i64, mut kit: Kit) -> Blur needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    h.blur_with(parts, from, to, false, mut kit)?
+}
+
+fn Heard.has_blur(h: Heard, parts: Vec<Part>, from: i64, to: i64, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    h.blur_with(parts, from, to, true, mut kit)?.any()
+}
+
+fn Heard.blur_with(h: Heard, parts: Vec<Part>, from: i64, to: i64, any_only: bool, mut kit: Kit) -> Blur needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !h.still && from > to { return Blur.none() }
     let out: Blur = Blur.none()
     let some: Vec<Vec<u64>> = h.at_once(from)
     let k: u64 = 0
     while k < some.len() {
+        if !h.still && h.all[some[k][0]].lo > to { break }
         let open: bool = false
         if h.suspect(some[k]) {
             let ends: Vec<(i64, i64)> = h.moments_in_doubt(parts, some[k], from, to, mut kit)?
             for (at, next) in ends { out.moments += 1; out.add(at, next); open = next == std.i64.MAX }
+            if any_only && out.any() { return out }
         }
         k += 1
         // It stays that way until someone says something again.
@@ -170,13 +185,13 @@ fn Heard.blur(h: Heard, parts: Vec<Part>, from: i64, to: i64, mut kit: Kit) -> B
 pub fn doubt_at(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if !may_blur(parts) { return false }
     let h: Heard = heard(parts, (0, parts.len()), n, clock, from_above)
-    if h.still { return blur_between(parts, n, clock, from_above, 0, 0, mut kit)?.any() }
+    if h.still { return h.has_blur(parts, 0, 0, mut kit)? }
     let last: Option<i64> = .None
     for (a, b, want) in [(0u64, h.own, Want.Any), (h.own, h.all.len(), Want.ClockedYes)] {
         if last_of(parts, mut kit, [x for x in h.all[a..b] if !x.still], t, want)? is .Some(x) { last = .Some(std.num.max(x.rank.t, last ?? x.rank.t)) }
     }
     let .Some(at) = last else { return false }
-    blur_between(parts, n, clock, from_above, at, at, mut kit)?.any()
+    h.has_blur(parts, at, at, mut kit)?
 }
 
 fn Blur.add(mut b: Blur, from: i64, to: i64) {
@@ -187,37 +202,80 @@ fn Blur.add(mut b: Blur, from: i64, to: i64) {
 /// Whether some of a field's rows on this clock might not be there, or say something else. Then nothing is certain that goes
 /// by which rows there are, like when a value was first past a limit.
 pub fn may_not_be_there(parts: Vec<Part>, n: Name, clock: str) -> bool {
-    parts.any({ p => p.blurred }) && places(parts, n, clock).any({ x => parts[x.part].o.schema_of(x.block).note(MAYBE).is_some() })
+    if !parts.any({ p => p.blurred }) { return false }
+    let all: Vec<Place> = []
+    places_fast(parts, (0, parts.len()), n, clock, mut all)
+    all.any({ x => parts[x.part].o.schema_of(x.block).note(MAYBE).is_some() })
 }
 
 /// Whether a field has a value without a clock that's in doubt. That one counts at any time.
 pub fn still_in_doubt(parts: Vec<Part>, n: Name) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    if !may_blur(parts) || !places(parts, n, "").any({ x => x.still }) { return false }
-    blur_of(parts, n, "", true, mut Kit.new())?.any()
+    if !may_blur(parts) { return false }
+    let all: Vec<Place> = []
+    places_fast(parts, (0, parts.len()), n, "", mut all)
+    if !all.any({ x => x.still }) { return false }
+    let kit: Kit = Kit.new()
+    heard(parts, (0, parts.len()), n, "", true).has_blur(parts, std.i64.MIN, std.i64.MAX, mut kit)?
 }
 
 /// The blocks in some files with a say in a value: first `values` with the value itself, then clears on its own path up to `own`, and then
 /// the ones above. If the value has no clock anywhere it's `still`, and only what has none counts.
-struct Heard { all: Vec<Place>, values: u64, own: u64, sure: Vec<Sure>, books: Vec<str>, still: bool, brought: Vec<bool>, item: str }
+struct Heard { all: Vec<Place>, values: u64, own: u64, sure: Vec<Sure>, books: Vec<u64>, still: bool, brought: Vec<bool>, item: str }
+
+fn places_fast(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str, mut out: Vec<Place>) {
+    for p in some.0..some.1 {
+        let .Some(at) = parts[p].by_path.lookup(n.path) else { continue }
+        for s in parts[p].path_channels[at] { places_on(parts, p, s, n, clock, mut out) }
+    }
+}
 
 fn heard(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str, from_above: bool) -> Heard {
-    let all: Vec<Place> = places_in(parts, some, n, clock)
+    let all: Vec<Place> = []
+    places_fast(parts, some, n, clock, mut all)
     let (values, own): (u64, u64) = (all.len(), all.len())
     // A value without a clock is the only one that counts.
     let still: bool = all.any({ x => x.still })
-    if n.field != CLEAR && parts.any({ p => p.clears }) {
-        let above: Name = n.at(CLEAR)
-        for x in places_in(parts, some, above, clock) { all.push(x) }
-        own = all.len()
-        while from_above {
-            let .Some(up) = parent(above.path) else { break }
-            above.path = up
-            for x in places_in(parts, some, above, clock) { all.push(x) }
+    if n.field != CLEAR {
+        let any_clear: bool = false
+        for p in some.0..some.1 { if parts[p].has_clear(n.path, from_above) { any_clear = true; break } }
+        if any_clear {
+            let above: Name = n.at(CLEAR)
+            places_fast(parts, some, above, clock, mut all)
+            own = all.len()
+            while from_above {
+                let .Some(up) = parent(above.path) else { break }
+                above.path = up
+                places_fast(parts, some, above, clock, mut all)
+            }
         }
     }
-    let sure: Vec<Sure> = [parts[x.part].o.schema_of(x.block).sure(clock) for x in all]
-    let books: Vec<str> = [parts[x.part].o.schema_of(x.block).book() for x in all]
-    Heard { brought: [parts[x.part].o.schema_of(x.block).rests_on_import() for x in all], all: move all, values, own, sure: move sure, books: move books, still, item: n.item.clone() }
+    let sure: Vec<Sure> = Vec.with_capacity<Sure>(all.len())
+    let books: Vec<u64> = Vec.with_capacity<u64>(all.len())
+    let brought: Vec<bool> = Vec.with_capacity<bool>(all.len())
+    let book_ids: Map<str, u64> = Map.new()
+    let cache: Map<(u64, u32), (Sure, u64, bool)> = Map.new()
+    let (has_prev, prev_key, prev_val): (bool, (u64, u32), (Sure, u64, bool)) = (false, (0, 0), (.Known, 0, false))
+    for x in all {
+        let ch: u32 = parts[x.part].o.blocks[x.block].channel
+        let key: (u64, u32) = (x.part, ch)
+        let val: (Sure, u64, bool) = if has_prev && key == prev_key { prev_val }
+            else if cache.lookup(key) is .Some(v) { v }
+            else {
+                let s: view Schema = parts[x.part].o.schemas[ch.to_u64()]
+                let su: Sure = s.sure(clock)
+                let br: bool = !s.notes.is_empty() && s.rests_on_import()
+                let bstr: str = s.book()
+                let bid: u64 = if bstr == "" { 0 } else if book_ids.lookup(bstr) is .Some(id) { id } else { let id: u64 = book_ids.len() + 1; book_ids.insert(move bstr, id); id }
+                let v: (Sure, u64, bool) = (su, bid, br)
+                cache.insert(key, v)
+                v
+            }
+        has_prev = true; prev_key = key; prev_val = val
+        sure.push(val.0)
+        books.push(val.1)
+        brought.push(val.2)
+    }
+    Heard { brought: move brought, all: move all, values, own, sure: move sure, books: move books, still, item: n.item.clone() }
 }
 
 fn Heard.says(h: Heard, i: u64) -> Says { if i < h.values { .Value } else if i < h.own { .Own } else { .Above } }
@@ -242,21 +300,49 @@ fn Heard.at_once(h: Heard, from: i64) -> Vec<Vec<u64>> {
 fn Heard.suspect(h: Heard, some: Vec<u64>) -> bool { some.any({ i => h.sure[i] != .Known || h.strangers(some[0], i) }) }
 
 /// Whether nothing says which of two rows comes first: they're in different files, and their IDs aren't from one source.
-fn Heard.strangers(h: Heard, a: u64, b: u64) -> bool { h.all[a].part != h.all[b].part && !(h.brought[a] && h.brought[b]) && (h.books[a] == "" || h.books[a] != h.books[b]) }
+fn Heard.strangers(h: Heard, a: u64, b: u64) -> bool { h.all[a].part != h.all[b].part && !(h.brought[a] && h.brought[b]) && (h.books[a] == 0 || h.books[a] != h.books[b]) }
 
 /// The first time at which one of these blocks says something.
 fn Heard.first_said(h: Heard, parts: Vec<Part>, some: Vec<u64>, mut kit: Kit) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let voices: Vec<Voice> = []
-    for i in some { voices_in(parts, h.all[i], i, h.says(i), mut kit, mut voices)? }
     let first: Option<i64> = .None
-    for v in voices { first = .Some(std.num.min(v.t, first ?? v.t)) }
+    for i in some {
+        let x: Place = h.all[i]
+        if first is .Some(t) { if x.lo >= t { break } }
+        if first_voice_in(parts, x, h.says(i), mut kit)? is .Some(t) { first = .Some(std.num.min(t, first ?? t)) }
+    }
+    first
+}
+
+fn first_voice_in(parts: Vec<Part>, x: Place, how: Says, mut kit: Kit) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[x.part]
+    let g: Page = kit.open(parts, x.part, x.block)?
+    let real: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+    let want: Vec<u64> = if how is .Above { [x.column, x.clock] } else { [x.clock] }
+    let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
+    let rows: u64 = p.o.blocks[x.block].rows.to_u64()
+    let clk: u64 = want.len() - 1
+    let first: Option<i64> = .None
+    if kit.sorted(g, x.clock) && !kit.gaps(g, x.clock) {
+        for row in 0..rows {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            first = .Some(kit.bit_u64(l, clk, row).to_i64())
+            break
+        }
+    } else {
+        for row in 0..rows {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            let t: i64 = kit.bit_u64(l, clk, row).to_i64()
+            first = .Some(std.num.min(t, first ?? t))
+        }
+    }
+    kit.close(move g, move l)
     first
 }
 
 /// Every moment in these blocks at which it's in doubt what counts, and the last one before something else is said.
 fn Heard.moments_in_doubt(h: Heard, parts: Vec<Part>, some: Vec<u64>, since: i64, until: i64, mut kit: Kit) -> Vec<(i64, i64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let voices: Vec<Voice> = []
-    for i in some { voices_in(parts, h.all[i], i, h.says(i), mut kit, mut voices)? }
+    for i in some { voices_in(parts, h.all[i], i, h.says(i), since, until, mut kit, mut voices)? }
     voices.sort_by { a, b => if a.t != b.t { a.t.cmp(b.t) } else if a.place != b.place { a.place.cmp(b.place) } else { a.row.cmp(b.row) } }
     // Only what's at a moment that could be in doubt has to be read.
     let (asked, ends): (Vec<Voice>, Vec<(u64, u64, i64)>) = ([], [])
@@ -284,17 +370,50 @@ fn Heard.moments_in_doubt(h: Heard, parts: Vec<Part>, some: Vec<u64>, since: i64
 @derive(Copy, Eq)
 enum Says { Value, Own, Above }
 
-/// The rows of block `i` that have something to say.
-fn voices_in(parts: Vec<Part>, x: Place, i: u64, how: Says, mut kit: Kit, mut out: Vec<Voice>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+/// The rows of block `i` that have something to say within `[since, until]`, plus the next row after `until`.
+fn voices_in(parts: Vec<Part>, x: Place, i: u64, how: Says, since: i64, until: i64, mut kit: Kit, mut out: Vec<Voice>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let p: view Part = parts[x.part]
     let g: Page = kit.open(parts, x.part, x.block)?
     let real: Vec<u8> = p.reals(mut g, x.column, mut kit)?
     let want: Vec<u64> = if how is .Above { [x.column] } else { [] }
     if !x.still { want.push(x.clock) }
     let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
-    for row in 0..p.o.blocks[x.block].rows.to_u64() {
-        if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
-        out.push(Voice { t: if x.still { 0 } else { kit.bit_u64(l, want.len() - 1, row).to_i64() }, place: i, row, key: if how is .Value { 0 } else { CLEARED } })
+    let rows: u64 = p.o.blocks[x.block].rows.to_u64()
+    let key: u64 = if how is .Value { 0 } else { CLEARED }
+    if x.still {
+        for row in 0..rows {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            out.push(Voice { t: 0, place: i, row, key })
+        }
+        kit.close(move g, move l)
+        return
+    }
+    let clk: u64 = want.len() - 1
+    if kit.sorted(g, x.clock) && !kit.gaps(g, x.clock) {
+        let start: u64 = if since == std.i64.MIN { 0 } else { kit.lower_bit(l, clk, since) }
+        let end: u64 = std.num.max(start, if until == std.i64.MAX { rows } else { kit.lower_bit(l, clk, until + 1) })
+        for row in start..end {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            out.push(Voice { t: kit.bit_u64(l, clk, row).to_i64(), place: i, row, key })
+        }
+        for row in end..rows {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            out.push(Voice { t: kit.bit_u64(l, clk, row).to_i64(), place: i, row, key })
+            break
+        }
+    } else {
+        let after: Option<(i64, u64)> = .None
+        for row in 0..rows {
+            if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+            let t: i64 = kit.bit_u64(l, clk, row).to_i64()
+            if t < since { continue }
+            if t > until {
+                if after is .Some(a) { if t < a.0 { after = .Some((t, row)) } } else { after = .Some((t, row)) }
+                continue
+            }
+            out.push(Voice { t, place: i, row, key })
+        }
+        if after is .Some(a) { out.push(Voice { t: a.0, place: i, row: a.1, key }) }
     }
     kit.close(move g, move l)
 }

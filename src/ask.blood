@@ -16,7 +16,7 @@ pub const CLEAR: str = "Clear:is_recursive"
 /// `known_lost` is how many of the blocks it has lost are already noted on the recordings they were from.
 /// With `only_packs`, its header is only called bad because of damaged packs, see `leave_bad`. `blurred` says that some of
 /// it could be in doubt, see `last.blood`. `front` is only there if it's `sealed` and read from where it is.
-pub struct Part { front: Front, fd: Source, data: Vec<u8>, pub o: Opened, told: Vec<Recording>, by_channel: Vec<Vec<u64>>, clears: bool, long: u64, known_lost: u64, only_packs: bool, blurred: bool, cut: Map<u64, Cut>, shorter: u64, sealed: bool }
+pub struct Part { front: Front, fd: Source, data: Vec<u8>, pub o: Opened, told: Vec<Recording>, by_channel: Vec<Vec<u64>>, by_path: Map<str, u64>, path_channels: Vec<Vec<u64>>, clear_paths: Set<str>, clears: bool, long: u64, known_lost: u64, only_packs: bool, blurred: bool, cut: Map<u64, Cut>, shorter: u64, sealed: bool }
 
 /// A block that `leave_bad` kept only some columns of: the channel it was on, and the numbers its columns had there.
 /// The channels made for those are the last ones of a `Part`, and there are `shorter` of them.
@@ -124,19 +124,64 @@ fn Opened.prepare_index(mut o: Opened, rows: Option<Counts>) -> (Vec<Recording>,
     (move told, move by_channel, clears)
 }
 
+fn Opened.path_index(o: Opened) -> (Map<str, u64>, Vec<Vec<u64>>, Set<str>) {
+    let by_path: Map<str, u64> = Map.new()
+    let path_channels: Vec<Vec<u64>> = []
+    let clear_paths: Set<str> = Set.new()
+    for i in 0..o.schemas.len() {
+        let s: view Schema = o.schemas[i]
+        if s.role != READINGS { continue }
+        if by_path.lookup(s.path) is .Some(at) { path_channels[at].push(i) } else { let at: u64 = path_channels.len(); by_path.insert(s.path.clone(), at); path_channels.push([i]) }
+        if s.find(CLEAR).is_some() { let _ = clear_paths.insert(s.path.clone()) }
+    }
+    (move by_path, move path_channels, move clear_paths)
+}
+
+fn Part.reindex_paths(mut p: Part) {
+    let (by_path, path_channels, clear_paths) = p.o.path_index()
+    p.clears = !clear_paths.is_empty()
+    p.by_path = move by_path
+    p.path_channels = move path_channels
+    p.clear_paths = move clear_paths
+}
+
+fn Part.has_clear(p: Part, path: str, from_above: bool) -> bool {
+    if !p.clears { return false }
+    if p.clear_paths.contains(path) { return true }
+    if !from_above { return false }
+    let b: [u8] = path
+    let end: u64 = b.len
+    while end > 1 {
+        let cut: u64 = end
+        while cut > 0 && (b[cut - 1] != 47 || escaped(b, cut - 1)) { cut -= 1 }
+        if cut == 0 { return false }
+        if cut == 1 {
+            if b.len > 2 && b[1] == 95 && b[2] == 95 { return false }
+            return p.clear_paths.contains("/")
+        }
+        if p.clear_paths.contains(path[0..cut - 1]) { return true }
+        end = cut - 1
+    }
+    false
+}
+
 fn Part.with(move fd: Source, move data: Vec<u8>, move o: Opened) -> Part { Part.of(move fd, move data, move o, Front.empty(), .None) }
 
 fn Part.of(move fd: Source, move data: Vec<u8>, move o: Opened, move front: Front, rows: Option<Counts>) -> Part {
     let (told, by_channel, clears) = o.prepare_index(rows)
+    let (by_path, path_channels, clear_paths) = o.path_index()
     let (long, blurred, sealed): (u64, bool, bool) = (data.len(), o.blurred(), front.on())
     // In memory it's back to how it was before sealing.
     if !fd.on() { front = Front.empty() }
-    Part { front: move front, fd: move fd, data: move data, o: move o, told: move told, by_channel: move by_channel, clears, long, known_lost: 0, only_packs: false, blurred, cut: Map.new(), shorter: 0, sealed }
+    Part { front: move front, fd: move fd, data: move data, o: move o, told: move told, by_channel: move by_channel, by_path: move by_path, path_channels: move path_channels, clear_paths: move clear_paths, clears, long, known_lost: 0, only_packs: false, blurred, cut: Map.new(), shorter: 0, sealed }
 }
 
 /// A file still being written: no index yet, so the caller says which blocks to read.
 pub fn Part.live(move fd: std.os.Fd, id: u64, schemas: Vec<Schema>) -> Part {
-    Part { front: Front.empty(), fd: Source.file(move fd), data: [], o: Opened { id, schemas: schemas.clone(), recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }, told: [], by_channel: [], clears: false, long: 0, known_lost: 0, only_packs: false, blurred: false, cut: Map.new(), shorter: 0, sealed: false }
+    let o: Opened = Opened { id, schemas: schemas.clone(), recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
+    let (by_path, path_channels, clear_paths) = o.path_index()
+    let clears: bool = !clear_paths.is_empty()
+    Part { front: Front.empty(), fd: Source.file(move fd), data: [], o: move o, told: [], by_channel: [], by_path: move by_path, path_channels: move path_channels, clear_paths: move clear_paths, clears, long: 0, known_lost: 0, only_packs: false, blurred: false, cut: Map.new(), shorter: 0, sealed: false }
 }
 
 /// For tests that damage a file in memory.
@@ -164,9 +209,17 @@ fn Part.bytes(p: Part, at: u64, n: u64) -> Vec<u8> needs { std.os.Libc, Mem } fa
 
 /// Every column of a block, read in one go.
 pub fn Part.everything(p: Part, k: Block) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let b: Vec<u8> = p.bytes(k.at, k.end() - k.at)?
+    let shop: Shop = Shop.new()
     let out: Vec<Column> = []
-    for c in p.what_stayed(b, k)? { out.push(decode_column(b, k.at, c)?) }
+    if !p.fd.on() {
+        let end: u64 = k.end()
+        if k.at > p.data.len() || end < k.at || end - k.at > p.data.len() - k.at { fail Damaged { at: k.at } }
+        let b: [u8] = p.data[k.at..end]
+        for c in p.what_stayed(b, k)? { out.push(decode_column_with(b, k.at, c, mut shop)?) }
+        return out
+    }
+    let b: Vec<u8> = p.bytes(k.at, k.end() - k.at)?
+    for c in p.what_stayed(b, k)? { out.push(decode_column_with(b, k.at, c, mut shop)?) }
     out
 }
 
@@ -186,7 +239,10 @@ fn places(parts: Vec<Part>, n: Name, clock: str) -> Vec<Place> { places_in(parts
 /// The same in the files from `some.0` up to `some.1`.
 fn places_in(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str) -> Vec<Place> {
     let out: Vec<Place> = []
-    for p in some.0..some.1 { for s in 0..parts[p].o.schemas.len() { places_on(parts, p, s, n, clock, mut out) } }
+    for p in some.0..some.1 {
+        let .Some(idx) = parts[p].by_path.lookup(n.path) else { continue }
+        for s in parts[p].path_channels[idx] { places_on(parts, p, s, n, clock, mut out) }
+    }
     out
 }
 
@@ -194,7 +250,8 @@ fn places_in(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str) -> Vec<Pla
 fn places_off(parts: Vec<Part>, n: Name, clock: str) -> Vec<Place> {
     let out: Vec<Place> = []
     for p in 0..parts.len() {
-        for c in 0..parts[p].o.schemas.len() {
+        let .Some(idx) = parts[p].by_path.lookup(n.path) else { continue }
+        for c in parts[p].path_channels[idx] {
             let s: view Schema = parts[p].o.schemas[c]
             if s.clocks > 0 && s.find_clock(clock).is_none() { places_on(parts, p, c, n, s.fields[0].name, mut out) }
         }
@@ -343,18 +400,19 @@ pub fn latest_in(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, t: i64, fr
 
 /// Where that value is, before anything in it is unpacked.
 fn last_seen(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, t: i64, from_above: bool) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let .Some(h) = last_row(parts, mut kit, n, clock, t, .Any)? else { return .None }
-    let clears: bool = false
-    for p in parts { clears = clears || p.clears }
-    if clears && n.field != CLEAR {
+    let clears: bool = n.field != CLEAR && parts.any({ p => p.has_clear(n.path, from_above) })
+    let .Some(h) = last_of_in(parts, mut kit, places(parts, n, clock), t, .Any, clears)? else { return .None }
+    if clears {
         let above: Name = n.at(CLEAR)
         let own: bool = true
         loop {
             // Above, only clears that reach down matter. A later one that doesn't can't undo them.
-            if last_row(parts, mut kit, above, clock, t, if own { .Any } else if h.from.still { .StillYes } else { .ClockedYes })? is .Some(c) {
-                let newer: bool = h.rank.after(c.rank)
-                let hidden: bool = if c.from.still { !(h.from.still && newer) } else { !h.from.still && !newer }
-                if hidden { return .None }
+            if parts.any({ p => p.clear_paths.contains(above.path) }) {
+                if last_of_in(parts, mut kit, places(parts, above, clock), t, if own { .Any } else if h.from.still { .StillYes } else { .ClockedYes }, true)? is .Some(c) {
+                    let newer: bool = h.rank.after(c.rank)
+                    let hidden: bool = if c.from.still { !(h.from.still && newer) } else { !h.from.still && !newer }
+                    if hidden { return .None }
+                }
             }
             if !from_above { break }
             own = false
@@ -376,13 +434,12 @@ fn says_yes(c: Column, i: u64) -> bool {
 /// The path above, down to `/`. Rerun's own paths, which start with `/__`, are left out of that. A
 /// slash after a backslash is part of a name.
 fn parent(path: str) -> Option<str> {
-    let b: [u8] = std.bytes.of_str(path)
+    let b: [u8] = path
     let cut: u64 = b.len
     while cut > 0 && (b[cut - 1] != 47 || escaped(b, cut - 1)) { cut -= 1 }
     if cut == 0 || b.len <= 1 { return .None }
     if cut == 1 { return if b.len > 2 && b[1] == 95 && b[2] == 95 { .None } else { .Some("/") } }
-    let up: Option<str> = try std.text.from_utf8_slice(b[0..cut - 1])
-    up
+    .Some(path[0..cut - 1].clone())
 }
 
 /// Whether an odd number of backslashes comes before byte `at`.
@@ -428,88 +485,145 @@ fn all_yes(c: ColumnInfo) -> bool {
 }
 
 fn last_of(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, t: i64, want: Want) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if all.is_empty() { return .None }
+    let p0: view Part = parts[all[0].part]
+    let path0: str = p0.o.schemas[p0.o.blocks[all[0].block].channel.to_u64()].path
+    let need_ids: bool = parts.any({ pt => pt.has_clear(path0, true) })
+    last_of_in(parts, mut kit, all, t, want, need_ids)?
+}
+
+fn last_of_in(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, t: i64, want: Want, need_ids: bool) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let only_yes: bool = want != .Any
     let still: bool = want == .StillYes
     for x in all { if x.still && !only_yes { still = true } }
-    // Start with the block that could hold the latest row, and stop once no other could beat it.
-    let order: Vec<Key> = []
+    // Find the best candidate block and the second-highest upper bound in O(n) before sorting.
+    let count: u64 = 0
+    let best_i: u64 = 0
+    let best_t: i64 = std.i64.MIN
+    let second_t: i64 = std.i64.MIN
     for i in 0..all.len() {
         if all[i].still != still || (!still && all[i].lo > t) { continue }
-        order.push(Key { t: if still { 0 } else { std.num.min(all[i].hi, t) }, i })
+        let ct: i64 = if still { 0 } else { std.num.min(all[i].hi, t) }
+        if count == 0 { best_t = ct; best_i = i }
+        else if ct >= best_t { second_t = best_t; best_t = ct; best_i = i }
+        else if count == 1 || ct > second_t { second_t = ct }
+        count += 1
     }
-    order.sort_by { a, b => if a.t == b.t { b.i.cmp(a.i) } else { b.t.cmp(a.t) } }
-    let any_clears: bool = false
-    for pt in parts { any_clears = any_clears || pt.clears }
+    if count == 0 { return .None }
     let best: Option<Hit> = .None
+    if last_in_place(parts, mut kit, all[best_i], t, still, only_yes, need_ids, count == 1, count > 1, second_t, mut best)? { return best }
+    if count == 1 { return best }
+    if best is .Some(b) { if second_t < b.rank.t { return best } }
+    // Start with the remaining block that could hold the latest row, and stop once no other could beat it.
+    let order: Vec<Key> = []
+    for i in 0..all.len() {
+        if i == best_i || all[i].still != still || (!still && all[i].lo > t) { continue }
+        let ct: i64 = if still { 0 } else { std.num.min(all[i].hi, t) }
+        if best is .Some(b) { if ct < b.rank.t { continue } }
+        order.push(Key { t: ct, i })
+    }
+    if order.len() > 1 { order.sort_by { a, b => if a.t == b.t { b.i.cmp(a.i) } else { b.t.cmp(a.t) } } }
     for oi in 0..order.len() {
         let c: Key = order[oi]
         if best is .Some(b) { if c.t < b.rank.t { break } }
-        let x: Place = all[c.i]
-        let p: view Part = parts[x.part]
-        let k: Block = p.o.blocks[x.block]
-        let s: view Schema = p.o.schemas[k.channel.to_u64()]
-        let rows: u64 = k.rows.to_u64()
-        let g: Page = kit.open(parts, x.part, x.block)?
-        // Single-row static block with no other blocks and no clears: skip reading row IDs.
-        if still && !only_yes && !any_clears && order.len() == 1 && rows == 1 && !kit.gaps(g, x.column) {
-            best = .Some(Hit { rank: Rank { t: 0, hi: 0, lo: 0, place: (x.part << 32) + x.block, row: 0 }, from: x })
-            kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] })
-            break
+        let has_next: bool = oi + 1 < order.len()
+        let next_t: i64 = if has_next { order[oi + 1].t } else { std.i64.MIN }
+        if last_in_place(parts, mut kit, all[c.i], t, still, only_yes, need_ids, false, has_next, next_t, mut best)? { break }
+    }
+    best
+}
+
+/// Inspects one candidate block, updating `best`. Returns true if no later block can beat or tie `best`.
+fn last_in_place(parts: Vec<Part>, mut kit: Kit, x: Place, t: i64, still: bool, only_yes: bool, need_ids: bool, alone: bool, has_next: bool, next_t: i64, mut best: Option<Hit>) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[x.part]
+    let k: Block = p.o.blocks[x.block]
+    let s: view Schema = p.o.schemas[k.channel.to_u64()]
+    let rows: u64 = k.rows.to_u64()
+    let g: Page = kit.open(parts, x.part, x.block)?
+    // Single-row static block with no other blocks and no clears: skip reading row IDs.
+    if still && !only_yes && !need_ids && alone && rows == 1 && !kit.gaps(g, x.column) {
+        best = .Some(Hit { rank: Rank { t: 0, hi: 0, lo: 0, place: (x.part << 32) + x.block, row: 0 }, from: x })
+        kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] })
+        return true
+    }
+    let sorted: bool = !still && kit.sorted(g, x.clock)
+    let clks: u64 = s.clocks.to_u64()
+    let need_yes: bool = only_yes && (g.home > 0 || !all_yes(g.cols[x.column]))
+    if sorted {
+        let l: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+        let to: u64 = if t == std.i64.MAX { rows } else { kit.lower_bit(l, 0, t + 1) }
+        if to == 0 || (if best is .Some(b) { kit.bit_u64(l, 0, to - 1).to_i64() < b.rank.t } else { false }) {
+            kit.close(move g, move l)
+            return false
         }
-        // Which rows have a value, and when. What the values are can wait.
+        let v: Loaded = Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] }
         let real: Vec<u8> = []
-        if only_yes {
-            if g.home > 0 || !all_yes(g.cols[x.column]) {
-                let v: Loaded = p.pull(mut g, [x.column], [], false, mut kit)?
-                for i in 0..rows { real.push(if says_yes_in(kit, v, v.tops[0], i) { 1 } else { 0 }) }
-                kit.free(v)
+        if need_yes {
+            v = try { p.pull(mut g, [x.column], [], false, mut kit)? } catch {
+                std.os.Errno { code } => { kit.free(l); kit.shut_page(g); fail std.os.Errno { code } },
+                Damaged { at } => { kit.free(l); kit.shut_page(g); fail Damaged { at } },
             }
-        } else { real = p.reals(mut g, x.column, mut kit)? }
-        let sorted: bool = !still && kit.sorted(g, x.clock)
-        let clks: u64 = s.clocks.to_u64()
-        if sorted {
-            let l: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
-            let to: u64 = if t == std.i64.MAX { rows } else { kit.lower_bit(l, 0, t + 1) }
+            while to > 0 {
+                if best is .Some(b) { if kit.bit_u64(l, 0, to - 1).to_i64() < b.rank.t { to = 0; break } }
+                if says_yes_in(kit, v, v.tops[0], to - 1) { break }
+                to -= 1
+            }
+        } else if !only_yes {
+            real = try { p.reals(mut g, x.column, mut kit)? } catch {
+                std.os.Errno { code } => { kit.free(l); kit.shut_page(g); fail std.os.Errno { code } },
+                Damaged { at } => { kit.free(l); kit.shut_page(g); fail Damaged { at } },
+            }
             while to > 0 && real.len() > 0 && real[to - 1] == 0 { to -= 1 }
-            let from: u64 = if to == 0 { 0 } else { kit.lower_bit(l, 0, kit.bit_u64(l, 0, to - 1).to_i64()) }
-            if from < to {
-                let at: i64 = kit.bit_u64(l, 0, to - 1).to_i64()
-                let tie_other: bool = any_clears || (if best is .Some(b) { b.rank.t == at } else { false }) || (oi + 1 < order.len() && order[oi + 1].t >= at)
+        }
+        let done: bool = false
+        if to > 0 {
+            let at: i64 = kit.bit_u64(l, 0, to - 1).to_i64()
+            if !(if best is .Some(b) { at < b.rank.t } else { false }) {
+                let from: u64 = kit.lower_bit(l, 0, at)
+                let tie_other: bool = need_ids || (if best is .Some(b) { b.rank.t == at } else { false }) || (has_next && next_t >= at)
                 if !s.ids || (to - from == 1 && !tie_other) {
                     let r: Rank = Rank { t: at, hi: 0, lo: 0, place: (x.part << 32) + x.block, row: to - 1 }
                     if best is .Some(b) { if r.after(b.rank) { best = .Some(Hit { rank: r, from: x }) } } else { best = .Some(Hit { rank: r, from: x }) }
-                    kit.close(move g, move l)
-                    if !tie_other { break }
-                    continue
+                    done = !tie_other
+                } else {
+                    let ids: Loaded = try { p.pull(mut g, [clks, clks + 1], [], false, mut kit)? } catch {
+                        std.os.Errno { code } => { if need_yes { kit.free(v) }; kit.free(l); kit.shut_page(g); fail std.os.Errno { code } },
+                        Damaged { at } => { if need_yes { kit.free(v) }; kit.free(l); kit.shut_page(g); fail Damaged { at } },
+                    }
+                    for i in from..to {
+                        if need_yes { if !says_yes_in(kit, v, v.tops[0], i) { continue } }
+                        else if real.len() > 0 && real[i] == 0 { continue }
+                        let r: Rank = Rank { t: at, hi: kit.bit_u64(ids, 0, i), lo: kit.bit_u64(ids, 1, i), place: (x.part << 32) + x.block, row: i }
+                        if best is .Some(b) { if !r.after(b.rank) { continue } }
+                        best = .Some(Hit { rank: r, from: x })
+                    }
+                    kit.free(ids)
                 }
-                let ids: Loaded = p.pull(mut g, [clks, clks + 1], [], false, mut kit)?
-                for i in from..to {
-                    if real.len() > 0 && real[i] == 0 { continue }
-                    let r: Rank = Rank { t: at, hi: kit.bit_u64(ids, 0, i), lo: kit.bit_u64(ids, 1, i), place: (x.part << 32) + x.block, row: i }
-                    if best is .Some(b) { if !r.after(b.rank) { continue } }
-                    best = .Some(Hit { rank: r, from: x })
-                }
-                kit.free(ids)
             }
-            kit.close(move g, move l)
-            continue
         }
-        let want_cols: Vec<u64> = []
-        if !still { want_cols.push(x.clock) }
-        if s.ids { want_cols.push(clks); want_cols.push(clks + 1) }
-        let l: Loaded = p.pull(mut g, want_cols, [], false, mut kit)?
-        let first_id: u64 = if still { 0 } else { 1 }
-        for i in 0..rows {
-            if real.len() > 0 && real[i] == 0 { continue }
-            let at: i64 = if still { 0 } else { kit.bit_u64(l, 0, i).to_i64() }
-            if at > t && !still { continue }
-            let r: Rank = Rank { t: at, hi: if s.ids { kit.bit_u64(l, first_id, i) } else { 0 }, lo: if s.ids { kit.bit_u64(l, first_id + 1, i) } else { 0 }, place: (x.part << 32) + x.block, row: i }
-            if best is .Some(b) { if !r.after(b.rank) { continue } }
-            best = .Some(Hit { rank: r, from: x })
-        }
+        if need_yes { kit.free(v) }
         kit.close(move g, move l)
+        return done
     }
-    best
+    let real: Vec<u8> = if only_yes { [] } else { p.reals(mut g, x.column, mut kit)? }
+    let want_cols: Vec<u64> = []
+    if !still { want_cols.push(x.clock) }
+    let first_id: u64 = want_cols.len()
+    if s.ids { want_cols.push(clks); want_cols.push(clks + 1) }
+    let yes_col: u64 = want_cols.len()
+    if need_yes { want_cols.push(x.column) }
+    let l: Loaded = p.pull(mut g, want_cols, [], false, mut kit)?
+    for i in 0..rows {
+        let at: i64 = if still { 0 } else { kit.bit_u64(l, 0, i).to_i64() }
+        if !still && at > t { continue }
+        if need_yes { if !says_yes_in(kit, l, l.tops[yes_col], i) { continue } }
+        else if real.len() > 0 && real[i] == 0 { continue }
+        let r: Rank = Rank { t: at, hi: if s.ids { kit.bit_u64(l, first_id, i) } else { 0 }, lo: if s.ids { kit.bit_u64(l, first_id + 1, i) } else { 0 }, place: (x.part << 32) + x.block, row: i }
+        if best is .Some(b) { if !r.after(b.rank) { continue } }
+        best = .Some(Hit { rank: r, from: x })
+    }
+    kit.close(move g, move l)
+    false
 }
 
 /// Every value given in `from <= clock < to`, oldest first: the clock, then the value. If the field
@@ -522,7 +636,11 @@ pub fn between(parts: Vec<Part>, n: Name, clock: str, from: i64, to: i64) -> Opt
 
 /// The same, with memory that's kept from one question to the next.
 pub fn between_in(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, from: i64, to: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let every: Vec<Place> = places(parts, n, clock)
+    between_of(parts, mut kit, places(parts, n, clock), n, clock, from, to)?
+}
+
+/// The same, reusing already-located `every` blocks.
+fn between_of(parts: Vec<Part>, mut kit: Kit, every: Vec<Place>, n: Name, clock: str, from: i64, to: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if every.len() == 0 { return .None }
     let (all, _, like) = of_one_kind(parts, every)
     for x in all {
@@ -538,34 +656,46 @@ pub fn between_in(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, from: i64
 /// The same from blocks that were chosen already. All of them have a clock, and their values are of the kind `like` is.
 /// Without IDs, what was written last happened last. A path can have several channels, and their blocks come in turns.
 fn rows_at(parts: Vec<Part>, mut kit: Kit, all: [Place], like: Column, from: i64, to: i64) -> Rows needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let out: Rows = Rows { n: 0, cols: [Column.new(.I64), like.clone(), Column.new(.U64), Column.new(.U64)], still: false }
     let order: Vec<Place> = all.to_vec()
     order.sort_by { a, b => if a.part != b.part { a.part.cmp(b.part) } else { a.block.cmp(b.block) } }
+    let has_ids: bool = false
+    for x in order {
+        if x.hi < from || !before(x.lo, to) { continue }
+        let p: view Part = parts[x.part]
+        if p.o.schemas[p.o.blocks[x.block].channel.to_u64()].ids { has_ids = true; break }
+    }
+    let out: Rows = Rows { n: 0, cols: if has_ids { [Column.new(.I64), like.clone(), Column.new(.U64), Column.new(.U64)] } else { [Column.new(.I64), like.clone()] }, still: false }
     for x in order {
         if x.hi < from || !before(x.lo, to) { continue }
         let p: view Part = parts[x.part]
         let k: Block = p.o.blocks[x.block]
         let s: view Schema = p.o.schemas[k.channel.to_u64()]
         let g: Page = kit.open(parts, x.part, x.block)?
-        let has: Vec<u8> = p.reals(mut g, x.column, mut kit)?
         let tl: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
         let runs: Vec<(u64, u64)> = kit.hits_bit(tl, 0, kit.sorted(g, x.clock), from, to)
-        kit.free(tl)
+        if runs.len() == 0 { kit.close(move g, move tl); continue }
+        let has: Vec<u8> = try { p.reals(mut g, x.column, mut kit)? } catch {
+            std.os.Errno { code } => { kit.free(tl); kit.shut_page(g); fail std.os.Errno { code } },
+            Damaged { at } => { kit.free(tl); kit.shut_page(g); fail Damaged { at } },
+        }
         if has.len() > 0 { runs = only_real(runs, has) }
-        if runs.len() == 0 { kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] }); continue }
-        let want: Vec<u64> = [x.clock, x.column]
+        if runs.len() == 0 { kit.close(move g, move tl); continue }
+        for r in runs { out.cols[0].append(tl.rows_of(kit, tl.tops[0], r.0, r.1), 0, r.1 - r.0) }
+        kit.free(tl)
+        let want: Vec<u64> = [x.column]
         if s.ids { want.push(s.clocks.to_u64()); want.push(s.clocks.to_u64() + 1) }
         let whole: bool = runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == k.rows.to_u64()
         let some: Vec<(u64, u64)> = if whole { [] } else { runs.clone() }
         let l: Loaded = p.pull(mut g, want, some, false, mut kit)?
         for r in runs {
-            out.cols[0].append(l.rows_of(kit, l.tops[0], r.0, r.1), 0, r.1 - r.0)
-            let v: Column = l.rows_of(kit, l.tops[1], r.0, r.1).refit(like)
+            let v: Column = l.rows_of(kit, l.tops[0], r.0, r.1).refit(like)
             out.cols[1].append(v, 0, r.1 - r.0)
-            if s.ids {
-                out.cols[2].append(l.rows_of(kit, l.tops[2], r.0, r.1), 0, r.1 - r.0)
-                out.cols[3].append(l.rows_of(kit, l.tops[3], r.0, r.1), 0, r.1 - r.0)
-            } else { for _ in r.0..r.1 { out.cols[2].push_bits(0); out.cols[3].push_bits(0) } }
+            if has_ids {
+                if s.ids {
+                    out.cols[2].append(l.rows_of(kit, l.tops[1], r.0, r.1), 0, r.1 - r.0)
+                    out.cols[3].append(l.rows_of(kit, l.tops[2], r.0, r.1), 0, r.1 - r.0)
+                } else { for _ in r.0..r.1 { out.cols[2].push_bits(0); out.cols[3].push_bits(0) } }
+            }
             out.n += r.1 - r.0
         }
         kit.close(move g, move l)
@@ -575,9 +705,34 @@ fn rows_at(parts: Vec<Part>, mut kit: Kit, all: [Place], like: Column, from: i64
 
 /// Sort by time and then row ID, retaining each identified row only once.
 /// With no IDs, every reading counts even if its value and time repeat.
-priv fn readings_in_order(move out: Rows) -> Rows {
+fn readings_in_order(move out: Rows) -> Rows {
+    let has_ids: bool = out.cols.len() >= 4
+    if out.n <= 1 {
+        out.cols.truncate(2)
+        out.cols[1].valid.clear()
+        return out
+    }
+    let ordered: bool = true
+    if !has_ids {
+        for i in 1u64..out.n { if out.time(i - 1) > out.time(i) { ordered = false; break } }
+    } else {
+        let (pt, ph, pl) = (out.time(0), out.cols[2].bits(0), out.cols[3].bits(0))
+        for i in 1u64..out.n {
+            let (t, h, l) = (out.time(i), out.cols[2].bits(i), out.cols[3].bits(i))
+            if t < pt { ordered = false; break }
+            if t == pt {
+                if h < ph || (h == ph && l < pl) || (h == ph && l == pl && (h != 0 || l != 0)) { ordered = false; break }
+            }
+            pt = t; ph = h; pl = l
+        }
+    }
+    if ordered {
+        out.cols.truncate(2)
+        out.cols[1].valid.clear()
+        return out
+    }
     let all: Vec<RowTurn> = Vec.with_capacity<RowTurn>(out.n)
-    for i in 0..out.n { all.push(RowTurn { t: out.time(i), hi: out.cols[2].bits(i), lo: out.cols[3].bits(i), i }) }
+    for i in 0..out.n { all.push(RowTurn { t: out.time(i), hi: if has_ids { out.cols[2].bits(i) } else { 0 }, lo: if has_ids { out.cols[3].bits(i) } else { 0 }, i }) }
     let sorted: Vec<RowTurn> = runs_merged(move all)
     let keys: Vec<Key> = Vec.with_capacity<Key>(sorted.len())
     let moved: bool = false
@@ -637,5 +792,5 @@ pub fn latest_all(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: boo
     let kit: Kit = Kit.new()
     let .Some(h) = last_seen(parts, mut kit, n, clock, t, from_above)? else { return .None }
     if h.from.still { return .Some(Rows { n: 1, cols: [h.value(parts, mut kit)?], still: true, blur: blur_of(parts, n, clock, from_above, mut kit)? }) }
-    between(parts, n, clock, h.rank.t, if h.rank.t == std.i64.MAX { h.rank.t } else { h.rank.t + 1 })?
+    between_in(parts, mut kit, n, clock, h.rank.t, if h.rank.t == std.i64.MAX { h.rank.t } else { h.rank.t + 1 })?
 }

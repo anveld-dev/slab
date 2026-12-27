@@ -21,27 +21,62 @@ enum Care { Never, Shared, Places }
 /// `a` comes before all of `b`, and `after` if it does the other way round.
 struct Clash { a: u64, b: u64, clock: str, first: bool, after: bool }
 
+struct SpeakerTimes { loaded: Vec<bool>, at: Map<i64, ((u64, u64), (u64, u64))> }
+
 /// Finds them. `range` is the first and last time on a clock in one of a channel's blocks, and `times` has all of them, with
 /// the rows they're from.
 fn clashes(all: Vec<Speaker>, care: (u64, u64) -> Care, range: (u64, u64, u64) -> Option<(i64, i64)>, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> Vec<Clash> fails { std.os.Errno, Damaged, Refused } {
+    let pairs: Vec<(u64, u64)> = related(all, care)
+    if pairs.is_empty() { return [] }
+    clashes_for(all, pairs, care, range, times)?
+}
+
+fn clashes_for(all: Vec<Speaker>, pairs: Vec<(u64, u64)>, care: (u64, u64) -> Care, range: (u64, u64, u64) -> Option<(i64, i64)>, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> Vec<Clash> fails { std.os.Errno, Damaged, Refused } {
     let out: Vec<Clash> = []
-    for (a, b) in related(all, care) {
+    let remaining: Vec<u64> = Vec.filled(all.len(), 0u64)
+    for (a, b) in pairs { remaining[a] += 1; remaining[b] += 1 }
+    let cache: Vec<Map<str, SpeakerTimes>> = [Map.new() for _ in all]
+    for (a, b) in pairs {
         let how: Care = care(a, b)
         for clock in clocks_of_both(all[a].s, all[b].s) {
             let (x, y) = (meets(all, a, b, clock, range), meets(all, b, a, clock, range))
             if x.is_empty() || y.is_empty() { continue }
-            // The first and last place at every moment.
-            let (mine, theirs) = (places_at(all, a, x, clock, times)?, places_at(all, b, y, clock, times)?)
-            let c: Clash = Clash { a, b, clock: clock.clone(), first: false, after: false }
-            for e in theirs.entries() {
-                let .Some(m) = mine.lookup(e.0) else { continue }
-                c.first = c.first || how is .Shared || m.1 > e.1.0
-                c.after = c.after || how is .Shared || e.1.1 > m.0
-            }
+            // The first and last place at every moment, cached per speaker while later pairs still need it.
+            let ta: SpeakerTimes = load_times(mut cache[a], all, a, x, clock, times)?
+            let tb: SpeakerTimes = load_times(mut cache[b], all, b, y, clock, times)?
+            let c: Clash = find_clash(a, b, clock, how, ta.at, tb.at)
             if c.first || c.after { out.push(move c) }
+            if remaining[a] > 1 { cache[a].insert(clock.clone(), move ta) }
+            if remaining[b] > 1 { cache[b].insert(clock.clone(), move tb) }
         }
+        remaining[a] -= 1
+        if remaining[a] == 0 { cache[a] = Map.new() }
+        remaining[b] -= 1
+        if remaining[b] == 0 { cache[b] = Map.new() }
     }
     out
+}
+
+fn find_clash(a: u64, b: u64, clock: str, how: Care, mine: Map<i64, ((u64, u64), (u64, u64))>, theirs: Map<i64, ((u64, u64), (u64, u64))>) -> Clash {
+    let c: Clash = Clash { a, b, clock: clock.clone(), first: false, after: false }
+    let flip: bool = mine.len() <= theirs.len()
+    let keys: [i64] = if flip { mine.keys_view() } else { theirs.keys_view() }
+    for t in keys {
+        let (m, th) = if flip {
+            let .Some(th) = theirs.lookup(t) else { continue }
+            let .Some(m) = mine.lookup(t) else { continue }
+            (m, th)
+        } else {
+            let .Some(m) = mine.lookup(t) else { continue }
+            let .Some(th) = theirs.lookup(t) else { continue }
+            (m, th)
+        }
+        if how is .Shared { c.first = true; c.after = true; break }
+        if m.1 > th.0 { c.first = true }
+        if th.1 > m.0 { c.after = true }
+        if c.first && c.after { break }
+    }
+    c
 }
 
 /// Pairs of channels where a row of one can take the place of a row of the other, and it matters. Hundreds of files can
@@ -101,18 +136,38 @@ fn meets(all: Vec<Speaker>, a: u64, b: u64, clock: str, range: (u64, u64, u64) -
     out
 }
 
-fn places_at(all: Vec<Speaker>, i: u64, some: Vec<u64>, clock: str, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> Map<i64, ((u64, u64), (u64, u64))> fails { std.os.Errno, Damaged, Refused } {
-    let out: Map<i64, ((u64, u64), (u64, u64))> = Map.new()
+fn load_times(mut cached: Map<str, SpeakerTimes>, all: Vec<Speaker>, i: u64, some: Vec<u64>, clock: str, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> SpeakerTimes fails { std.os.Errno, Damaged, Refused } {
+    let st: SpeakerTimes = cached.remove(clock) ?? SpeakerTimes { loaded: Vec.filled(all[i].blocks.len(), false), at: Map.new() }
     let c: u64 = if clock == "" { 0 } else { all[i].s.find_clock(clock) ?? 0 }
     for k in some {
+        if st.loaded[k] { continue }
         let place: u64 = all[i].blocks[k].0
         for x in times(i, k, c).out()? {
             let at: (u64, u64) = (place, x.1)
-            let was: ((u64, u64), (u64, u64)) = out.lookup(x.0) ?? (at, at)
-            out.insert(x.0, (if at < was.0 { at } else { was.0 }, if at > was.1 { at } else { was.1 }))
+            let was: ((u64, u64), (u64, u64)) = st.at.lookup(x.0) ?? (at, at)
+            st.at.insert(x.0, (if at < was.0 { at } else { was.0 }, if at > was.1 { at } else { was.1 }))
         }
+        st.loaded[k] = true
     }
-    out
+    st
+}
+
+fn has_block_rows(runs: Map<(u64, u64), Vec<(u64, u64)>>, p: u64, b: u64) -> bool {
+    if runs.get_view((p, b)) is .Some(v) { !v.is_empty() } else { true }
+}
+
+fn still_runs_ends(rs: [(u64, u64)]) -> Got<Vec<(i64, u64)>> {
+    let (has, lo, hi): (bool, u64, u64) = (false, 0, 0)
+    for r in rs {
+        if r.0 >= r.1 { continue }
+        if !has { lo = r.0; hi = r.1 - 1; has = true }
+        else { lo = std.num.min(lo, r.0); hi = std.num.max(hi, r.1 - 1) }
+    }
+    if !has { .Yes([]) } else if lo == hi { .Yes([(0, lo)]) } else { .Yes([(0, lo), (0, hi)]) }
+}
+
+fn still_full_ends(rows: u64) -> Got<Vec<(i64, u64)>> {
+    if rows == 0 { .Yes([]) } else if rows == 1 { .Yes([(0, 0)]) } else { .Yes([(0, 0), (0, rows - 1)]) }
 }
 
 /// The same for channels of open files. `runs` says which rows of a block go in, by file and block, if that's not all.
@@ -122,15 +177,21 @@ fn clashes_in(parts: Vec<Part>, some: Vec<(u64, u64)>, runs: Map<(u64, u64), Vec
         let o: view Opened = parts[p].o
         let s: Schema = o.schemas[c].clone()
         let r: view Recording = o.recordings[s.recording.to_u64()]
-        let blocks: Vec<(u64, Block)> = if r.is_layout { [] } else { [((p << 40) + b, o.blocks[b]) for b in parts[p].by_channel[c] if runs.lookup((p, b)) != .Some([])] }
+        let blocks: Vec<(u64, Block)> = if r.is_layout { [] } else { [((p << 40) + b, o.blocks[b]) for b in parts[p].by_channel[c] if has_block_rows(runs, p, b)] }
         all.push(Speaker { run: "${r.app}\n${r.name}", s: move s, blocks: move blocks })
     }
-    if related(all, care).is_empty() { return [] }
+    let pairs: Vec<(u64, u64)> = related(all, care)
+    if pairs.is_empty() { return [] }
     let shelf: Shelf = Shelf.new()
-    clashes(all, care, { i, k, c => if parts[some[i].0].o.range(all[i].blocks[k].1, c) is .Some(r) { .Some((r.1.to_i64(), r.2.to_i64())) } else { .None } }, { i, k, c =>
+    clashes_for(all, pairs, care, { i, k, c => if parts[some[i].0].o.range(all[i].blocks[k].1, c) is .Some(r) { .Some((r.1.to_i64(), r.2.to_i64())) } else { .None } }, { i, k, c =>
         let (p, b) = (some[i].0, all[i].blocks[k].1)
-        let which: Vec<(u64, u64)> = runs.lookup((p, all[i].blocks[k].0 & 0xFF_FFFF_FFFF)) ?? []
-        times_of(parts[p].got(b, c, c + 1, mut shelf), all[i].s.clocks == 0, which)
+        let blk: u64 = all[i].blocks[k].0 & 0xFF_FFFF_FFFF
+        if all[i].s.clocks == 0 {
+            if runs.get_view((p, blk)) is .Some(rs) { still_runs_ends(rs.view_of()) } else { still_full_ends(b.rows.to_u64()) }
+        } else {
+            let which: Vec<(u64, u64)> = if runs.get_view((p, blk)) is .Some(v) { v.to_owned() } else { [] }
+            times_of(parts[p].got(b, c, c + 1, mut shelf), false, which)
+        }
     })?
 }
 

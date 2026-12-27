@@ -9,19 +9,20 @@
 namespace slab
 
 /// The keys for some fields, and for what's in each of them.
-pub struct Keys { plain: Vec<str>, quoted: Vec<Vec<u8>>, kids: Vec<Keys> }
+pub struct Keys { plain: Vec<Vec<u8>>, quoted: Vec<Vec<u8>>, kids: Vec<Keys> }
 
 pub fn Keys.of(fields: Vec<Field>) -> Keys {
     let k: Keys = Keys { plain: [], quoted: [], kids: [] }
+    let seen: std.Set<str> = std.Set.new()
     for f in fields {
         let name: str = f.name.clone()
         let n: u64 = 2
-        while k.plain.contains(name) { name = "${f.name} ($n)"; n += 1 }
+        while !seen.insert(name.clone()) { name = "${f.name} ($n)"; n += 1 }
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
         std.json.push_str(mut b, name)
         b.push_byte(':')
-        k.quoted.push(b.view_of().to_vec())
-        k.plain.push(move name)
+        k.quoted.push(std.bytes.Bytes.into_vec(move b))
+        k.plain.push(std.bytes.of_str(name))
         k.kids.push(Keys.of(f.kids))
     }
     k
@@ -130,22 +131,42 @@ pub fn Keys.take(k: Keys, b: [u8], clocks: u64, mut cols: Vec<Column>, mut spare
     good
 }
 
+@inline fn Keys.find_key(k: Keys, key: [u8], next: u64, n: u64) -> Option<u64> {
+    let j: u64 = next
+    while j < n && k.plain[j].view_of() != key { j += 1 }
+    if j < n { return .Some(j) }
+    j = 0
+    while j < next && k.plain[j].view_of() != key { j += 1 }
+    if j < next { .Some(j) } else { .None }
+}
+
 fn Keys.take_all(k: Keys, mut p: std.json.Pull, mut cols: Vec<Column>, mut spare: std.bytes.Bytes) fails { std.json.Bad } {
     p.enter_object()?
-    let done: Vec<bool> = Vec.filled(cols.len(), false)
+    let n: u64 = cols.len()
     // They're normally in order, with only the nulls left out.
     let next: u64 = 0
+    let mask: u64 = 0
+    let extra: Vec<bool> = if n > 64 { Vec.filled(n - 64, false) } else { [] }
     loop {
         let .Some(key) = p.next_field_key_bytes(mut spare)? else { break }
-        let j: u64 = next
-        while j < cols.len() && std.bytes.of_str(k.plain[j]) != key { j += 1 }
-        if j == cols.len() { j = 0; while j < next && std.bytes.of_str(k.plain[j]) != key { j += 1 }; if j == next { fail ODD } }
-        if done[j] { fail ODD }
-        done[j] = true
+        let .Some(j) = k.find_key(key, next, n) else { fail ODD }
+        if j < 64 {
+            let bit: u64 = 1u64 << j
+            if mask & bit != 0 { fail ODD }
+            mask |= bit
+        } else {
+            if extra[j - 64] { fail ODD }
+            extra[j - 64] = true
+        }
         next = j + 1
         cols[j].take(mut p, k.kids[j], mut spare)?
     }
-    for j in 0..cols.len() { if !done[j] { cols[j].push_null() } }
+    let low: u64 = std.num.min(n, 64)
+    let full: u64 = if low == 64 { std.u64.MAX } else { (1u64 << low) - 1 }
+    if mask != full {
+        for j in 0..low { if mask & (1u64 << j) == 0 { cols[j].push_null() } }
+    }
+    for j in 0..extra.len() { if !extra[j] { cols[64 + j].push_null() } }
 }
 
 fn Column.take(mut c: Column, mut p: std.json.Pull, k: Keys, mut spare: std.bytes.Bytes) fails { std.json.Bad } {
@@ -175,7 +196,7 @@ fn Column.take(mut c: Column, mut p: std.json.Pull, k: Keys, mut spare: std.byte
             p.enter_object()?
             let .Some(key) = p.next_field_key_bytes(mut spare)? else { fail ODD }
             let which: u64 = 0
-            while which < c.kids.len() && std.bytes.of_str(k.plain[which]) != key { which += 1 }
+            while which < c.kids.len() && k.plain[which].view_of() != key { which += 1 }
             if which == c.kids.len() { fail ODD }
             c.ends.push_u32_le(c.kids[which].len().to_u32())
             c.data.push(which.to_u8())

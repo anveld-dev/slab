@@ -72,8 +72,9 @@ pub struct Tail {
     pub holes: Vec<Hole>
     /// The file was cut or written over since it was opened. That never gets better.
     pub spoilt: Option<TailPlace>
-    /// Bytes of the file from `base` on.
+    /// Bytes of the file from `base` on, valid up to `held_len`.
     held: Vec<u8>
+    held_len: u64
     base: u64
     /// Since when there's been something unreadable at `at`.
     stuck: Option<u64>
@@ -86,7 +87,7 @@ pub fn Tail.open(path: str) -> Option<Tail> needs { std.sys.Fs, std.os.Libc, Mem
     let got: Option<(Opened, std.sys.Stat)> = first_look(path, fd)?
     let .Some(x) = move got else { Source.close(move fd); return .None }
     let (o, st) = move x
-    let t: Tail = Tail { path: path.clone(), fd: move fd, is: st.file_id(), at: FILE_HEADER, seq: 0, size: st.len, over: o.clean, lost: o.lost, lost_blocks: o.lost_blocks, holes: [], spoilt: .None, held: [], base: 0, stuck: .None, o: move o }
+    let t: Tail = Tail { path: path.clone(), fd: move fd, is: st.file_id(), at: FILE_HEADER, seq: 0, size: st.len, over: o.clean, lost: o.lost, lost_blocks: o.lost_blocks, holes: [], spoilt: .None, held: [], held_len: 0, base: 0, stuck: .None, o: move o }
     if t.over { t.at = st.len; t.find_holes(); return .Some(move t) }
     let n: u64 = t.o.blocks.len()
     if n > 0 { t.at = t.o.blocks[n - 1].end(); t.seq = t.o.blocks[n - 1].seq + 1 }
@@ -180,13 +181,14 @@ pub fn Tail.indexed(t: Tail, i: u64) -> Arrival { let a: Arrival = t.earlier(i);
 
 /// Bytes `at..at + n`, which must be in the file.
 priv fn Tail.see(mut t: Tail, at: u64, n: u64) -> [u8] from { t } needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    if at < t.base || at + n > t.base + t.held.len() {
-        let want: u64 = std.num.min(t.size - at, std.num.max(n, TAIL_AHEAD))
+    if at < t.base || at + n > t.base + t.held_len {
+        let want: u64 = if t.stuck.is_some() { n } else { std.num.min(t.size - at, std.num.max(n, TAIL_AHEAD)) }
         // Nothing is held while this can fail.
-        t.held.clear()
-        t.held.resize_u8(want, 0)
+        t.held_len = 0
+        if t.held.len() < want { t.held.resize_u8(want, 0) }
         t.base = at
-        t.fd.read(mut t.held.view_of_mut(), at) catch { Damaged { at: x } => { t.held.clear(); fail Damaged { at: x } }, std.os.Errno { code } => { t.held.clear(); fail std.os.Errno { code } } }
+        t.fd.read(mut t.held.slice_mut(0, want), at)?
+        t.held_len = want
     }
     t.held[at - t.base..at - t.base + n]
 }
@@ -272,14 +274,14 @@ priv fn Tail.take(mut t: Tail, h: Head) -> Option<TailStep> needs { std.os.Libc,
     // There's only this block in there, so all of it is about this one.
     a.ranges = std.mem.take(mut t.o.ranges)
     t.let_go()
-    t.o.name_all()
+    if t.o.recordings.len() == 0 { t.o.name_all() }
     .Some(TailStep.Data { a })
 }
 
 /// What's here is no block. At first that may be because it's still being written.
 priv fn Tail.bad(mut t: Tail, now: u64) -> TailStep needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     // Next time, look at the file again and not at what was held.
-    t.held.clear()
+    t.held_len = 0
     let .Some(since) = t.stuck else { t.stuck = .Some(now); return .Wait }
     if now < since + TAIL_GRACE { return .Wait }
     // Another recording isn't damage in this one.
@@ -305,7 +307,7 @@ pub struct Slice2 { base: u64, bytes: Vec<u8>, pub columns: Vec<ColumnInfo> }
 /// Reads all of a block. It checks the block again, since the file could be another one by now.
 pub fn Tail.slice(t: Tail, k: Block) -> Slice2 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let n: u64 = k.end() - k.at
-    let bytes: Vec<u8> = if k.at >= t.base && k.end() <= t.base + t.held.len() { t.held[k.at - t.base..k.end() - t.base].to_vec() } else { t.fd.fetch(k.at, n)? }
+    let bytes: Vec<u8> = if k.at >= t.base && k.end() <= t.base + t.held_len { t.held[k.at - t.base..k.end() - t.base].to_vec() } else { t.fd.fetch(k.at, n)? }
     let columns: Vec<ColumnInfo> = columns_of(bytes, k, t.o.id)?
     Slice2 { base: k.at, bytes: move bytes, columns: move columns }
 }

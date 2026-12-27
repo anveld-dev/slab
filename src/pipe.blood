@@ -85,7 +85,7 @@ pub fn all_came() -> bool needs { std.os.Libc, std.tasks.Tasks, Mem } fails { st
     if size == 0 { fail Refused { why: "Nothing came in. Whatever was going to send a recording probably failed." } }
     let start: Vec<u8> = read_span(fd, 0, std.num.min(size, FILE_HEADER))?
     let n: u64 = start.len()
-    if n >= 4 && start[0..4] == std.bytes.of_str("RRF2").view_of() { return rrd_ends(fd, size)? }
+    if n >= 4 && start[0..4] == RRF2_MAGIC[0..4] { return rrd_ends(fd, size)? }
     // An MCAP ends with what it starts with.
     if n >= 8 && start[1..5] == std.bytes.of_str("MCAP").view_of() { return size >= 16 && read_span(fd, size - 8, 8)? == start[0..8] }
     if n < 8 || start[0..8] != MAGIC[0..8] { return true }
@@ -96,18 +96,28 @@ pub fn all_came() -> bool needs { std.os.Libc, std.tasks.Tasks, Mem } fails { st
     !is_front(start) || p.front.stop + (spare_len(read_span(fd, size - SPARE_END, SPARE_END)?) ?? 0) == size
 }
 
+priv const RRF2_MAGIC: [u8; 4] = [82, 82, 70, 50]
+priv const RRF2_FOOT: [u8; 8] = [82, 82, 70, 50, 70, 79, 79, 84]
+
 /// Whether an `.rrd` has its last message. It can be several files joined end to end.
-fn rrd_ends(fd: std.os.Fd, size: u64) -> bool needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno } {
+fn rrd_ends(fd: std.os.Fd, size: u64) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let buf = [0u8; 32]
     let (at, over): (u64, bool) = (0, false)
     while at < size {
-        let b: Vec<u8> = read_span(fd, at, std.num.min(size - at, 32))?
-        if b.len() >= 12 && b[0..4] == std.bytes.of_str("RRF2").view_of() { at += 12; over = false; continue }
+        let want: u64 = std.num.min(size - at, 32)
+        let got: u64 = 0
+        while got < want {
+            let m: u64 = read_at(fd, mut buf[got..want], at + got)?
+            if m == 0 { fail std.os.Errno { code: 5 } }
+            got += m
+        }
+        if want >= 12 && buf[0..4] == RRF2_MAGIC[0..4] { at += 12; over = false; continue }
         // After the last message there can be 32 bytes that say where the index is.
-        if over { if b.len() < 32 || b[20..28] != std.bytes.of_str("RRF2FOOT").view_of() { return false }; at += 32; continue }
-        if b.len() < 16 { return false }
-        let n: u64 = std.bytes.load_u64_le(b, 8)
+        if over { if want < 32 || buf[20..28] != RRF2_FOOT[0..8] { return false }; at += 32; continue }
+        if want < 16 { return false }
+        let n: u64 = std.bytes.load_u64_le(buf[0..want], 8)
         if n > size - at - 16 { return false }
-        over = std.bytes.load_u64_le(b, 0) == 0
+        over = std.bytes.load_u64_le(buf[0..want], 0) == 0
         at += 16 + n
     }
     over

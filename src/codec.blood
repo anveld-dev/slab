@@ -47,44 +47,63 @@ priv const LOOK: u64 = 262_144
 @inline @overflow(wrap) fn zigzag(d: u64) -> u64 { (d << 1) ^ (0 - (d >> 63)) }
 @inline @overflow(wrap) fn unzigzag(z: u64) -> u64 { (z >> 1) ^ (0 - (z & 1)) }
 
+@inline @overflow(wrap)
+fn widened_at(kind: Kind, xs: [u8], i: u64) -> u64 {
+    match kind {
+        .I64 | .U64 => u64_at(xs, i),
+        .I32 => widen(.I32, u32_at(xs, i).to_u64()),
+        .U32 => u32_at(xs, i).to_u64(),
+        .I16 => widen(.I16, std.bytes.load_u16_le(xs, i * 2).to_u64()),
+        .U16 | .F16 => std.bytes.load_u16_le(xs, i * 2).to_u64(),
+        .I8 => widen(.I8, xs[i].to_u64()),
+        _ => xs[i].to_u64(),
+    }
+}
+
+/// Computes zigzagged deltas for one block into `buf[0..count]` and returns their bitwise OR.
+@overflow(wrap)
+fn fill_deltas(kind: Kind, xs: [u8], from: u64, count: u64, mut prev: u64, mut buf: [u64]) -> u64 {
+    let p: u64 = prev
+    let any: u64 = 0
+    match kind {
+        .I64 | .U64 => { for k in 0..count { let v: u64 = u64_at(xs, from + k); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        .I32 => { for k in 0..count { let v: u64 = widen(.I32, u32_at(xs, from + k).to_u64()); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        .U32 => { for k in 0..count { let v: u64 = u32_at(xs, from + k).to_u64(); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        .I16 => { for k in 0..count { let v: u64 = widen(.I16, std.bytes.load_u16_le(xs, (from + k) * 2).to_u64()); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        .U16 | .F16 => { for k in 0..count { let v: u64 = std.bytes.load_u16_le(xs, (from + k) * 2).to_u64(); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        .I8 => { for k in 0..count { let v: u64 = widen(.I8, xs[from + k].to_u64()); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+        _ => { for k in 0..count { let v: u64 = xs[from + k].to_u64(); let z: u64 = zigzag(v - p); buf[k] = z; any |= z; p = v } },
+    }
+    prev = p
+    any
+}
+
 /// Deltas from the previous value, bit-packed 1,024 at a time with one width per group.
 /// Widths over 56 are stored as 64 so one 8-byte load always covers a value.
 @overflow(wrap)
-fn delta_pack(xs: [u8], n: u64) -> Vec<u8> {
+fn delta_pack_kind(kind: Kind, xs: [u8], n: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity<u8>(n * 2 + 32)
-    let prev: u64 = u64_at(xs, 0)
+    let prev: u64 = widened_at(kind, xs, 0)
     out.push_u64_le(prev)
+    let buf: [u64; 1024] = [0; 1024]
     let i: u64 = 1
     while i < n {
-        let end: u64 = std.num.min(i + BLOCK, n)
-        let any: u64 = 0
-        let p: u64 = prev
-        for j in i..end {
-            let v: u64 = u64_at(xs, j)
-            any |= zigzag(v - p)
-            p = v
-        }
+        let count: u64 = std.num.min(BLOCK, n - i)
+        let any: u64 = fill_deltas(kind, xs, i, count, mut prev, mut buf)
         let width: u64 = 64 - any.leading_zeros()
         if width > 56 { width = 64 }
         out.push(width.to_u8())
-        let count: u64 = end - i
         let from: u64 = out.len()
         out.resize_u8(from + (count * width + 7) / 8, 0)
         if width == 64 {
-            for j in i..end {
-                let v: u64 = u64_at(xs, j)
-                std.bytes.store_u64_le(mut out.items, from + (j - i) * 8, zigzag(v - prev))
-                prev = v
-            }
+            for k in 0..count { std.bytes.store_u64_le(mut out.items, from + k * 8, buf[k]) }
         } else if width > 0 {
             let acc: u64 = 0
             let have: u64 = 0
             let at: u64 = from
-            for j in i..end {
-                let v: u64 = u64_at(xs, j)
-                acc |= zigzag(v - prev) << have
+            for k in 0..count {
+                acc |= buf[k] << have
                 have += width
-                prev = v
                 while have >= 8 {
                     out[at] = (acc & 255).to_u8()
                     at += 1
@@ -93,15 +112,15 @@ fn delta_pack(xs: [u8], n: u64) -> Vec<u8> {
                 }
             }
             if have > 0 { out[at] = (acc & 255).to_u8() }
-        } else {
-            prev = p
         }
-        i = end
+        i += count
     }
     // Slack so the unpacker can always load 8 bytes.
     out.resize_u8(out.len() + 8, 0)
     out
 }
+
+fn delta_pack(xs: [u8], n: u64) -> Vec<u8> { delta_pack_kind(.I64, xs, n) }
 
 /// Undoes `delta_pack` into the low `w` bytes of each value in `to`.
 @overflow(wrap)
@@ -148,12 +167,27 @@ fn unpack8(b: [u8], n: u64, width: u64, mut last: u64, mut to: [u8]) {
 @overflow(wrap)
 fn unpack_low(b: [u8], n: u64, width: u64, w: u64, mut last: u64, mut to: [u8]) {
     let prev: u64 = last
+    if width == 0 { fill(mut to, prev, n, w); return }
     let mask: u64 = if width == 64 { std.u64.MAX } else { (1 << width) - 1 }
     let bit: u64 = 0
-    for j in 0..n {
-        prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
-        put_low(mut to, j, prev, w)
-        bit += width
+    if w == 4 {
+        for j in 0..n {
+            prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
+            std.bytes.store_u32_le_slice(mut to, j * 4, (prev & 0xFFFF_FFFF).to_u32())
+            bit += width
+        }
+    } else if w == 2 {
+        for j in 0..n {
+            prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
+            std.bytes.store_u16_le_slice(mut to, j * 2, (prev & 0xFFFF).to_u16())
+            bit += width
+        }
+    } else {
+        for j in 0..n {
+            prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
+            to[j] = (prev & 255).to_u8()
+            bit += width
+        }
     }
     last = prev
 }
@@ -182,22 +216,28 @@ const POW10: [f64; 11] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0
 /// Floats that began life as decimals ("23.45") become integers. The rest go in an exception list.
 fn decimal_pack(xs: [u8], n: u64, w: u64) -> Option<Vec<u8>> {
     let step: u64 = std.num.max(1, n / 128)
+    let sample: u64 = (n + step - 1) / step
     let best: u64 = 0
     let best_e: u64 = 0
-    let tried: u64 = 0
     for e in 0..11 {
+        let max_miss: u64 = if best * 10 >= sample * 9 { sample - best - 1 } else { sample / 10 }
         let hits: u64 = 0
-        tried = 0
+        let misses: u64 = 0
+        let ok: bool = true
         let i: u64 = 0
         while i < n {
-            if as_decimal(bits_at(xs, i, w), w, POW10[e]) is .Some(_) { hits += 1 }
-            tried += 1
+            if as_decimal(bits_at(xs, i, w), w, POW10[e]) is .Some(_) {
+                hits += 1
+            } else {
+                misses += 1
+                if misses > max_miss { ok = false; break }
+            }
             i += step
         }
-        if hits > best { best = hits; best_e = e }
-        if hits == tried { break }
+        if ok && hits > best { best = hits; best_e = e }
+        if ok && hits == sample { break }
     }
-    if best * 10 < tried * 9 { return .None }
+    if best * 10 < sample * 9 { return .None }
     let ints: Vec<u8> = Vec.zeroed_u8(n * 8)
     let odd: Vec<u8> = []
     let odd_n: u64 = 0
@@ -222,6 +262,7 @@ fn decimal_pack(xs: [u8], n: u64, w: u64) -> Option<Vec<u8>> {
     .Some(out)
 }
 
+@overflow(wrap)
 fn decimal_unpack(b: [u8], n: u64, w: u64, mut ints: Vec<u8>, mut to: [u8]) fails { Damaged } {
     if b.len < 5 || b[0] > 10 || to.len != n * w { fail Damaged { at: 0 } }
     let p: f64 = POW10[b[0].to_u64()]
@@ -255,36 +296,97 @@ fn decimal_unpack(b: [u8], n: u64, w: u64, mut ints: Vec<u8>, mut to: [u8]) fail
     }
 }
 
+@inline(always) @overflow(wrap)
+fn split4_run(xs: [u8], n: u64, delta: bool, keep: u64, mut out: Vec<u8>) {
+    let (p1, p2, p3): (u64, u64, u64) = (n, 2 * n, 3 * n)
+    let prev: u32 = 0
+    let low_at: u64 = 0
+    for i in 0..n {
+        let v: u32 = u32_at(xs, i)
+        let z: u32 = if delta { let d: u32 = v - prev; prev = v; (d << 1) ^ (0 - (d >> 31)) } else { v }
+        if keep <= 1 { out[i] = (z & 255).to_u8() }
+        else if keep == 2 { std.bytes.store_u16_le(mut out.items, i * 2, (z & 0xFFFF).to_u16()) }
+        else { out[low_at] = (z & 255).to_u8(); out[low_at + 1] = ((z >> 8) & 255).to_u8(); out[low_at + 2] = ((z >> 16) & 255).to_u8(); low_at += 3 }
+        if keep <= 1 { out[p1 + i] = ((z >> 8) & 255).to_u8() }
+        if keep <= 2 { out[p2 + i] = ((z >> 16) & 255).to_u8() }
+        out[p3 + i] = (z >> 24).to_u8()
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn split8_run(xs: [u8], n: u64, delta: bool, keep: u64, mut out: Vec<u8>) {
+    let (p1, p2, p3, p4, p5, p6, p7): (u64, u64, u64, u64, u64, u64, u64) = (n, 2 * n, 3 * n, 4 * n, 5 * n, 6 * n, 7 * n)
+    let prev: u64 = 0
+    let low_at: u64 = 0
+    for i in 0..n {
+        let v: u64 = u64_at(xs, i)
+        let z: u64 = if delta { let d: u64 = v - prev; prev = v; zigzag(d) } else { v }
+        if keep <= 1 { out[i] = (z & 255).to_u8() }
+        else if keep == 2 { std.bytes.store_u16_le(mut out.items, i * 2, (z & 0xFFFF).to_u16()) }
+        else if keep == 3 { out[low_at] = (z & 255).to_u8(); out[low_at + 1] = ((z >> 8) & 255).to_u8(); out[low_at + 2] = ((z >> 16) & 255).to_u8(); low_at += 3 }
+        else if keep == 4 { std.bytes.store_u32_le(mut out.items, i * 4, (z & 0xFFFF_FFFF).to_u32()) }
+        else if keep == 5 { std.bytes.store_u32_le(mut out.items, low_at, (z & 0xFFFF_FFFF).to_u32()); out[low_at + 4] = ((z >> 32) & 255).to_u8(); low_at += 5 }
+        else if keep == 6 { std.bytes.store_u32_le(mut out.items, low_at, (z & 0xFFFF_FFFF).to_u32()); std.bytes.store_u16_le(mut out.items, low_at + 4, ((z >> 32) & 0xFFFF).to_u16()); low_at += 6 }
+        else { std.bytes.store_u32_le(mut out.items, low_at, (z & 0xFFFF_FFFF).to_u32()); std.bytes.store_u16_le(mut out.items, low_at + 4, ((z >> 32) & 0xFFFF).to_u16()); out[low_at + 6] = ((z >> 48) & 255).to_u8(); low_at += 7 }
+        if keep <= 1 { out[p1 + i] = ((z >> 8) & 255).to_u8() }
+        if keep <= 2 { out[p2 + i] = ((z >> 16) & 255).to_u8() }
+        if keep <= 3 { out[p3 + i] = ((z >> 24) & 255).to_u8() }
+        if keep <= 4 { out[p4 + i] = ((z >> 32) & 255).to_u8() }
+        if keep <= 5 { out[p5 + i] = ((z >> 40) & 255).to_u8() }
+        if keep <= 6 { out[p6 + i] = ((z >> 48) & 255).to_u8() }
+        out[p7 + i] = (z >> 56).to_u8()
+    }
+}
+
 /// Splits values into bytes so that similar bytes end up together, which is what a compressor needs
 /// to do well on floats. The lowest `keep` bytes of each value stay side by side, for when they're
 /// noise: those are stored as they are. Then come all the values' next bytes, and so on up.
 @overflow(wrap)
 fn split(xs: [u8], n: u64, w: u64, delta: bool, keep: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.zeroed_u8(n * w)
-    let prev: u64 = 0
-    for i in 0..n {
-        let v: u64 = bits_at(xs, i, w)
-        let z: u64 = v
-        if delta && w == 8 { z = zigzag(v - prev) }
-        if delta && w == 4 { let d: u64 = (v - prev) & 0xFFFF_FFFF; z = ((d << 1) ^ (0 - (d >> 31))) & 0xFFFF_FFFF }
-        prev = v
-        for k in 0..keep { out[i * keep + k] = ((z >> (k * 8)) & 255).to_u8() }
-        for k in keep..w { out[k * n + i] = ((z >> (k * 8)) & 255).to_u8() }
+    if w == 4 {
+        if delta {
+            match keep { 0 | 1 => split4_run(xs, n, true, 0, mut out), 2 => split4_run(xs, n, true, 2, mut out), _ => split4_run(xs, n, true, 3, mut out) }
+        } else {
+            match keep { 0 | 1 => split4_run(xs, n, false, 0, mut out), 2 => split4_run(xs, n, false, 2, mut out), _ => split4_run(xs, n, false, 3, mut out) }
+        }
+        return out
+    }
+    if delta {
+        match keep {
+            0 | 1 => split8_run(xs, n, true, 0, mut out),
+            2 => split8_run(xs, n, true, 2, mut out),
+            3 => split8_run(xs, n, true, 3, mut out),
+            4 => split8_run(xs, n, true, 4, mut out),
+            5 => split8_run(xs, n, true, 5, mut out),
+            6 => split8_run(xs, n, true, 6, mut out),
+            _ => split8_run(xs, n, true, 7, mut out),
+        }
+    } else {
+        match keep {
+            0 | 1 => split8_run(xs, n, false, 0, mut out),
+            2 => split8_run(xs, n, false, 2, mut out),
+            3 => split8_run(xs, n, false, 3, mut out),
+            4 => split8_run(xs, n, false, 4, mut out),
+            5 => split8_run(xs, n, false, 5, mut out),
+            6 => split8_run(xs, n, false, 6, mut out),
+            _ => split8_run(xs, n, false, 7, mut out),
+        }
     }
     out
 }
 
-/// Where each byte of a plane goes: byte `j` of four (or two) to byte `p` of value `j`.
-fn spread(p: u64, w: u64) -> simd<u8, 16> {
+/// Where each byte of a plane goes: byte `off + j` of four (or two) to byte `p` of value `j`.
+fn spread_at(p: u64, w: u64, off: u64) -> simd<u8, 16> {
     let a: [u8; 16] = [255; 16]
-    for j in 0..16 / w { a[j * w + p] = j.to_u8() }
+    for j in 0..16 / w { a[j * w + p] = (off + j).to_u8() }
     std.simd.u8x16.from_array(a)
 }
 
-/// The same for values whose lowest `keep` bytes are side by side.
-fn spread_low(keep: u64, w: u64) -> simd<u8, 16> {
+/// The same for values whose lowest `keep` bytes are side by side, starting at byte `off` of the loaded vector.
+fn spread_low_at(keep: u64, w: u64, off: u64) -> simd<u8, 16> {
     let a: [u8; 16] = [255; 16]
-    for j in 0..16 / w { for k in 0..keep { a[j * w + k] = (j * keep + k).to_u8() } }
+    for j in 0..16 / w { for k in 0..keep { a[j * w + k] = (off + j * keep + k).to_u8() } }
     std.simd.u8x16.from_array(a)
 }
 
@@ -316,42 +418,113 @@ fn undelta(n: u64, w: u64, mut to: [u8]) {
     }
 }
 
-fn merge4(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
-    let l: simd<u8, 16> = spread_low(keep, 4)
-    let s: [simd<u8, 16>; 4] = [spread(0, 4), spread(1, 4), spread(2, 4), spread(3, 4)]
-    let end: u64 = (n - 16) / 4 * 4
+@overflow(wrap)
+fn merge4_planes(p0: [u8], p1: [u8], p2: [u8], p3: [u8], n: u64, mut to: [u8]) -> u64 {
+    let (s00, s01, s02, s03) = (spread_at(0, 4, 0), spread_at(1, 4, 0), spread_at(2, 4, 0), spread_at(3, 4, 0))
+    let (s10, s11, s12, s13) = (spread_at(0, 4, 4), spread_at(1, 4, 4), spread_at(2, 4, 4), spread_at(3, 4, 4))
+    let (s20, s21, s22, s23) = (spread_at(0, 4, 8), spread_at(1, 4, 8), spread_at(2, 4, 8), spread_at(3, 4, 8))
+    let (s30, s31, s32, s33) = (spread_at(0, 4, 12), spread_at(1, 4, 12), spread_at(2, 4, 12), spread_at(3, 4, 12))
     let i: u64 = 0
-    if keep == 3 {
-        while i < end {
-            let v: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * 3), l) | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, i), s[3])
-            std.simd.u8x16.store(v, mut to, i * 4)
-            i += 4
-        }
-        return end
+    while i + 16 <= n {
+        let a0: simd<u8, 16> = std.simd.u8x16.load(p0, i)
+        let a1: simd<u8, 16> = std.simd.u8x16.load(p1, i)
+        let a2: simd<u8, 16> = std.simd.u8x16.load(p2, i)
+        let a3: simd<u8, 16> = std.simd.u8x16.load(p3, i)
+        let dst: u64 = i * 4
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a0, s00) | std.simd.u8x16.swizzle(a1, s01) | std.simd.u8x16.swizzle(a2, s02) | std.simd.u8x16.swizzle(a3, s03), mut to, dst)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a0, s10) | std.simd.u8x16.swizzle(a1, s11) | std.simd.u8x16.swizzle(a2, s12) | std.simd.u8x16.swizzle(a3, s13), mut to, dst + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a0, s20) | std.simd.u8x16.swizzle(a1, s21) | std.simd.u8x16.swizzle(a2, s22) | std.simd.u8x16.swizzle(a3, s23), mut to, dst + 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(a0, s30) | std.simd.u8x16.swizzle(a1, s31) | std.simd.u8x16.swizzle(a2, s32) | std.simd.u8x16.swizzle(a3, s33), mut to, dst + 48)
+        i += 16
     }
+    i
+}
+
+@overflow(wrap)
+fn merge4_k2(low: [u8], tops: [u8], n: u64, mut to: [u8]) -> u64 {
+    let (l0m, l1m) = (spread_low_at(2, 4, 0), spread_low_at(2, 4, 8))
+    let (s02, s03, s12, s13) = (spread_at(2, 4, 0), spread_at(3, 4, 0), spread_at(2, 4, 4), spread_at(3, 4, 4))
+    let (s22, s23, s32, s33) = (spread_at(2, 4, 8), spread_at(3, 4, 8), spread_at(2, 4, 12), spread_at(3, 4, 12))
+    let p2: [u8] = tops[0..n]
+    let p3: [u8] = tops[n..2 * n]
+    let i: u64 = 0
+    while i + 16 <= n {
+        let lo0: simd<u8, 16> = std.simd.u8x16.load(low, i * 2)
+        let lo1: simd<u8, 16> = std.simd.u8x16.load(low, i * 2 + 16)
+        let a2: simd<u8, 16> = std.simd.u8x16.load(p2, i)
+        let a3: simd<u8, 16> = std.simd.u8x16.load(p3, i)
+        let dst: u64 = i * 4
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(lo0, l0m) | std.simd.u8x16.swizzle(a2, s02) | std.simd.u8x16.swizzle(a3, s03), mut to, dst)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(lo0, l1m) | std.simd.u8x16.swizzle(a2, s12) | std.simd.u8x16.swizzle(a3, s13), mut to, dst + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(lo1, l0m) | std.simd.u8x16.swizzle(a2, s22) | std.simd.u8x16.swizzle(a3, s23), mut to, dst + 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(lo1, l1m) | std.simd.u8x16.swizzle(a2, s32) | std.simd.u8x16.swizzle(a3, s33), mut to, dst + 48)
+        i += 16
+    }
+    i
+}
+
+@overflow(wrap)
+fn merge4_k3(low: [u8], tops: [u8], n: u64, mut to: [u8]) -> u64 {
+    let l: simd<u8, 16> = spread_low_at(3, 4, 0)
+    let (s03, s13, s23, s33) = (spread_at(3, 4, 0), spread_at(3, 4, 4), spread_at(3, 4, 8), spread_at(3, 4, 12))
+    let i: u64 = 0
+    while i + 18 <= n {
+        let a3: simd<u8, 16> = std.simd.u8x16.load(tops, i)
+        let lb: u64 = i * 3
+        let dst: u64 = i * 4
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(low, lb), l) | std.simd.u8x16.swizzle(a3, s03), mut to, dst)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(low, lb + 12), l) | std.simd.u8x16.swizzle(a3, s13), mut to, dst + 16)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(low, lb + 24), l) | std.simd.u8x16.swizzle(a3, s23), mut to, dst + 32)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(low, lb + 36), l) | std.simd.u8x16.swizzle(a3, s33), mut to, dst + 48)
+        i += 16
+    }
+    i
+}
+
+@overflow(wrap)
+fn merge4(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
+    match keep {
+        0 => merge4_planes(tops[0..n], tops[n..2 * n], tops[2 * n..3 * n], tops[3 * n..4 * n], n, mut to),
+        1 => merge4_planes(low[0..n], tops[0..n], tops[n..2 * n], tops[2 * n..3 * n], n, mut to),
+        2 => merge4_k2(low, tops, n, mut to),
+        3 => merge4_k3(low, tops, n, mut to),
+        _ => { let _ = std.slice.copy_bytes(mut to, low); n },
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn merge8_k(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
+    let l: simd<u8, 16> = spread_low_at(keep, 8, 0)
+    let s: [simd<u8, 16>; 8] = [spread_at(0, 8, 0), spread_at(1, 8, 0), spread_at(2, 8, 0), spread_at(3, 8, 0), spread_at(4, 8, 0), spread_at(5, 8, 0), spread_at(6, 8, 0), spread_at(7, 8, 0)]
+    let offs: [u64; 8] = [0, n, 2 * n, 3 * n, 4 * n, 5 * n, 6 * n, 7 * n]
+    let end: u64 = (n - 16) / 2 * 2
+    let i: u64 = 0
+    let low_at: u64 = 0
+    let dst: u64 = 0
     while i < end {
-        let v: simd<u8, 16> = std.simd.u8x16.splat(0)
-        if keep > 0 { v = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * keep), l) }
-        for k in keep..4 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, (k - keep) * n + i), s[k]) }
-        std.simd.u8x16.store(v, mut to, i * 4)
-        i += 4
+        let v: simd<u8, 16> = if keep > 0 { std.simd.u8x16.swizzle(std.simd.u8x16.load(low, low_at), l) } else { std.simd.u8x16.splat(0) }
+        for k in keep..8 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, offs[k - keep] + i), s[k]) }
+        std.simd.u8x16.store(v, mut to, dst)
+        low_at += 2 * keep
+        dst += 16
+        i += 2
     }
     end
 }
 
+@overflow(wrap)
 fn merge8(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
-    let l: simd<u8, 16> = spread_low(keep, 8)
-    let s: [simd<u8, 16>; 8] = [spread(0, 8), spread(1, 8), spread(2, 8), spread(3, 8), spread(4, 8), spread(5, 8), spread(6, 8), spread(7, 8)]
-    let end: u64 = (n - 16) / 2 * 2
-    let i: u64 = 0
-    while i < end {
-        let v: simd<u8, 16> = std.simd.u8x16.splat(0)
-        if keep > 0 { v = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * keep), l) }
-        for k in keep..8 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, (k - keep) * n + i), s[k]) }
-        std.simd.u8x16.store(v, mut to, i * 8)
-        i += 2
+    match keep {
+        0 => merge8_k(low, tops, n, 0, mut to),
+        1 => merge8_k(low, tops, n, 1, mut to),
+        2 => merge8_k(low, tops, n, 2, mut to),
+        3 => merge8_k(low, tops, n, 3, mut to),
+        4 => merge8_k(low, tops, n, 4, mut to),
+        5 => merge8_k(low, tops, n, 5, mut to),
+        6 => merge8_k(low, tops, n, 6, mut to),
+        7 => merge8_k(low, tops, n, 7, mut to),
+        _ => { let _ = std.slice.copy_bytes(mut to, low); n },
     }
-    end
 }
 
 /// Reusable work buffers for packing, kept across runs so Zstd and LZ4 don't reallocate tables on every column.
@@ -389,34 +562,24 @@ fn all_same(xs: [u8], n: u64, w: u64) -> bool {
 
 /// Same bits everywhere, or a constant step between integers.
 @overflow(wrap)
-fn trivial(c: Column, n: u64) -> Option<Encoded> {
-    let w: u64 = c.kind.width()
+fn trivial(kind: Kind, xs: [u8], n: u64) -> Option<Encoded> {
+    let w: u64 = kind.width()
     if w == 0 { return .None }
-    if c.repr == REPR_CONST { return .Some(Encoded { tag: CONST, body: [], a: c.repr_a, b: 0 }) }
-    if c.repr == REPR_LINEAR { return .Some(Encoded { tag: LINEAR, body: [], a: c.repr_a, b: c.repr_b }) }
-    let xs: [u8] = c.data
     let first: u64 = bits_at(xs, 0, w)
     if all_same(xs, n, w) { return .Some(Encoded { tag: CONST, body: [], a: first, b: 0 }) }
-    if c.kind.is_float() || c.kind is .Bool | .F16 { return .None }
-    let start: i64 = widen(c.kind, first).to_i64()
-    let step: i64 = widen(c.kind, bits_at(xs, 1, w)).to_i64() - start
+    if kind.is_float() || kind is .Bool | .F16 { return .None }
+    if w == 1 && n > 256 { return .None }
+    let start: i64 = widen(kind, first).to_i64()
+    let step: i64 = widen(kind, bits_at(xs, 1, w)).to_i64() - start
     let prev: i64 = start
     for i in 1..n {
-        let v: i64 = widen(c.kind, bits_at(xs, i, w)).to_i64()
+        let v: i64 = widen(kind, bits_at(xs, i, w)).to_i64()
         // Refuse a step that wraps around, so the ends are also the smallest and largest value.
-        let up: bool = if c.kind is .U64 { v.to_u64() > prev.to_u64() } else { v > prev }
+        let up: bool = if kind is .U64 { v.to_u64() > prev.to_u64() } else { v > prev }
         if v - prev != step || up != (step > 0) { return .None }
         prev = v
     }
     .Some(Encoded { tag: LINEAR, body: [], a: start.to_u64(), b: step.to_u64() })
-}
-
-/// Every value as 8 bytes, signed kinds keeping their sign.
-fn widen_all(c: Column, n: u64) -> Vec<u8> {
-    let w: u64 = c.kind.width()
-    let out: Vec<u8> = Vec.zeroed_u8(n * 8)
-    for i in 0..n { std.bytes.store_u64_le(mut out.items, i * 8, widen(c.kind, bits_at(c.data, i, w))) }
-    out
 }
 
 /// Quick LZ4 size check for probing compressibility without allocating.
@@ -470,21 +633,26 @@ fn cost(e: Encoded, n: u64, w: u64) -> u64 {
     e.body.len() + (effort(e.tag, n, w, e.body.len()) + waiting) / NS_PER_BYTE
 }
 
-/// Fast LZ4 block compression into a fresh `Vec<u8>`, falling back to raw bytes if incompressible.
-fn lz4_fast_vec(b: [u8], mut sc: PackScratch) -> Vec<u8> {
-    if b.len < 32 { return b.to_vec() }
+/// Fast LZ4 block compression into a fresh `Vec<u8>`, or nothing if it doesn't shrink.
+fn lz4_fast_vec(b: [u8], mut sc: PackScratch) -> Option<Vec<u8>> {
+    if b.len < 32 { return .None }
     if sc.lz4_out.len() < b.len { sc.lz4_out.resize_u8(b.len, 0) }
     match try slab.lz4.compress_block_slice_accel(b, mut sc.lz4_out.slice_mut(0, b.len), 1, mut sc.lz4) {
-        .Ok(n) => sc.lz4_out[0..n].to_vec(),
-        .Err(_) => b.to_vec(),
+        .Ok(n) => if n < b.len { .Some(sc.lz4_out[0..n].to_vec()) } else { .None },
+        .Err(_) => .None,
     }
 }
 
-/// Compresses with whichever of the two is asked for. `depth == 0` uses fast LZ4; positive `depth` uses HC.
-fn squeeze(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Vec<u8> {
-    if how == ZSTD { return std.compress.zstd.compress_with_scratch(b, mut sc.zstd) }
+/// Compresses with whichever of the two is asked for, or nothing if it doesn't shrink.
+/// `depth == 0` uses fast LZ4; positive `depth` uses HC.
+fn squeeze(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Option<Vec<u8>> {
+    if how == ZSTD {
+        let z: Vec<u8> = std.compress.zstd.compress_with_scratch(b, mut sc.zstd)
+        return if z.len() < b.len { .Some(move z) } else { .None }
+    }
     if depth == 0 { return lz4_fast_vec(b, mut sc) }
-    slab.lz4.compress_block_hc_with(b, depth, mut sc.hc)
+    let z: Vec<u8> = slab.lz4.compress_block_hc_with(b, depth, mut sc.hc)
+    if z.len() < b.len { .Some(move z) } else { .None }
 }
 
 fn squeeze_len(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> u64 {
@@ -510,13 +678,15 @@ pub fn Encoded.hint(e: Encoded) -> Hint {
     Hint { tag: e.tag, keep, far }
 }
 
-/// Compresses bytes as they are, or leaves them if that isn't worth it.
-fn attempt_bytes(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Encoded {
+/// Compresses bytes as they are, or nothing if that isn't worth it.
+fn attempt_bytes(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
     if how != 0 && (how != ZSTD || zstd_floor(b.len) < b.len) && worth_it_for(b, how, mut sc) {
-        let e: Encoded = Encoded { tag: RAW | how, body: squeeze(b, how, depth, mut sc), a: 0, b: 0 }
-        if e.body.len() < b.len && cost(e, b.len, 1) < b.len { return e }
+        if squeeze(b, how, depth, mut sc) is .Some(body) {
+            let e: Encoded = Encoded { tag: RAW | how, body: move body, a: 0, b: 0 }
+            if cost(e, b.len, 1) < b.len { return .Some(move e) }
+        }
     }
-    Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 }
+    .None
 }
 
 /// Whether `encode_picture` is for this.
@@ -540,8 +710,7 @@ fn encode_picture(b: [u8], hint: Hint, depth: u64, mut sc: PackScratch) -> Encod
     if all_same(b, b.len, 1) { return Encoded { tag: CONST, body: [], a: b[0].to_u64(), b: 0 } }
     if depth <= 2 { return live_bytes(b, mut sc) ?? Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 } }
     if hint.tag == RAW && hint.keep > 0 { return Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 } }
-    let fast: Encoded = attempt_bytes(b, LZ4, 0, mut sc)
-    if fast.tag == RAW { return fast }
+    let .Some(fast) = attempt_bytes(b, LZ4, 0, mut sc) else { return Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 } }
     if fast.body.len() * 5 < b.len * 3 && fast.body.len() * 20 > b.len && digging_pays(b, mut sc) {
         let body: Vec<u8> = slab.lz4.compress_block_hc_with(b, 12, mut sc.hc)
         if body.len() < fast.body.len() { return Encoded { tag: RAW | LZ4, body, a: 0, b: 0 } }
@@ -549,34 +718,55 @@ fn encode_picture(b: [u8], hint: Hint, depth: u64, mut sc: PackScratch) -> Encod
     fast
 }
 
-/// Byte-plane split encoding without splitting twice. Probes planes with fast LZ4 when `hint_keep == 0`.
-fn split_encode(c: Column, n: u64, w: u64, tag: u8, how: u8, hint_keep: u8, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
+/// Probes planes from top down to find how many low noise bytes per value to keep uncompressed.
+fn probe_keep(planes: [u8], m: u64, w: u64, how: u8, depth: u64, mut sc: PackScratch) -> u64 {
+    let keep: u64 = w
+    while keep > 0 {
+        let p: [u8] = planes[(keep - 1) * m..keep * m]
+        let got: u64 = if p.len >= 64 { lz4_probe_len(p, 1, mut sc) } else { squeeze_len(p, how, depth, mut sc) }
+        if got + p.len / 12 > p.len { break }
+        keep -= 1
+    }
+    keep
+}
+
+/// Finishes `split_encode` once `keep` is known.
+fn finish_split(xs: [u8], n: u64, w: u64, tag: u8, how: u8, delta: bool, keep: u64, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
+    let sides: Vec<u8> = split(xs, n, w, delta, keep)
+    let .Some(z) = squeeze(sides[n * keep..n * w], how, depth, mut sc) else { return .None }
+    if keep == 0 { z.push(0); return .Some(Encoded { tag, body: move z, a: 0, b: 0 }) }
+    let body: Vec<u8> = Vec.with_capacity<u8>(n * keep + z.len() + 1)
+    body.push_bytes(sides[0..n * keep])
+    body.push_bytes(z)
+    body.push(keep.to_u8())
+    .Some(Encoded { tag, body, a: 0, b: 0 })
+}
+
+/// Byte-plane split encoding. Probes planes on at most 65,536 rows when `hint_keep == 0`.
+@overflow(wrap)
+fn split_encode(xs: [u8], n: u64, w: u64, tag: u8, how: u8, hint_keep: u8, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
     if w < 4 || n < 8 || how == 0 { return .None }
     let delta: bool = (tag & PLAIN) == DELTA_SPLIT
     if hint_keep > 0 {
         let keep: u64 = hint_keep.to_u64() - 1
         if keep >= w { return .None }
-        let sides: Vec<u8> = split(c.data, n, w, delta, keep)
-        let z: Vec<u8> = squeeze(sides[n * keep..n * w], how, depth, mut sc)
-        let body: Vec<u8> = Vec.with_capacity<u8>(n * keep + z.len() + 1)
-        body.push_bytes(sides[0..n * keep])
-        body.push_bytes(z)
-        body.push(keep.to_u8())
-        return .Some(Encoded { tag, body, a: 0, b: 0 })
+        return finish_split(xs, n, w, tag, how, delta, keep, depth, mut sc)
     }
-    let all: Vec<u8> = split(c.data, n, w, delta, 0)
-    let keep: u64 = w
-    while keep > 0 {
-        let p: [u8] = all[(keep - 1) * n..keep * n]
-        let some: [u8] = if n > 65_536 { p[0..65_536] } else { p }
-        let got: u64 = if some.len >= 64 { lz4_probe_len(some, 1, mut sc) } else { squeeze_len(some, how, depth, mut sc) }
-        if got + some.len / 12 > some.len { break }
-        keep -= 1
+    if n > 65_536 {
+        let probe: Vec<u8> = split(xs[0..65_536 * w], 65_536, w, delta, 0)
+        let keep: u64 = probe_keep(probe, 65_536, w, how, depth, mut sc)
+        if keep == w { return .None }
+        return finish_split(xs, n, w, tag, how, delta, keep, depth, mut sc)
     }
+    let all: Vec<u8> = split(xs, n, w, delta, 0)
+    let keep: u64 = probe_keep(all, n, w, how, depth, mut sc)
     if keep == w { return .None }
-    let z: Vec<u8> = squeeze(all[keep * n..w * n], how, depth, mut sc)
+    let .Some(z) = squeeze(all[keep * n..w * n], how, depth, mut sc) else { return .None }
+    if keep == 0 { z.push(0); return .Some(Encoded { tag, body: move z, a: 0, b: 0 }) }
     let body: Vec<u8> = Vec.with_capacity<u8>(n * keep + z.len() + 1)
-    if keep > 0 {
+    if keep == 1 {
+        body.push_bytes(all[0..n])
+    } else {
         body.resize_u8(n * keep, 0)
         for i in 0..n { for k in 0..keep { body[i * keep + k] = all[k * n + i] } }
     }
@@ -586,31 +776,30 @@ fn split_encode(c: Column, n: u64, w: u64, tag: u8, how: u8, hint_keep: u8, dept
 }
 
 /// `depth` is how hard to look for repeats: how many earlier places to try.
-fn attempt(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
+fn attempt(kind: Kind, xs: [u8], n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
     let tag: u8 = hint.tag
-    let w: u64 = c.kind.width()
-    let f: bool = c.kind.is_float()
+    let w: u64 = kind.width()
+    let f: bool = kind.is_float()
     let how: u8 = tag & (ZSTD | LZ4)
     if w == 0 || how == ZSTD | LZ4 { return .None }
     let t: u8 = tag & PLAIN
     if t is 2 | 3 && (n > MANY || (w == 1 && n > PICTURE)) { return .None }
-    if t == SPLIT || t == DELTA_SPLIT { return split_encode(c, n, w, tag, how, hint.keep, depth, mut sc) }
-    if t == RAW { return .Some(attempt_bytes(c.data, how, depth, mut sc)) }
+    if t == SPLIT || t == DELTA_SPLIT { return split_encode(xs, n, w, tag, how, hint.keep, depth, mut sc) }
+    if t == RAW { return attempt_bytes(xs, how, depth, mut sc) }
     let plain: Vec<u8> = match t {
-        2 => { if f { return .None }; if w == 8 { delta_pack(c.data, n) } else { delta_pack(widen_all(c, n), n) } },
+        2 => { if f { return .None }; delta_pack_kind(kind, xs, n) },
         BACK => {
             if w != 4 || n < 64 || n > MANY { return .None }
-            let far: u64 = if hint.far > 0 && hint.far.to_u64() <= FAR_BACK && hint.far.to_u64() < n / 2 { hint.far.to_u64() } else { let .Some(f0) = how_far(c.data, n) else { return .None }; f0 }
-            back_pack(c.data, n, far)
+            let far: u64 = if hint.far > 0 && hint.far.to_u64() <= FAR_BACK && hint.far.to_u64() < n / 2 { hint.far.to_u64() } else { let .Some(f0) = how_far(xs, n) else { return .None }; f0 }
+            back_pack(xs, n, far)
         },
-        CLOCK => { if w != 8 || f || n < 8 || n > MANY { return .None }; let .Some(v) = clock_pack(c.data, n) else { return .None }; v },
-        3 => { if !f || n < 8 { return .None }; let .Some(v) = decimal_pack(c.data, n, w) else { return .None }; v },
-        _ => c.data.clone(),
+        CLOCK => { if w != 8 || f || n < 8 || n > MANY { return .None }; let .Some(v) = clock_pack(xs, n) else { return .None }; v },
+        3 => { if !f || n < 8 { return .None }; let .Some(v) = decimal_pack(xs, n, w) else { return .None }; v },
+        _ => xs.to_vec(),
     }
     let raw: u64 = n * w
     if how == 0 || (how == ZSTD && plain.len() <= zstd_floor(raw)) || !worth_it_for(plain, how, mut sc) { return .Some(Encoded { tag: t, body: plain, a: 0, b: 0 }) }
-    let z: Vec<u8> = squeeze(plain, how, depth, mut sc)
-    if z.len() >= plain.len() { return .Some(Encoded { tag: t, body: plain, a: 0, b: 0 }) }
+    let .Some(z) = squeeze(plain, how, depth, mut sc) else { return .Some(Encoded { tag: t, body: plain, a: 0, b: 0 }) }
     let packed: Encoded = Encoded { tag, body: z, a: 0, b: 0 }
     let bare: Encoded = Encoded { tag: t, body: plain, a: 0, b: 0 }
     .Some(if cost(packed, n, w) < cost(bare, n, w) { packed } else { bare })
@@ -635,60 +824,80 @@ priv const HEAT: u64 = 4096
     true
 }
 
-fn finalists(c: Column, n: u64, depth: u64, mut sc: PackScratch) -> Vec<u8> {
-    let some: Column = c.like()
-    some.append(c, (n - HEAT) / 2, (n - HEAT) / 2 + HEAT)
-    let w: u64 = c.kind.width()
+fn finalists(kind: Kind, xs: [u8], n: u64, depth: u64, mut sc: PackScratch) -> Vec<Hint> {
+    let w: u64 = kind.width()
+    let from: u64 = (n - HEAT) / 2
+    let some: [u8] = xs[from * w..(from + HEAT) * w]
     let raw: u64 = HEAT * w
-    let found: Vec<(u64, u8)> = []
+    let found: Vec<(u64, Hint)> = []
     let low: u64 = raw
     for t in EVERY_WAY {
         if !can_beat(t, raw, low) { continue }
-        if attempt(some, HEAT, Hint { tag: t, keep: 0 }, depth, mut sc) is .Some(e) {
+        if attempt(kind, some, HEAT, Hint { tag: t, keep: 0 }, depth, mut sc) is .Some(e) {
             let x: u64 = cost(e, HEAT, w)
+            let h: Hint = e.hint()
             if x < low { low = x }
-            found.push((x, t))
+            found.push((x, Hint { tag: t, keep: h.keep, far: h.far }))
         }
     }
-    found.sort()
+    found.sort_by { a, b => if a.0 == b.0 { a.1.tag.cmp(b.1.tag) } else { a.0.cmp(b.0) } }
     [x.1 for x in found[0..std.num.min(found.len(), 2)]]
+}
+
+fn encode_slice(kind: Kind, xs: [u8], n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
+    if n == 0 { return Encoded { tag: CONST, body: [], a: 0, b: 0 } }
+    let raw: u64 = xs.len
+    let w: u64 = kind.width()
+    if w == 1 && is_picture(raw, depth) { return encode_picture(xs, hint, depth, mut sc) }
+    if trivial(kind, xs, n) is .Some(e) { return e }
+    // Part of a run that didn't shrink won't either.
+    if hint.tag == RAW && hint.keep > 0 { return Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 } }
+    if depth == 1 || depth == 2 { return live_pack(kind, xs, n, depth, mut sc) }
+    let eff_depth: u64 = if depth >= 64 { 0 } else { depth }
+    // One block of video that wouldn't shrink says little about the next, so look every time.
+    if w == 1 && raw > PICTURE && (hint.tag == RAW || hint.tag == NO_HINT) {
+        return attempt(kind, xs, n, Hint { tag: RAW | ZSTD, keep: 0 }, eff_depth, mut sc) ?? Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 }
+    }
+    if hint.tag != NO_HINT && (hint.tag & PLAIN) != CONST && (hint.tag & PLAIN) != LINEAR {
+        if hint.tag == RAW { return Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 } }
+        if attempt(kind, xs, n, hint, eff_depth, mut sc) is .Some(e) { if e.body.len() < raw || e.tag == RAW { return e } }
+        else if (hint.tag & PLAIN) == RAW { return Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 } }
+    }
+    if depth < 64 && n > SAMPLE * 2 && raw <= 4_194_304 {
+        // Recording live: hold the contest on a few rows from the middle, so a hundred new channels
+        // starting at once don't keep the disk waiting.
+        let some: [u8] = xs[(n / 2) * w..(n / 2 + SAMPLE) * w]
+        let e: Encoded = encode_slice(kind, some, SAMPLE, Hint { tag: NO_HINT, keep: 0 }, depth, mut sc)
+        if (e.tag & PLAIN) > LINEAR { if attempt(kind, xs, n, e.hint(), depth, mut sc) is .Some(x) { if x.body.len() < raw { return x } } }
+        return Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 }
+    }
+    let best: Option<Encoded> = .None
+    let low: u64 = raw
+    let ways: Vec<Hint> = if depth >= 64 && n > 2 * HEAT { finalists(kind, xs, n, eff_depth, mut sc) } else { [Hint { tag: t, keep: 0 } for t in EVERY_WAY] }
+    for h in ways {
+        // While recording, trying these takes too long.
+        if (h.tag == BACK || h.tag == CLOCK) && depth < 64 { continue }
+        if !can_beat(h.tag, raw, low) { continue }
+        if attempt(kind, xs, n, h, eff_depth, mut sc) is .Some(e) { let x: u64 = cost(e, n, w); if x < low { best = .Some(move e); low = x } }
+    }
+    match move best {
+        .Some(e) => e,
+        .None => Encoded { tag: RAW, body: xs.to_vec(), a: 0, b: 0 },
+    }
+}
+
+/// Encodes borrowed raw bytes (e.g. a `Text`/`Bytes` payload) without cloning into a `Column`.
+fn encode_bytes_slice(b: [u8], hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
+    encode_slice(.U8, b, b.len, hint, depth, mut sc)
 }
 
 fn encode_values(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
     if n == 0 { return Encoded { tag: CONST, body: [], a: 0, b: 0 } }
-    if trivial(c, n) is .Some(e) { return e }
-    // Part of a run that didn't shrink won't either.
-    if hint.tag == RAW && hint.keep > 0 { return Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 } }
-    if depth == 1 || depth == 2 { return live_pack(c, n, depth, mut sc) }
-    let raw: u64 = c.data.len()
-    if c.kind.width() == 1 && is_picture(raw, depth) { return encode_picture(c.data, hint, depth, mut sc) }
-    let eff_depth: u64 = if depth >= 64 { 0 } else { depth }
-    // One block of video that wouldn't shrink says little about the next, so look every time.
-    if c.kind.width() == 1 && raw > PICTURE && (hint.tag == RAW || hint.tag == NO_HINT) {
-        return attempt(c, n, Hint { tag: RAW | ZSTD, keep: 0 }, eff_depth, mut sc) ?? Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
+    if c.kind.width() > 0 {
+        if c.repr == REPR_CONST { return Encoded { tag: CONST, body: [], a: c.repr_a, b: 0 } }
+        if c.repr == REPR_LINEAR { return Encoded { tag: LINEAR, body: [], a: c.repr_a, b: c.repr_b } }
     }
-    if hint.tag != NO_HINT && (hint.tag & PLAIN) != CONST && (hint.tag & PLAIN) != LINEAR {
-        if attempt(c, n, hint, eff_depth, mut sc) is .Some(e) { if e.body.len() < raw || e.tag == RAW { return e } }
-    }
-    let w: u64 = c.kind.width()
-    if depth < 64 && n > SAMPLE * 2 && raw <= 4_194_304 {
-        // Recording live: hold the contest on a few rows from the middle, so a hundred new channels
-        // starting at once don't keep the disk waiting.
-        let some: Column = c.like()
-        some.append(c, n / 2, n / 2 + SAMPLE)
-        let e: Encoded = encode_values(some, SAMPLE, Hint { tag: NO_HINT, keep: 0 }, depth, mut sc)
-        if (e.tag & PLAIN) > LINEAR { if attempt(c, n, e.hint(), depth, mut sc) is .Some(x) { if x.body.len() < raw { return x } } }
-        return Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
-    }
-    let best: Encoded = Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
-    let low: u64 = raw
-    for t in if depth >= 64 && n > 2 * HEAT { finalists(c, n, eff_depth, mut sc) } else { EVERY_WAY.to_vec() } {
-        // While recording, trying these takes too long.
-        if (t == BACK || t == CLOCK) && depth < 64 { continue }
-        if !can_beat(t, raw, low) { continue }
-        if attempt(c, n, Hint { tag: t, keep: 0 }, eff_depth, mut sc) is .Some(e) { let x: u64 = cost(e, n, w); if x < low { best = e; low = x } }
-    }
-    best
+    encode_slice(c.kind, c.data, n, hint, depth, mut sc)
 }
 
 /// Encodes a whole column. Nulls, if any, go in front as a compressed bitmap.
@@ -700,7 +909,6 @@ pub fn encode(c: Column, n: u64, hint: Hint, depth: u64) -> Encoded {
 fn encode_with(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
     if c.valid.len() == 0 { return encode_values(c, n, hint, depth, mut sc) }
     let map: Vec<u8> = Vec.zeroed_u8((n + 7) / 8)
-    let filled: Column = Column.new(c.kind)
     let w: u64 = c.kind.width()
     let last: u64 = 0
     // Leading nulls take the first real value, the rest repeat the one before: cheap to store.
@@ -710,8 +918,7 @@ fn encode_with(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -
         if c.valid[i] != 0 { map[i / 8] = map[i / 8] | (1u8 << (i % 8).to_u8()); last = c.bits(i) }
         push_low(mut data, last, w)
     }
-    filled.data = move data
-    let e: Encoded = encode_values(filled, n, hint, depth, mut sc)
+    let e: Encoded = encode_slice(c.kind, data, n, hint, depth, mut sc)
     let z: Vec<u8> = std.compress.zstd.compress_with_scratch(map, mut sc.zstd)
     let body: Vec<u8> = Vec.with_capacity<u8>(z.len() + e.body.len() + 4)
     body.push_u32_le(z.len().to_u32())
@@ -761,9 +968,15 @@ fn decode_with(kind: Kind, tag: u8, a: u64, step: u64, has_nulls: bool, b: [u8],
             return Column.of_linear(kind, n, a, step)
         }
     }
-    let c: Column = Column.of(kind, Vec.zeroed_u8(n * kind.width() + (if has_nulls { n } else { 0 })))
+    let w: u64 = kind.width()
+    if w == 0 { fail Damaged { at: 0 } }
+    if !has_nulls && tag == RAW && n > 0 {
+        if b.len != n * w { fail Damaged { at: 0 } }
+        return Column.of(kind, b.to_vec())
+    }
+    let c: Column = Column.of(kind, Vec.zeroed_u8(n * w + (if has_nulls { n } else { 0 })))
     decode_into(kind, tag, a, step, has_nulls, b, n, mut s, mut c.data.view_of_mut())?
-    if has_nulls { c.valid = c.data[n * kind.width()..c.data.len()].to_vec(); c.data.truncate(n * kind.width()) }
+    if has_nulls { c.valid = c.data[n * w..c.data.len()].to_vec(); c.data.truncate(n * w) }
     c
 }
 
@@ -860,17 +1073,17 @@ fn decode_values(kind: Kind, tag: u8, a: u64, step: u64, b: [u8], n: u64, mut s:
 }
 /// Live inputs: repeated readings benefit from LZ4, clocks from packed differences.
 /// Don't search for a best encoding on the critical path.
-fn live_pack(c: Column, n: u64, depth: u64, mut sc: PackScratch) -> Encoded {
-    let raw: u64 = c.data.len()
+fn live_pack(kind: Kind, xs: [u8], n: u64, depth: u64, mut sc: PackScratch) -> Encoded {
+    let raw: u64 = xs.len
     let out: Encoded = Encoded { tag: RAW, body: [], a: 0, b: 0 }
     if raw >= 48 {
-        if n <= MANY && c.kind.width() == 8 && !c.kind.is_float() {
-            let d: Vec<u8> = delta_pack(c.data, n)
+        if n <= MANY && kind.width() == 8 && !kind.is_float() {
+            let d: Vec<u8> = delta_pack(xs, n)
             if d.len() * 2 < raw { return Encoded { tag: DELTA_PACK, body: d, a: 0, b: 0 } }
         }
-        if live_bytes(c.data, mut sc) is .Some(e) { if e.body.len() * 2 < raw { return e }; out = e }
-        if depth == 2 && c.kind.is_float() && n >= 256 {
-            let p: Vec<u8> = split(c.data, n, c.kind.width(), false, 0)
+        if live_bytes(xs, mut sc) is .Some(e) { if e.body.len() * 2 < raw { return e }; out = e }
+        if depth == 2 && kind.is_float() && n >= 256 {
+            let p: Vec<u8> = split(xs, n, kind.width(), false, 0)
             let b: Vec<u8> = std.compress.zstd.compress_with_scratch(p, mut sc.zstd)
             if b.len() + 1 < (if out.tag == RAW { raw } else { out.body.len() }) {
                 b.push(0)
@@ -878,7 +1091,7 @@ fn live_pack(c: Column, n: u64, depth: u64, mut sc: PackScratch) -> Encoded {
             }
         }
     }
-    if out.tag == RAW { out.body = c.data.clone() }
+    if out.tag == RAW { out.body = xs.to_vec() }
     out
 }
 

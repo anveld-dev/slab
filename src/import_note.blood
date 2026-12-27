@@ -137,10 +137,18 @@ fn Went.ran(w: Went) -> Ran { Ran { clock: w.clock.clone(), all: w.all.clone(), 
 
 /// Whether any of these moments is sure to be from while `r` ran.
 fn Went.meets(w: Went, r: Ran) -> bool {
+    let j: u64 = 0
+    let m: u64 = r.all.len()
     for x in w.all {
-        if r.has_all(x.0, x.0) || r.has_all(x.1, x.1) { return true }
+        while j < m && r.all[j].1 < x.0 { j += 1 }
+        if j == m { break }
+        if r.all[j].0 <= x.0 { return true }
         // Between the ends of a stretch there's something in every `pause`, but nothing says when.
-        for y in r.all { if x.0 < y.0 && y.1 < x.1 && since(y.0, y.1) >= w.pause { return true } }
+        while j < m && r.all[j].0 <= x.1 {
+            let y: (i64, i64) = r.all[j]
+            if x.1 <= y.1 || since(y.0, y.1) >= w.pause { return true }
+            j += 1
+        }
     }
     false
 }
@@ -160,17 +168,38 @@ fn Recording.note_import(mut r: Recording, number: u64, a: Aside) {
     if !r.notes.contains(n) { r.notes.push(move n) }
 }
 
+fn aside_number(s: str) -> Option<u64> {
+    let end: u64 = s.find(" ") catch { std.NotFound { .. } => s.len() }
+    let tok: view str = s[0..end]
+    try std.num.parse_u64(tok)
+}
+
 /// Everything noted about the import with this number.
 fn Recording.asides(r: Recording, number: u64) -> Vec<Aside> {
     let out: Vec<Aside> = []
-    for n in r.notes { if n.0 == IMPORT_NOTE { if read_aside(n.1) is .Some(x) { if x.0 == number { out.push(x.1.clone()) } } } }
+    for n in r.notes {
+        if n.0 != IMPORT_NOTE || aside_number(n.1) != .Some(number) { continue }
+        let .Some((_, a)) = read_aside(n.1) else { continue }
+        out.push(move a)
+    }
     out
 }
 
 /// The imports that something is noted about, whether any of their rows are here or not.
 fn Recording.noted(r: Recording) -> Vec<u64> {
     let out: Vec<u64> = []
-    for n in r.notes { if n.0 == IMPORT_NOTE { if read_aside(n.1) is .Some(x) { add_number(mut out, x.0) } } }
+    for n in r.notes {
+        if n.0 != IMPORT_NOTE { continue }
+        let end: u64 = n.1.find(" ") catch { std.NotFound { .. } => n.1.len() }
+        let tok: view str = n.1[0..end]
+        let num: Option<u64> = try std.num.parse_u64(tok)
+        let .Some(id) = num else { continue }
+        if end < n.1.len() {
+            let rest: view str = n.1[end + 1..n.1.len()]
+            if rest == "went" || rest.starts_with("went ") { continue }
+        }
+        add_number(mut out, id)
+    }
     out
 }
 
