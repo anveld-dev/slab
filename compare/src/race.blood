@@ -1,0 +1,39 @@
+/// `bench race`: size and reading as in `bench run`, for any recording: Slab against `.rrd` and MCAP.
+///
+/// The files and the questions are made the first time, the same way as for the page. CLOCK is the one for the single field.
+/// The questions, and the order of the MCAPs, go by the clock with the most rows.
+namespace bench.race
+
+const USAGE: str = "usage: bench race FILE.rrd PATH FIELD CLOCK [--rounds N] [--again] [--busy]\n       for example: bench race drive.rrd /camera/front VideoStream:sample frame_time"
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--rounds"], ["--again", "--busy"])?
+    if f.words.len() != 4 { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let (file, clock): (str, str) = (f.words[0].clone(), f.words[3].clone())
+    let name: str = bench.stem(file)
+    let folder: str = "${h.root}/race/$name"
+    bench.folder(folder)?
+    bench.run(["cp", file.clone(), "$folder/a.rrd"])?
+    let (slab, rerun): (str, str) = (h.need("slab")?, h.need("rerun-native")?)
+    bench.data.recording(slab, rerun, h.need("rerun")?, folder, "", f.has("--again"))?
+    // The first question has the app and the recording in it
+    let asked: Vec<str> = bench.text("$folder/mo.txt")?.split("\t")
+    if asked.len() < 6 { fail bench.Wrong { why: "There's nothing to ask of $file" } }
+    let c: bench.rounds.Case = bench.rounds.Case { folder: name.clone(), app: asked[0].clone(), recording: asked[1].clone(), path: f.words[1].clone(), field: f.words[2].clone(), clock, name: name.clone(), about: "", reads: "" }
+    bench.quiet.check(f.has("--busy"))?
+    let film: bool = bench.names(folder).contains("q.txt")
+    let own: str = if film && bench.text("$folder/q.txt")?.contains("\t${asked[4]}\t") { asked[4].clone() } else { "" }
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    let read: Vec<str> = ["$name/$x" for x in bench.names(folder) if x.ends_with(".rrd") || x.ends_with(".slab") || x.ends_with(".mcap") || x.ends_with(".txt")]
+    let many: u64 = f.number("--rounds", 5)?
+    bench.memory.with("${h.root}/race", read) { copy =>
+        let t: bench.run.Tools = bench.run.Tools { slab: slab.clone(), rerun: rerun.clone(), mcap: "", data: copy.clone(), work: h.work() }
+        for _ in 0..many {
+            bench.run.files(t, c, mut r)?
+            bench.run.tables(t, c, mut r)?
+            if film { bench.run.video_of(t, "$copy/$name", c.folder, own, mut r)? }
+        }
+    }?
+    bench.summary.print(bench.report.sum(r)?)
+    0
+}

@@ -1,4 +1,4 @@
-//! Rerun 0.47.0's own Rust crates, timed directly. `race.py` runs this next to ours.
+//! Rerun 0.47.0's own Rust crates, timed directly, and what `bench` needs to know about files that aren't ours.
 //!
 //!     rerun-native time FILE.rrd PATH COMPONENT      opening, one field, everything
 //!     rerun-native table FILE.rrd QUESTIONS...       many fields lined up by time, with Rerun's dataframe engine
@@ -15,7 +15,7 @@
 //!     rerun-native serve DIR PORT WAIT_MS MB_PER_SECOND          a slow file server, see `server.rs`
 //!     rerun-native far URL PATH COMPONENT MOMENTS TABLES...      the same questions from there, see `far.rs`
 //!     rerun-native farclips URL QUESTIONS
-//!     rerun-native others ...                        the same questions for MCAP and Parquet, see `others.rs`
+//!     rerun-native others ...                        the same questions for MCAP, see `others.rs`
 //!
 //! It uses one thread, mimalloc and a release build, as Rerun does. Every line is tab-separated, in milliseconds
 //! (`ask` and `clips` in microseconds). One field and tables use the quicker of two ways: loading only the chunks
@@ -30,11 +30,15 @@ use re_dataframe::{QueryEngine, QueryExpression, SparseFillStrategy, TimelineNam
 use re_log_encoding::{Decoder, Encoder, RrdChunkProvider, read_rrd_footer};
 use re_log_msg::LogMsg;
 use re_log_types::{AbsoluteTimeRange, EntityPath, StoreId, TimeInt};
+mod ask_answers;
+mod ask_data;
+mod ask_demos;
+mod ask_shapes;
+mod ask_trips;
 mod far;
 mod others;
-mod others_live;
+mod others_damage;
 mod others_mcap;
-mod others_parquet;
 mod record;
 mod server;
 use std::{collections::BTreeSet, fs::File, io::BufReader, sync::Arc, time::Instant};
@@ -367,6 +371,6 @@ fn main() {
         "far" => far::far(&a[2], &a[3], &a[4], &a[5], &a[6..]),
         "others" => others::main(&a[2..]),
         "farclips" => far::far_clips(&a[2], &a[3]),
-        other => panic!("don't know {other}"),
+        other => if !(ask_answers::main(&a[1..]) || ask_data::main(&a[1..]) || ask_demos::main(&a[1..]) || ask_shapes::main(&a[1..]) || ask_trips::main(&a[1..])) { panic!("don't know {other}") },
     }
 }

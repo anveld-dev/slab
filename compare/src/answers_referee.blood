@@ -1,0 +1,133 @@
+/// `bench check referee`: asks Rerun's query engines and Slab the same questions, and compares every answer.
+///
+/// Rerun's engines answer "what was it at this moment". For "everything from A to B" the referee sorts the rows of
+/// Rerun's chunks itself. All of Rerun's side is in `rerun-native answers`.
+namespace bench.answers.referee
+
+pub const USAGE: str = "referee SLAB NATIVE FOLDER TIMES FILE.rrd...      (NATIVE is rerun-native; several files are parts of one recording)"
+
+/// A question: a field, a clock, and a moment or a stretch of time.
+pub struct Question { path: str, field: str, clock: str, from: i64, to: Option<i64> }
+
+pub fn Question.told(q: Question) -> str { "${q.path} ${q.field} ${q.clock} ${q.from}${if q.to is .Some(t) { " to $t" } else { "" }}" }
+
+/// What came back. `still` is 2 if Rerun's two engines don't agree, and then nobody knows when it was logged.
+@derive(Copy)
+pub struct Answer { found: bool, still: u8, time: i64, value: bench.answers.Span }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let (slab, native, folder, times) = (a[1].clone(), a[2].clone(), a[3].clone(), bench.whole(a[4])?)
+    let files: Vec<str> = a.slice(5, a.len())
+    let ours: Vec<str> = bench.answers.imported(slab, folder, files)?
+    let what: bench.answers.Recording = bench.answers.recording(native, files)?
+    let name: str = bench.answers.called(files[0])
+    let r: std.rand.Rng = std.rand.seeded(files.len() * 1000 + times)
+    let qs: Vec<Question> = []
+    for c in what.clocks { qs.append_move(move questions(what, c, times, mut r)) }
+    if qs.is_empty() { fail bench.Wrong { why: "$name has nothing on any clock to ask about" } }
+    let (asked, said, truth) = ("$folder/questions.txt", "$folder/ours.bin", "$folder/theirs.bin")
+    bench.answers.jot(asked, std.bytes.of_str(written(what, qs)))?
+    let speed: str = bench.run(bench.answers.asking(slab, "ask", asked, said, ours))?.stderr
+    let judge: str = bench.run(bench.answers.asking(native, "answers", asked, truth, files))?.stdout
+    let (mine, theirs) = (bench.read(said)?, bench.read(truth)?)
+    let (x, y) = (answers(mine, qs.len())?, answers(theirs, qs.len())?)
+    let off: Vec<u64> = [i for i in 0..qs.len() if !agree(qs[i], x[i], mine, y[i], theirs)]
+    let changed: Vec<u64> = changed_its_mind(bench.answers.asking(native, "answers", asked, truth, files), truth, qs, off, x, mine)?
+    let bad: Vec<u64> = [i for i in off if !changed.contains(i)]
+    for i in changed { bench.say("  RERUN CHANGED ITS ANSWER: ${qs[i].told()} gave ${shown(y[i], theirs)}, then three times our ${shown(x[i], mine)}") }
+    for i in bad[0..std.num.min(bad.len(), 12)] { bench.say("  differs: ${qs[i].told()}, ours ${shown(x[i], mine)}, theirs ${shown(y[i], theirs)}") }
+    for c in what.clocks { report(name, c.name, qs, y, theirs, bad) }
+    bench.say("Rerun, all moments at once: ${bench.told(judge, "us")? / 1000} ms. Ours, one by one: ${speed.trim()}")
+    let split: u64 = bench.told(judge, "apart")?
+    if split > 0 { bench.say("Rerun's engine and its viewer disagreed with each other $split times. The engine was the judge of those.") }
+    bench.say("$name: ${bench.count(qs.len())} answers compared, ${bad.len()} differ${if changed.is_empty() { "" } else { ", and Rerun changed its answer ${changed.len()} times" }}")
+    // With pictures in it, that's gigabytes.
+    for f in [asked, said, truth] { let _ = try std.sys.Fs.remove(f) }
+    for f in ours { let _ = try std.sys.Fs.remove(f) }
+    if bad.is_empty() { 0 } else { 1 }
+}
+
+/// Moments and stretches for every field: exact row times, one either side of them, times in between, and both ends.
+pub fn questions(what: bench.answers.Recording, c: bench.answers.Clock, times: u64, mut r: std.rand.Rng) -> Vec<Question> {
+    let out: Vec<Question> = []
+    let (low, high) = (c.times[0], c.times[c.times.len() - 1])
+    let at: Vec<i64> = [bench.answers.later(low, -1), low, high, bench.answers.later(high, 1)]
+    for _ in 0..times { at.push(bench.answers.later(bench.answers.any(mut r, c.times), bench.answers.any(mut r, [0i64, 0, -1, 1]))); at.push(r.range_i64(low, high)) }
+    at = bench.answers.each_once(move at)
+    let spans: Vec<(i64, i64)> = []
+    let starts: Vec<i64> = bench.answers.some(mut r, at, 6)
+    starts.push(bench.answers.later(low, -1))
+    let wide: i64 = high.checked_sub(low) catch { std.Overflow { .. } => std.i64.MAX - 2 }
+    for s in bench.answers.each_once(move starts) { spans.push((s, bench.answers.later(s, bench.answers.any(mut r, [0i64, 1, 1 + wide / 9, bench.answers.later(wide, 2)])))) }
+    for f in what.fields {
+        for t in at { out.push(Question { path: f.path.clone(), field: f.name.clone(), clock: c.name.clone(), from: t, to: .None }) }
+        for (s, e) in spans { out.push(Question { path: f.path.clone(), field: f.name.clone(), clock: c.name.clone(), from: s, to: .Some(e) }) }
+    }
+    out
+}
+
+/// The questions as `slab ask` reads them.
+fn written(what: bench.answers.Recording, qs: Vec<Question>) -> str {
+    let out: str = ""
+    for q in qs {
+        out.push("${what.app}\t${what.name}\t${q.path}\t${q.field}\t${q.clock}\t${q.from}")
+        if q.to is .Some(t) { out.push("\t$t") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Takes apart what `slab ask` and `rerun-native answers` write. There has to be one for every question.
+pub fn answers(b: [u8], n: u64) -> Vec<Answer> fails { bench.Wrong } {
+    let at: u64 = 0
+    let out: Vec<Answer> = []
+    for _ in 0..n {
+        let head: bench.answers.Span = bench.answers.take(b, mut at, 10)?
+        let size: u64 = bench.answers.take_u64(b, mut at)?
+        out.push(Answer { found: b[head.from] == 1, still: b[head.from + 1], time: std.bytes.load_i64_le(b, head.from + 2), value: bench.answers.take(b, mut at, size)? })
+    }
+    if at != b.len() { fail bench.Wrong { why: "${b.len() - at} bytes more than $n answers" } }
+    out
+}
+
+/// Whether ours is right. `y` is Rerun's.
+pub fn agree(q: Question, x: Answer, mine: [u8], y: Answer, theirs: [u8]) -> bool {
+    if x.found != y.found { return false }
+    if !x.found { return true }
+    if x.value.of(mine) != y.value.of(theirs) { return false }
+    if q.to.is_some() { return x.still == y.still }
+    y.still == 2 || (x.still == y.still && (x.still == 1 || x.time == y.time))
+}
+
+/// Now and then Rerun's answer changes when it's asked again, though ours never has. This asks three more times, and
+/// gives back those where it then says what we do every time. The sorted rows for a stretch of time can't change.
+fn changed_its_mind(ask: Vec<str>, truth: str, qs: Vec<Question>, off: Vec<u64>, x: Vec<Answer>, mine: [u8]) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let left: Vec<u64> = [i for i in off if qs[i].to.is_none()]
+    for _ in 0..3 {
+        if left.is_empty() { break }
+        let _ = bench.run(ask)?
+        let b: Vec<u8> = bench.read(truth)?
+        let now: Vec<Answer> = answers(b, qs.len())?
+        left = [i for i in left if agree(qs[i], x[i], mine, now[i], b)]
+    }
+    left
+}
+
+fn shown(a: Answer, b: [u8]) -> str {
+    if !a.found { return "nothing" }
+    "${a.value.to - a.value.from} bytes ${bench.answers.hex(a.value.of(b))}${if a.still == 1 { " with no clock" } else { " from ${a.time}" }}"
+}
+
+/// How many moments and stretches there were on a clock, and how many were wrong.
+fn report(name: str, clock: str, qs: Vec<Question>, y: Vec<Answer>, theirs: [u8], bad: Vec<u64>) needs { std.sys.Stdio } {
+    let (moments, spans, rows) = (0u64, 0u64, 0u64)
+    for i in 0..qs.len() {
+        if qs[i].clock != clock { continue }
+        if qs[i].to.is_none() { moments += 1; continue }
+        spans += 1
+        if y[i].found && y[i].still == 0 { rows += std.bytes.load_u64_le(theirs, y[i].value.from) }
+    }
+    let (early, late) = (0u64, 0u64)
+    for i in bad { if qs[i].clock == clock { if qs[i].to.is_none() { early += 1 } else { late += 1 } } }
+    bench.say("$name by $clock: ${bench.count(moments)} moments, $early differ. ${bench.count(spans)} ranges with ${bench.count(rows)} rows, $late differ.")
+}

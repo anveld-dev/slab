@@ -1,0 +1,83 @@
+/// Does an import or export that doesn't get to the end leave what was there alone?
+///
+/// Each file is imported and exported so many times, and killed at some random moment. After that comes a disk that's
+/// full after some random number of bytes, which has to be told. Each time, what was there before must still be there,
+/// or all of the new one, and nothing else may be left in the folder.
+namespace bench.tough.rrd_killed
+
+pub const USAGE: str = "rrd-killed SLAB WORKDIR TIMES FILE.rrd..."
+
+priv const BEFORE: str = "what was there"
+
+/// An import or export: the program and its arguments, and how big the result is and how long it takes when nothing's wrong.
+struct Job { what: str, argv: Vec<str>, dir: str, size: u64, secs: f64 }
+
+/// What was found, with everything that went wrong in words.
+struct Found { seen: bench.tough.Tally, wrong: Vec<str> }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough } fails { bench.Wrong } {
+    let times: u64 = bench.whole(a[3])?
+    let dir: str = "${a[2]}/there"
+    bench.folder(dir)?
+    // Anything else in there would be taken for something left behind, and removed.
+    if !bench.tough.others(dir, "out").is_empty() { fail bench.Wrong { why: "$dir should be empty" } }
+    let r: std.rand.Rng = bench.tough.chance(7, 0)
+    let f: Found = Found { seen: bench.tough.Tally.new(), wrong: [] }
+    for path in a[4..a.len()] {
+        let ours: str = "${a[2]}/ours"
+        let _ = bench.run([a[1].clone(), "import", path.clone(), ours.clone()])?
+        try_one(ready(a[1], "import", path, dir)?, path, times, mut r, mut f)?
+        try_one(ready(a[1], "export", ours, dir)?, path, times, mut r, mut f)?
+    }
+    for i in 0..f.seen.what.len() { bench.say("${bench.right(bench.count(f.seen.n[i]), 5)}  ${f.seen.what[i]}") }
+    bench.say("wrong: ${f.wrong.len()}")
+    if f.wrong.is_empty() { 0 } else { 1 }
+}
+
+priv fn ready(slab: str, what: str, from: str, dir: str) -> Job needs { bench.tough.Rough } fails { bench.Wrong } {
+    let argv: Vec<str> = [slab.clone(), what.clone(), from.clone(), "$dir/out"]
+    let secs: f64 = bench.tough.timed(argv)?
+    Job { what: what.clone(), argv: move argv, dir: dir.clone(), size: bench.size("$dir/out")?, secs }
+}
+
+priv fn try_one(j: Job, path: str, times: u64, mut r: std.rand.Rng, mut f: Found) needs { bench.tough.Rough } fails { bench.Wrong } {
+    for _ in 0..times {
+        bench.write("${j.dir}/out", std.bytes.of_str(BEFORE))?
+        bench.tough.kill_after(j.argv, r.unit() * j.secs * 1.05)?
+        let now: str = look(j)?
+        f.seen.add("${j.what}, killed, $now")
+        if !is_fine(now) { note(mut f, "${j.what} of $path, killed: $now") }
+    }
+    for _ in 0..times {
+        bench.write("${j.dir}/out", std.bytes.of_str(BEFORE))?
+        let room: u64 = r.below(j.size)
+        let out: std.sys.Output = bench.ran(bench.tough.cramped(j.argv, room))?
+        let now: str = look(j)?
+        f.seen.add("${j.what}, no room, $now")
+        // It has to say why, and with exit code 1.
+        if now != "as it was" || out.status != .Code(1) || !out.stderr.contains("File too large") {
+            note(mut f, "no room for the ${j.what} of $path after $room bytes: $now, ${bench.ended(out.status)}, ${bench.tail(out.stderr.trim(), 200)}")
+        }
+    }
+}
+
+priv fn note(mut f: Found, what: str) needs { std.sys.Stdio } { bench.say(what); f.wrong.push(what.clone()) }
+
+pub fn is_fine(now: str) -> bool { now == "as it was" || now == "all there" }
+
+/// What's in the folder now? Removes anything that shouldn't be.
+priv fn look(j: Job) -> str needs { bench.tough.Rough } fails { bench.Wrong } {
+    let out: str = "${j.dir}/out"
+    let now: Vec<u8> = bench.read(out)?
+    let found: str = if now == std.bytes.of_str(BEFORE) { "as it was" } else if all_there(j, now.len())? { "all there" } else { "HARMED" }
+    let left: Vec<str> = bench.tough.others(j.dir, "out")
+    for x in left { bench.tough.gone("${j.dir}/$x")? }
+    if left.is_empty() { found } else { "$found, and something LEFT BEHIND" }
+}
+
+/// Every file of ours has another ID, so two are never the same. It's all there if the size is right and it checks out.
+priv fn all_there(j: Job, size: u64) -> bool needs { std.sys.Process } fails { bench.Wrong } {
+    let off: u64 = if size > j.size { size - j.size } else { j.size - size }
+    if off * 1000 > j.size { return false }
+    j.what == "export" || bench.ok(bench.ran([j.argv[0].clone(), "check", j.argv[3].clone()])?)
+}

@@ -1,0 +1,213 @@
+/// Puts the rounds together, and says who won what.
+///
+/// Every number keeps its best, middle and worst round. The page shows the best one of each format, because other
+/// programs can only ever make something slower. A win has to hold up: it's a draw if two times are within 10% of
+/// each other, or if the middle rounds have another winner than the best ones. Sizes are exact, so they only draw
+/// when they're equal.
+namespace bench.report
+
+@derive(std.Eq)
+pub enum How { Win, Same, Lose }
+
+/// Slab against one opponent: how it ended, how many times better the better one is, both numbers, and which way of
+/// the opponent's it was. A draw says why: `close`, or `turns` if the middle rounds disagree with the best ones.
+pub struct Verdict { how: How, times: f64, ours: f64, theirs: f64, who: str, why: str }
+
+/// `numbers[measure][recording][format]` is the best, middle and worst round. A size is one number, in bytes.
+/// `against[measure][recording][opponent]` says who won. What gets recorded has the recording `log`.
+pub struct Results {
+    fewest: u64, most: u64, busy: Vec<f64>,
+    numbers: Map<str, Map<str, Map<str, Vec<f64>>>>,
+    against: Map<str, Map<str, Map<str, Verdict>>>,
+}
+
+/// What stands for an opponent, best one counts.
+pub struct Rival { key: str, name: str, ways: Vec<str> }
+
+pub fn rivals() -> Vec<Rival> {
+    [
+        Rival { key: "rrd", name: ".rrd", ways: ["rrd as recorded", "rrd optimized", "rrd fields", "rrd list", "rrd columns"] },
+        Rival { key: "mcap", name: "MCAP", ways: ["mcap zstd", "mcap zstd, C++"] },
+        Rival { key: "plain", name: "MCAP, uncompressed", ways: ["mcap plain", "mcap plain, C++"] },
+        Rival { key: "lz4", name: "MCAP, LZ4", ways: ["mcap lz4", "mcap lz4, C++"] },
+    ]
+}
+
+/// The five tests on the page's scoreboard.
+pub fn main_tests() -> Vec<str> { ["size", "one field", "everything", "value half", "tables"] }
+
+pub fn sum(r: bench.rounds.Rounds) -> Results fails { bench.Wrong } {
+    let out: Results = Results { fewest: std.u64.MAX, most: 0, busy: r.busy.clone(), numbers: Map.new(), against: Map.new() }
+    for key in r.times.keys() {
+        let (measure, recording): (str, str) = parts(key)
+        let marks: Map<str, Vec<f64>> = Map.new()
+        for (who, v) in r.times.get_cloned(key).unwrap_or(Map.new()).into_entries() {
+            // Sizes are only looked at once
+            if measure != "size" { out.fewest = std.num.min(out.fewest, v.len()); out.most = std.num.max(out.most, v.len()) }
+            marks.insert(who.clone(), if measure == "size" { [exact(v, key, who)?] } else { spread(v, bench.rounds.more(measure)) })
+        }
+        set(mut out.numbers, measure, recording, marks)
+    }
+    if out.numbers.contains("table 0") { out.numbers.insert("tables", three_tables(out.numbers)?) }
+    if out.most == 0 { out.fewest = 0 }
+    judge(mut out)
+    out
+}
+
+/// `one field|abc` is one field of `abc`. What gets recorded has no recording.
+fn parts(key: str) -> (str, str) {
+    let i: u64 = key.find("|") catch { NotFound { .. } => return (key.clone(), "log") }
+    (key[0..i].clone(), key[i + 1..key.len()].clone())
+}
+
+fn set<T: std.Clone + std.Storable>(mut m: Map<str, Map<str, T>>, a: str, b: str, x: T) {
+    let i: u64 = m.ensure(a.clone(), Map.new())
+    m.with_value_mut(i) { t => t.insert(b.clone(), x.clone()) }
+}
+
+fn exact(v: Vec<f64>, key: str, who: str) -> f64 fails { bench.Wrong } {
+    for x in v { if x != v[0] { fail bench.Wrong { why: "$key of $who changed between rounds, from ${v[0]} to $x. Are the rounds from the same files?" } } }
+    v[0]
+}
+
+fn spread(v: Vec<f64>, up: bool) -> Vec<f64> {
+    let (low, high): (f64, f64) = (bench.least(v), bench.most(v))
+    if up { [high, bench.median(v), low] } else { [low, bench.median(v), high] }
+}
+
+/// The three tables added up, for each format.
+fn three_tables(numbers: Map<str, Map<str, Map<str, Vec<f64>>>>) -> Map<str, Map<str, Vec<f64>>> fails { bench.Wrong } {
+    let out: Map<str, Map<str, Vec<f64>>> = Map.new()
+    for recording in numbers.get_cloned("table 0").unwrap_or(Map.new()).keys() {
+        let marks: Map<str, Vec<f64>> = Map.new()
+        for who in marks_of(numbers, "table 0", recording).keys() {
+            let each: Vec<f64> = [0.0, 0.0, 0.0]
+            for i in 0..3 {
+                let t: Vec<f64> = marks_of(numbers, "table $i", recording).get(who) catch { NotFound { .. } => fail bench.Wrong { why: "$who has no times for table $i of $recording" } }
+                for k in 0..3 { each[k] += t[k] }
+            }
+            marks.insert(who.clone(), [rounded(x, 3) for x in each])
+        }
+        out.insert(recording.clone(), marks)
+    }
+    out
+}
+
+pub fn marks_of(numbers: Map<str, Map<str, Map<str, Vec<f64>>>>, measure: str, recording: str) -> Map<str, Vec<f64>> {
+    if numbers.get_view(measure) is .Some(m) { m.get_cloned(recording).unwrap_or(Map.new()) } else { Map.new() }
+}
+
+pub fn rounded(x: f64, places: u64) -> f64 { std.num.parse_f64(std.text.fmt_f64_fixed(x, places)) ?? x }
+
+fn judge(mut r: Results) {
+    for measure in r.numbers.keys() {
+        if measure.starts_with("own clock") { continue }
+        for recording in r.numbers.get_cloned(measure).unwrap_or(Map.new()).keys() {
+            for rival in rivals() {
+                let marks: Map<str, Vec<f64>> = marks_of(r.numbers, measure, recording)
+                if measure.starts_with("jump") {
+                    // Searching by its own clock is the only way MCAP has, so that's what it gets
+                    marks_of(r.numbers, measure.replace("jump", "own clock"), recording).for_each { k, v => marks.insert(k.clone(), v.clone()) }
+                }
+                if measure == "tables" && rival.key == "rrd" { marks = best_tables(r.numbers, recording, marks, rival.ways) }
+                if against(measure, marks, rival.ways) is .Some(v) {
+                    let i: u64 = r.against.ensure(measure.clone(), Map.new())
+                    r.against.with_value_mut(i) { m => set(mut m, recording, rival.key, v) }
+                }
+            }
+        }
+    }
+}
+
+/// Each of the three tables from whichever `.rrd` was quicker at it, added up.
+fn best_tables(numbers: Map<str, Map<str, Map<str, Vec<f64>>>>, recording: str, marks: Map<str, Vec<f64>>, ways: Vec<str>) -> Map<str, Vec<f64>> {
+    let there: Vec<str> = ways.clone().filter { w => marks.contains(w) }
+    if there.is_empty() { return marks.clone() }
+    let sums: Vec<f64> = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let each: Map<str, Vec<f64>> = marks_of(numbers, "table $i", recording)
+        for k in 0..3 { sums[k] += bench.least([(each.get_cloned(w) ?? [std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY])[k] for w in there]) }
+    }
+    let out: Map<str, Vec<f64>> = Map.new()
+    if marks.get_cloned("slab") is .Some(ours) { out.insert("slab", ours) }
+    let (w, _): (str, f64) = first(marks, there, 0, false)
+    out.insert(w, [rounded(x, 3) for x in sums])
+    out
+}
+
+/// Slab and the best of `ways`. The best rounds first, then whether the middle rounds agree.
+fn against(measure: str, marks: Map<str, Vec<f64>>, ways: Vec<str>) -> Option<Verdict> {
+    let there: Vec<str> = ways.clone().filter { w => marks.contains(w) }
+    let .Some(ours) = marks.get_cloned(if marks.contains("slab") { "slab" } else { "slab to the OS" }) else { return .None }
+    if there.is_empty() { return .None }
+    let up: bool = bench.rounds.more(measure)
+    let (who, best): (str, f64) = first(marks, there, 0, up)
+    let v: Verdict = Verdict { how: .Same, times: rounded(ratio(ours[0], best), 6), ours: ours[0], theirs: best, who, why: "" }
+    let ahead: bool = if up { ours[0] > best } else { ours[0] < best }
+    if measure == "size" {
+        if ours[0] == best { v.why = "equal"; return .Some(v) }
+    } else {
+        let (_, middle): (str, f64) = first(marks, there, 1, up)
+        if ratio(ours[0], best) < 1.1 { v.why = "close"; return .Some(v) }
+        if (if up { ours[1] > middle } else { ours[1] < middle }) != ahead { v.why = "turns"; return .Some(v) }
+    }
+    v.how = if ahead { .Win } else { .Lose }
+    .Some(v)
+}
+
+/// The best of `ways` in their best (0), middle (1) or worst (2) round.
+fn first(marks: Map<str, Vec<f64>>, ways: Vec<str>, round: u64, up: bool) -> (str, f64) {
+    let who: str = ways[0].clone()
+    let best: f64 = if up { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    for w in ways {
+        let v: Vec<f64> = marks.get_cloned(w) ?? []
+        let x: f64 = if v.len() > round { v[round] } else { v[0] }
+        if (if up { x > best } else { x < best }) { best = x; who = w.clone() }
+    }
+    (who, best)
+}
+
+fn ratio(a: f64, b: f64) -> f64 { std.f64.max(a, b) / std.f64.min(a, b) }
+
+// ---- results.json ----
+
+pub fn word(h: How) -> str { match h { .Win => "win", .Same => "same", .Lose => "lose" } }
+
+/// What the page reads: `rounds`, `recordings`, `films`, `numbers[measure][recording][format]` as [best, middle, worst]
+/// (a size as one number) and `against[measure][recording][opponent]` as [verdict, how many times, Slab, the other,
+/// which one it was, and for a draw the reason].
+pub fn json(r: Results) -> str {
+    let recordings: Vec<str> = ["${quote(c.folder)}:{\"name\":${quote(c.name)},\"about\":${quote(c.about)},\"field\":${quote(c.reads)}}" for c in bench.rounds.cases()]
+    let films: Vec<str> = ["${quote(f.folder)}:${quote(f.name)}" for f in bench.rounds.films()]
+    let numbers: Vec<str> = []
+    r.numbers.for_each { measure, each => numbers.push("${quote(measure)}:${object(each, { m => object(m, { v => number_or_three(v) }) })}") }
+    let scores: Vec<str> = []
+    r.against.for_each { measure, each => scores.push("${quote(measure)}:${object(each, { m => object(m, { v => verdict_json(v) }) })}") }
+    let fields: Vec<str> = [
+        "\"rounds\":[${r.fewest},${r.most}]",
+        "\"recordings\":{${std.text.join(recordings, ",")}}",
+        "\"films\":{${std.text.join(films, ",")}}",
+        "\"numbers\":{${std.text.join(numbers, ",")}}",
+        "\"against\":{${std.text.join(scores, ",")}}",
+    ]
+    "{${std.text.join(fields, ",")}}"
+}
+
+fn quote(s: str) -> str { std.json.encode(s) }
+
+fn object<T>(m: Map<str, T>, each: |T| -> str) -> str {
+    let l: Vec<str> = []
+    m.for_each { k, v => l.push("${quote(k)}:${each(v)}") }
+    "{${std.text.join(l, ",")}}"
+}
+
+fn number_or_three(v: Vec<f64>) -> str { if v.len() == 1 { number(v[0]) } else { "[${std.text.join([number(x) for x in v], ",")}]" } }
+
+/// Whole numbers are written without a point.
+fn number(x: f64) -> str { if x == std.f64.floor(x) && x < 1e15 { std.text.fmt_f64_fixed(x, 0) } else { std.json.encode(x) } }
+
+fn verdict_json(v: Verdict) -> str {
+    let l: Vec<str> = [quote(word(v.how)), number(v.times), number(v.ours), number(v.theirs), quote(v.who)]
+    if v.how is .Same && v.why != "equal" { l.push(quote(v.why)) }
+    "[${std.text.join(l, ",")}]"
+}

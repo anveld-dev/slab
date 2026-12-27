@@ -1,0 +1,91 @@
+/// Pipes where something isn't as it should be: screens, no input, full disks, and what else a shell can do.
+namespace bench.tough.pipes
+
+/// A recording doesn't go to the screen, and nobody types one in.
+priv fn screens(b: Bed, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let f: str = b.path("px4a_raw.tidy.slab")
+    on_screen(b, ["filter", f.clone(), "--drop", "/x", "--missing-ok", "-o", "-"], "won't go to the screen", mut j)?
+    on_screen(b, ["export", f.clone(), "-"], "won't go to the screen", mut j)?
+    on_screen(b, ["filter", "-", "--drop", "/x", "-o", b.path("no")], "Nothing is being sent here", mut j)?
+    on_screen(b, ["import", "-", b.path("no")], "Nothing is being sent here", mut j)?
+}
+
+/// Runs Slab in a terminal of its own, which `script` makes. Only what it complains about goes to a file.
+priv fn on_screen(b: Bed, a: Vec<str>, want: str, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let said: str = b.path("screen.txt")
+    bench.tough.gone(said)?
+    let line: str = "exec ${std.text.join([quoted(x) for x in b.argv(a)], " ")} 2> ${quoted(said)}"
+    let s: bench.tough.Said = bench.tough.talk(["script", "-qec", line, "/dev/null"], bench.tough.with_var(b.env, "SHELL", "/bin/sh"), [])?
+    let words: str = bench.text(said)?
+    j.ok("screen ${std.text.join(a, " ")}", (s.code() == 1 || s.code() == 2) && words.contains(want), "${s.words()} $words")
+}
+
+/// One word for a shell, whatever is in it.
+pub fn quoted(s: str) -> str { let inside: str = s.replace("'", r"'\''"); "'$inside'" }
+
+priv fn nothing_and_junk(b: Bed, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let junk: str = ""
+    for _ in 0..50 { junk.push("hello\n") }
+    let all: Vec<Vec<str>> = [["filter", "-", "--drop", "/x", "-o", "-"], ["compare", "-", b.path("px4a_raw.tidy.slab")], ["import", "-", "-"], ["mcap-import", "-", "-"], ["export", "-", "-"], ["tidy", "-", "-"]]
+    for a in all {
+        let none: bench.tough.Said = b.run(a, [])?
+        j.ok("nothing for ${std.text.join(a, " ")}", !none.good() && none.out.is_empty() && none.err.contains("Nothing came in"), none.words())
+        let some: bench.tough.Said = b.run(a, std.bytes.of_str(junk))?
+        j.ok("junk for ${std.text.join(a, " ")}", !some.good() && some.out.is_empty() && !some.err.is_empty(), some.words())
+    }
+}
+
+/// Things that can't be done, and what's said about how to do it instead.
+priv fn not_like_that(b: Bed, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let r: view Rec = b.recs[0]
+    let f: str = b.path("px4a_raw.tidy.slab")
+    refused(b, ["filter", "-", "--drop", "/x", "-o", "-"], r.rrd, "slab import - -", mut j)?
+    refused(b, ["compare", f.clone(), "-"], r.mcap, "slab mcap-import - -", mut j)?
+    refused(b, ["combine", "-", "-", "-o", "-"], r.tidy, "only be used once", mut j)?
+    refused(b, ["compare", "-", "-"], r.tidy, "only be used once", mut j)?
+    refused(b, ["split", f.clone(), "-o", "-", "--parts", "2"], [], "need a folder", mut j)?
+}
+
+priv fn refused(b: Bed, a: Vec<str>, given: [u8], want: str, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let s: bench.tough.Said = b.run(a, given)?
+    j.ok("wrong ${std.text.join(a, " ")}", (s.code() == 1 || s.code() == 2) && s.out.is_empty() && s.err.contains(want), s.words())
+}
+
+/// A full disk, for what comes in, for what's put aside, and for what goes out. The last has room for what comes in,
+/// and little else.
+priv fn full_disks(b: Bed, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let quad: str = b.path("quad_raw.tidy.slab")
+    let little: u64 = bench.size(quad)? + 12_000
+    full(b, ["import", "-", "-"], "${b.data}/px4a_raw/a.rrd", 1_000_000, "didn't fit in /mnt", mut j)?
+    full(b, ["filter", "-", "--drop", "/x", "--missing-ok", "-o", "-"], quad, 1_000_000, "didn't fit in /mnt", mut j)?
+    full(b, ["filter", "-", "--to", "+2s", "--clock", "t", "-o", "-"], quad, little, "The disk is full. If that's the one with /mnt", mut j)?
+}
+
+priv fn full(b: Bed, a: Vec<str>, given: str, size: u64, want: str, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let argv: Vec<str> = ["bwrap", "--dev-bind", "/", "/", "--size", "$size", "--tmpfs", "/mnt", "--setenv", "TMPDIR", "/mnt", "bash", "-c", r#"f="$1"; shift; cat "$f" | "$@""#, "-", given.clone()]
+    for x in b.argv(a) { argv.push(x.clone()) }
+    let s: bench.tough.Said = bench.tough.talk(argv, [], [])?
+    j.ok("full TMPDIR ${std.text.join(a, " ")}", s.code() == 1 && s.out.is_empty() && s.err.contains(want) && s.err.contains("TMPDIR"), s.words())
+}
+
+/// A line of shell, where `$A` is Slab and `$W` the work folder.
+priv fn shell(b: Bed, line: str) -> bench.tough.Said needs { std.sys.Process } fails { bench.Wrong } {
+    bench.tough.talk(["bash", "-c", line.clone()], bench.tough.with_var(bench.tough.with_var(b.env, "A", b.slab), "W", b.work), [])?
+}
+
+priv fn in_a_shell(b: Bed, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let s: bench.tough.Said = shell(b, r#""$A" filter "$W/quad_raw.tidy.slab" --drop /x --missing-ok -o - > /dev/full"#)?
+    j.ok("full output", s.code() == 1 && s.err.contains("The disk is full"), s.words())
+    s = shell(b, r#"TMPDIR=/nowhere "$A" filter - --drop /x --missing-ok -o - < <(cat "$W/quad_raw.tidy.slab")"#)?
+    j.ok("no TMPDIR", s.code() == 1 && s.err.contains("can't be in /nowhere"), s.words())
+    s = shell(b, r#"set -o pipefail; "$A" filter "$W/quad_raw.tidy.slab" --drop /x --missing-ok -o - | "$A" nothing; exit ${PIPESTATUS[0]}"#)?
+    j.ok("next one fails", s.code() == 1, s.words())
+    s = shell(b, r#"set -o pipefail; (head -c 300000 "$W/quad_raw.tidy.slab"; exit 1) | "$A" filter - --drop /x --missing-ok -o - | "$A" compare - "$W/quad_raw.tidy.slab""#)?
+    j.ok("the one before fails", s.code() == 2 && s.out.is_empty(), s.words())
+    // After something else that was written to the same file, and over what's there.
+    s = shell(b, r#"(printf 12345; "$A" filter "$W/quad_raw.tidy.slab" --drop /x --missing-ok -o -) > "$W/after"; tail -c +6 "$W/after" > "$W/after2"; "$A" compare "$W/after2" "$W/quad_raw.tidy.slab""#)?
+    j.ok("after something else", s.good(), s.words())
+    // `-` as a real file's name.
+    s = shell(b, r#"cd "$W" && mkdir -p dash && cd dash && cp ../quad_raw.tidy.slab ./- && "$A" filter ./- --drop /x --missing-ok -o .//- --replace && "$A" compare ./- ../quad_raw.tidy.slab"#)?
+    j.ok("a file called -", s.good(), s.words())
+}

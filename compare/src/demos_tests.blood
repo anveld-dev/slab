@@ -1,0 +1,121 @@
+namespace bench.demos
+
+/// Bytes that aren't all alike: 0, 7, 14 and so on.
+fn sevens(n: u64) -> Vec<u8> { [(i * 7 % 251).to_u8() for i in 0..n] }
+
+test "hashes are what xxhash and crc32c say" {
+    assert digest(sevens(100)) == 0xb7fe1d84b2f23a05 && digest(sevens(241)) == 0xc614c8c3575348c1 && digest(sevens(1024)) == 0xf22ef3dc84ff47ea && digest(sevens(1025)) == 0x43f869a83769a435 && digest(sevens(16384)) == 0x864dbfe804f84fda
+    assert std.hash.crc32c(sevens(100)) == 0x30ec48a0
+}
+
+/// Packed by the official LZ4: five copies of `abc`, three of `XYZ`, forty zeros and some words.
+fn packed() -> Vec<u8> { [59, 97, 98, 99, 3, 0, 50, 88, 89, 90, 3, 0, 31, 0, 1, 0, 20, 240, 14, 116, 104, 101, 32, 101, 110, 100, 44, 32, 119, 104, 105, 99, 104, 32, 115, 116, 97, 121, 115, 32, 97, 115, 32, 105, 116, 32, 105, 115] }
+
+test "LZ4 unpacks, and every byte's cost adds up to the packed size" {
+    let b: Vec<u8> = unlz4(packed(), 96)?
+    assert std.text.from_utf8_lossy(b.slice(0, 27)) == "abcabcabcabcabcabcXYZXYZXYZ"
+    assert std.text.from_utf8_lossy(b.slice(67, 96)) == "the end, which stays as it is"
+    let c: Vec<f64> = costs(packed(), 96)?
+    let sum: f64 = 0.0
+    for x in c { sum += x }
+    assert std.f64.abs(sum - packed().len().to_f64()) < 0.000001
+    // Three letters as they are, then 15 bytes for a head of three.
+    assert c[0] == 1.0 && c[3] == 0.2 && c[17] == 0.2 && c[21] == 0.5
+}
+
+test "damaged LZ4 is refused" {
+    assert (try unlz4(packed(), 95)).ok().is_none() && (try unlz4(packed(), 97)).ok().is_none()
+    assert (try unlz4(packed().slice(0, 40), 96)).ok().is_none()
+    let far: Vec<u8> = packed()
+    far[4] = 200
+    assert (try unlz4(far, 96)).ok().is_none()
+}
+
+test "reading past the end is refused, and so is a number that's too long" {
+    let b: Vec<u8> = [0xac, 0x02, 7]
+    let c: Cursor = cursor(b)
+    assert c.var()? == 300 && c.pos() == 2 && !c.done()
+    assert (try c.u16()).ok().is_none()
+    let long: Vec<u8> = Vec.filled(11, 0xff)
+    let l: Cursor = cursor(long)
+    assert (try l.var()).ok().is_none()
+    assert zag(0) == 0 && zag(1) == -1 && zag(2) == 1 && zag(std.u64.MAX) == std.i64.MIN
+    assert (try part(b, 2, 4)).ok().is_none() && (try part(b, 2, 1)).ok().is_none()
+}
+
+test "something that isn't a recording is refused" {
+    assert (try open_slab(sevens(5000))).ok().is_none() && (try open_slab([])).ok().is_none()
+    assert (try messages(sevens(5000))).ok().is_none() && (try messages([])).ok().is_none()
+    let cut: Vec<u8> = std.bytes.of_str("RRF2")
+    cut.append_move(Vec.filled(20, 1))
+    assert (try messages(cut)).ok().is_none()
+}
+
+test "rounding is Python's" {
+    assert rounded(0.5) == 0 && rounded(1.5) == 2 && rounded(2.5) == 2 && rounded(2.51) == 3 && rounded(7.0) == 7
+    assert eighths([0.0, 0.0625, 0.19, 1.0, 1.4]) == [0, 0, 2, 8, 8]
+}
+
+test "a dot gets the letter that most of its bytes have" {
+    let (s, n): (str, u64) = dots(95, [Span { from: 0, to: 14, letter: LISTING }, Span { from: 14, to: 50, letter: NUMBERS }, Span { from: 50, to: 95, letter: CAMERA }], 10)
+    assert s == "i1n4c5" && n == 10
+}
+
+test "paths say what a chunk is" {
+    assert letter("/world/LIDAR_TOP", 30000) == LIDAR && letter("/world/LIDAR_TOP", 300) == NUMBERS
+    assert letter("/top-camera", 30000) == CAMERA && letter("/__properties/x", 30000) == OTHER && letter("", 30000) == OTHER
+}
+
+test "strace's lines about one file, also when a thread got in between" {
+    let log: str = "10 openat(AT_FDCWD, \"/a\", O_RDONLY) = 3</a>\n10 pread64(3</a>, \"x) = 7, \"..., 12, 40 <unfinished ...>\n11 pread64(4</b>, \"\"..., 9, 0) = 9\n10 <... pread64 resumed>) = 12\n11 read(3</a>, 0x7f, 8) = -1 EIO (Input/output error)\n"
+    let l: Vec<str> = of_file(log, "/a")
+    assert l.len() == 3 && came_back(l[1]) == .Some(12) && place(l[1])? == 40 && came_back(l[2]).is_none()
+}
+
+test "one go ends where the same reads start again" {
+    let whole: (u64, u64) = (0, 50000000)
+    assert first_go([.None, .Some((0, 12)), .Some((100, 32)), .Some((0, 12)), .Some((5, 5))], false) == [(0, 12), (100, 32)]
+    assert first_go([.Some(whole), .Some((0, 12))], true) == [(0, 12)] && first_go([.Some((0, 12)), .Some(whole), .Some((3, 3))], false) == [(0, 12)]
+}
+
+test "the reader's answers are read, and anything else is refused" {
+    let f: Flip = read_flip("772\t3\twrong\t/arm\tScalars:scalars\t5\t2\tf0.5\tf-3e+38")?
+    assert f.spot.at == 772 && f.spot.bit == 3 && f.verdict == WRONG && f.row == 5 && f.count == 2 && f.now == "f-3e+38"
+    assert read_flip("1\t0\tfine\t")?.verdict == FINE && read_flip("1\t0\terror\tlz4 error")?.words == "lz4 error"
+    let gone: Flip = read_flip("1\t0\tmissing\t/arm\t/a2m")?
+    assert gone.verdict == MISSING && gone.was == "s/arm" && gone.now == "s/a2m" && read_flip("1\t0\tmissing\t/arm\t")?.now == "s"
+    assert (try read_flip("1\t0\tmissing\t\t/a2m")).ok().is_none() && (try read_flip("1\t0\tmissing\t/arm")).ok().is_none()
+    assert (try read_flip("1\t0\tgreat\t")).ok().is_none() && (try read_flip("1\t0\twrong\t/arm")).ok().is_none() && (try read_flip("")).ok().is_none()
+}
+
+test "flips change one bit, always at the same places" {
+    let l: Vec<Spot> = spots(1000, 300, 25)
+    assert l.len() == 4 && l[3].at >= 900 && l[3].at < 1000 && l[1].at == spots(1000, 300, 25)[1].at
+    let c: Vec<u8> = flipped([1, 1, 1], Spot { at: 1, bit: 7 })
+    assert c == [1, 129, 1]
+}
+
+fn bad(verdict: u64, was: str, now: str) -> Flip { Flip { spot: Spot { at: 9, bit: 1 }, verdict, words: "/arm", column: "Scalars:scalars", row: 4, count: 2, was: was.clone(), now: now.clone() } }
+
+test "what the page gets for a flip" {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_side(mut w, [bad(WRONG, "f0.25", "f-1e+30"), bad(WRONG, "s[1, 2]", "s[]"), bad(WRONG, "", "")])?
+    assert w.finish() == "{\"rows\":[[9,0,0,4,2,0.25,-1e+30],[9,0,0,4,2,\"[1, 2]\",\"[]\"],[9,0,0,4,2]],\"said\":[\"/arm Scalars:scalars\"],\"kinds\":{\"readings\":3}}"
+    assert quiet([bad(WRONG, "", ""), bad(REFUSED, "", ""), bad(MISSING, "", ""), bad(FINE, "", "")]) == 2
+}
+
+test "what the page gets when a path is gone, with and without a new one" {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_side(mut w, [Flip { spot: Spot { at: 7, bit: 0 }, verdict: MISSING, words: "", was: "s/arm", now: "s/a2m" }, Flip { spot: Spot { at: 8, bit: 0 }, verdict: MISSING, words: "", was: "s/arm", now: "s" }])?
+    assert w.finish() == "{\"rows\":[[7,1,0,0,0,\"/arm\",\"/a2m\"],[8,1,0,0,0,\"/arm\",\"\"]],\"said\":[\"\"],\"kinds\":{}}"
+}
+
+test "every clock counts as times" { for c in ["message_log_time", "message_publish_time", "timestamp"] { assert kind_of(c) == "times" } }
+
+test "tallies of several files are added up" {
+    let l: Vec<Tally> = tallies("z\tby its index\trefused 5\tno harm 1\twrong values 0\trows missing 2\nl\tby its index\trefused 7\tno harm 0\twrong values 3\trows missing 0\n")?
+    assert l.len() == 1 && l[0].counts == [("refused", 12), ("no harm", 1), ("wrong values", 3), ("rows missing", 2)]
+    assert (try tallies("z\tby its index\trefused 5")).ok().is_none()
+}
+
+test "a text is cut between characters" { assert letters("añb", 2) == "añ" && letters("ab", 5) == "ab" }

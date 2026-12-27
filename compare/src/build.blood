@@ -1,0 +1,128 @@
+/// `bench build`: makes every program that takes part, in `bin/` of the benchmark's folder.
+///
+/// Slab and our Rust and C++ sources are built from this checkout. Rerun's command line, its C++ library and MCAP's C++ library
+/// are downloaded, always the same versions, and checked. MCAP's gets the same Zstd and LZ4 as the Rust side, built from source.
+namespace bench.build
+
+const RERUN: str = "https://github.com/rerun-io/rerun/releases/download/0.47.0"
+const RERUN_CLI_SHA: str = "cbdfdab4ddb85840f9108577dfbf2cea86429667f6237fa8c45ff9b9b1b3098d"
+const RERUN_CPP_SHA: str = "4a85141465008e875c8d845104e996f1b1d506f866bea3e70973eede55de1bce"
+const MCAP: str = "https://github.com/foxglove/mcap"
+const MCAP_TAG: str = "releases/cpp/v2.2.0"
+const MCAP_COMMIT: str = "9b4d3e36c7f7742541df33e0cff35c95de6af2a1"
+
+/// In the order they have to be built: MCAP's C++ programs use libraries from the Rust build.
+fn everything() -> Vec<str> { ["slab", "rerun-native", "rerun", "mcap", "mcap-read", "rerun-cpp", "parquet-cpp"] }
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    for x in a { if !everything().contains(x) { std.sys.Stdio.eprintln("usage: bench build [${std.text.join(everything(), "|")}]..."); return 2 } }
+    if !bench.there("compare/native/Cargo.toml") { fail bench.Wrong { why: "Run this in Slab's own folder: there's no compare/native here." } }
+    bench.folder("${h.root}/bin")?
+    for name in everything() {
+        if !a.is_empty() && !a.contains(name) { continue }
+        let from: u64 = std.sys.Clock.now()
+        let note: str = make(h, name)?
+        bench.say("${bench.left(name, 14)}${bench.right(bench.show((std.sys.Clock.now() - from).to_f64() / 1e9, 0), 5)} s  $note")
+    }
+    0
+}
+
+fn make(h: bench.Home, name: str) -> str needs { bench.World } fails { bench.Wrong } {
+    match name.clone() {
+        "slab" => { bench.run(["blood", "build", "slab.tool.main", "-o", h.bin("slab")])?; "from this checkout" },
+        "rerun-native" => native(h)?,
+        "rerun" => {
+            fetch("$RERUN/rerun-cli-0.47.0-x86_64-unknown-linux-gnu", h.bin("rerun"), RERUN_CLI_SHA)?
+            bench.run(["chmod", "+x", h.bin("rerun")])?
+            "Rerun's command line, 0.47.0"
+        },
+        "mcap" => mcap(h, "mcap", "compare/cpp/mcap.cpp")?,
+        "mcap-read" => mcap(h, "mcap-read", "compare/cpp/mcap_read.cpp")?,
+        "rerun-cpp" => rerun_cpp(h)?,
+        _ => parquet_cpp(h)?,
+    }
+}
+
+fn has(program: str) -> bool needs { std.sys.Process } { bench.ok(bench.ran(["which", program.clone()]) catch { bench.Wrong { .. } => return false }) }
+
+/// Downloads a file unless it's there already, and checks that it's the one we know.
+fn fetch(url: str, to: str, sha: str) needs { bench.World } fails { bench.Wrong } {
+    if bench.there(to) && sum(to)? == sha { return }
+    bench.say("  downloading $url")
+    bench.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "-o", "$to.part", url.clone()])?
+    let got: str = sum("$to.part")?
+    if got != sha { fail bench.Wrong { why: "$url isn't the file we know. Its SHA-256 is $got and should be $sha. It's in $to.part" } }
+    let _ = bench.run(["mv", "$to.part", to.clone()])?
+}
+
+fn sum(path: str) -> str needs { std.sys.Process } fails { bench.Wrong } { bench.run(["sha256sum", path.clone()])?.stdout.split(" ")[0].clone() }
+
+/// Rerun's own Rust crates and the `mcap` crate, in one program.
+fn native(h: bench.Home) -> str needs { bench.World } fails { bench.Wrong } {
+    if !bench.there("${h.root}/native") { bench.say("  Rerun's Rust crates take a few minutes the first time") }
+    bench.run(["cargo", "build", "--release", "--locked", "--quiet", "--manifest-path", "compare/native/Cargo.toml", "--target-dir", "${h.root}/native"])?
+    bench.run(["cp", "${h.root}/native/release/rerun-native", h.bin("rerun-native")])?
+    "Rerun's Rust crates 0.47.0 and the mcap crate"
+}
+
+/// MCAP's C++ library is only headers.
+fn mcap(h: bench.Home, name: str, source: str) -> str needs { bench.World } fails { bench.Wrong } {
+    let lib: str = "${h.root}/ext/mcap"
+    if !bench.there(lib) {
+        bench.folder("${h.root}/ext")?
+        bench.run(["git", "clone", "--quiet", "--depth", "1", "--branch", MCAP_TAG, MCAP, lib.clone()])?
+    }
+    let commit: str = bench.run(["git", "-C", lib.clone(), "rev-parse", "HEAD"])?.stdout.trim()
+    if commit != MCAP_COMMIT { fail bench.Wrong { why: "$MCAP_TAG of $MCAP is $commit now, and should be $MCAP_COMMIT" } }
+    let (zstd, lz4): (str, str) = (built(h, "zstd-sys", "libzstd.a")?, built(h, "lz4-sys", "liblz4.a")?)
+    bench.run([
+        "g++", "-std=c++17", "-O3", "-DNDEBUG", "-I", "$lib/cpp/mcap/include", "-I", "$zstd/include", "-I", "$lz4/include",
+        source.clone(), "$zstd/libzstd.a", "$lz4/liblz4.a", "-lpthread", "-o", h.bin(name),
+    ])?
+    "MCAP's C++ library 2.2.0"
+}
+
+/// The folder where cargo built a C library, the newest one if there are more. It has the library and `include/`.
+fn built(h: bench.Home, name: str, file: str) -> str needs { bench.World } fails { bench.Wrong } {
+    let l: Vec<str> = bench.run(["find", "${h.root}/native/release/build", "-path", "*$name*", "-name", file.clone(), "-printf", "%T@ %h\n"])?.stdout.lines()
+    let (best, newest): (str, f64) = ("", 0.0)
+    for x in l {
+        let i: u64 = x.find(" ") ?? 0
+        let t: f64 = bench.num(x[0..i])?
+        if t > newest { newest = t; best = x[i + 1..x.len()].clone() }
+    }
+    if best == "" { fail bench.Wrong { why: "$file isn't in ${h.root}/native. `bench build rerun-native` makes it first." } }
+    best
+}
+
+const NO_CMAKE: str = "left out: there's no cmake here"
+
+/// Only `bench record` uses this one.
+fn rerun_cpp(h: bench.Home) -> str needs { bench.World } fails { bench.Wrong } {
+    if !has("cmake") { return "$NO_CMAKE. Only `bench record` needs it" }
+    let zip: str = "${h.root}/ext/rerun_cpp_sdk.zip"
+    bench.folder("${h.root}/ext")?
+    fetch("$RERUN/rerun_cpp_sdk.zip", zip, RERUN_CPP_SHA)?
+    if !bench.there("${h.root}/ext/rerun_cpp_sdk") { bench.run(["unzip", "-q", zip, "-d", "${h.root}/ext"])? }
+    let sdk: str = bench.run(["realpath", "${h.root}/ext/rerun_cpp_sdk"])?.stdout.trim()
+    cmake(h, "compare/cpp", "rerun-cpp", "record", ["-DSDK=$sdk"])?
+    "Rerun's C++ library 0.47.0"
+}
+
+/// Only the Parquet checks use this one.
+fn parquet_cpp(h: bench.Home) -> str needs { bench.World } fails { bench.Wrong } {
+    if !has("cmake") { return "$NO_CMAKE. The Parquet checks use one outside reader instead of two" }
+    cmake(h, "compare/cpp/parquet", "parquet-cpp", "parquet", [])?
+    "Arrow's C++ library 27.0.0"
+}
+
+/// Both bring an Arrow that has to be built.
+fn cmake(h: bench.Home, source: str, name: str, program: str, more: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    let build: str = "${h.root}/ext/$name"
+    if !bench.there(build) { bench.say("  $name builds Arrow too, which takes a few minutes the first time") }
+    let argv: Vec<str> = ["cmake", "-S", source.clone(), "-B", build.clone(), "-DCMAKE_BUILD_TYPE=Release"]
+    for x in more { argv.push(x.clone()) }
+    bench.run(argv)?
+    bench.run(["env", "CMAKE_BUILD_PARALLEL_LEVEL=8", "cmake", "--build", build.clone()])?
+    let _ = bench.run(["cp", "$build/$program", h.bin(name)])?
+}

@@ -1,0 +1,89 @@
+/// The numbers behind the page's four demos: ask, pack, break one bit and pull the plug.
+///
+/// `demos` makes both files that `site/look/demos.js` draws. The other commands do one part of it each.
+namespace bench.demos
+
+const USAGE: str = """
+usage:
+  bench demos SLAB RERUN_NATIVE RERUN MCAP_READ RECORDINGS WORK OUTDIR         all of it, into OUTDIR/demo.json and OUTDIR/columns.json
+  bench demo-reads SLAB RERUN_NATIVE RECORDINGS WORK OUT.json [QUESTION...]    which bytes a question takes
+  bench demo-layout SLAB RERUN_NATIVE RECORDINGS WORK OUT.json [QUESTION...]   the same, on a map of both files
+  bench demo-columns RERUN_NATIVE SMALL.rrd SMALL.slab WORK OUT.json           what a few columns cost in both files
+  bench demo-flips SLAB RERUN_NATIVE RERUN SMALL.rrd SMALL.slab STEP WORK OUT.json [PLACES]
+                                                                               what readers say after one flipped bit in every STEP bytes,
+                                                                               or at the places in a file: `rrd` or `slab`, a byte and a bit
+  bench demo-unfinished SLAB RERUN_NATIVE MCAP_READ GROWING.slab GROWING.rrd GROWING.mcap WORK OUT.json
+                                                                               how much of a cut off file has to be read
+  bench slabfile FILE [-v]                                                     checks every checksum of a .slab, with a parser of its own
+"""
+
+/// What work beside other work can use.
+bundle Hands = { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+/// The programs that get compared, and MCAP's reader from `compare/cpp/mcap_read.cpp`.
+struct Tools { slab: str, native: str, rerun: str, mcap: str }
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    if a.is_empty() { return .None }
+    let n: u64 = a.len()
+    match a[0] {
+        "demos" => if n == 8 { demos(a)?; .Some(0) } else { usage() },
+        "slabfile" => if n == 2 || (n == 3 && a[2] == "-v") { slabfile(a[1], n == 3)?; .Some(0) } else { usage() },
+        "demo-reads" => if n >= 6 { demo_reads(a)?; .Some(0) } else { usage() },
+        "demo-layout" => if n >= 6 { demo_layout(a)?; .Some(0) } else { usage() },
+        "demo-columns" => if n == 6 { demo_columns(a)?; .Some(0) } else { usage() },
+        "demo-flips" => if n == 9 || n == 10 { .Some(demo_flips(a)?) } else { usage() },
+        "demo-unfinished" => if n == 9 { demo_unfinished(a)?; .Some(0) } else { usage() },
+        _ => .None,
+    }
+}
+
+fn usage() -> Option<u8> needs { std.sys.Stdio } { std.sys.Stdio.eprintln(USAGE.trim()); .Some(2) }
+
+/// Everything, from nothing but the prepared recordings.
+fn demos(a: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    let t: Tools = Tools { slab: a[1].clone(), native: a[2].clone(), rerun: a[3].clone(), mcap: a[4].clone() }
+    let (recordings, work, out) = (a[5].clone(), a[6].clone(), a[7].clone())
+    let questions: Vec<Question> = questions()
+    all_there(recordings, questions)?
+    for f in [work.clone(), out.clone()] { bench.folder(f)? }
+
+    let small: Small = make_small(t, "$recordings/abc/a.rrd", "$work/small")?
+    let packed: str = columns(t.native, small.rrd, small.slab, "$work/small")?
+    bench.say("")
+    let asked: Vec<Layout> = layouts(t.slab, t.native, recordings, "$work/ask", questions)?
+    bench.say("")
+    let broken: Flips = flips(t.slab, t.native, t.rerun, small.rrd, small.slab, EACH, .None, "$work/flips")?
+    let mcap: Vec<Tally> = mcap_flips(t.native, small.mcaps)?
+    bench.say("")
+    let growing: Growing = grow(t.slab, t.native, "$recordings/nuscenes/a.rrd", DRIVES, "timestamp", "$work/growing")?
+    let cut: Vec<Cut> = cuts(t.slab, t.native, t.mcap, growing, "$work/growing")?
+
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    w.key("reads")
+    write_layouts(mut w, asked)
+    w.key("flips")
+    write_flips(mut w, broken, mcap)?
+    w.key("plug")
+    write_cuts(mut w, cut)
+    w.end_object()
+    bench.write("$out/demo.json", w.finish())?
+    bench.write("$out/columns.json", packed)?
+    // The page says that Slab always noticed, so nothing gets written over if that's ever wrong: it's said out loud.
+    sure(quiet(broken.slab) == 0, "Slab gave ${quiet(broken.slab)} wrong answers without an error, see $out/demo.json")?
+    bench.say("\nWrote $out/demo.json and $out/columns.json")
+}
+
+/// Stops before any work if a recording is missing, instead of leaving a question out.
+fn all_there(recordings: str, all: Vec<Question>) needs { std.sys.Fs } fails { bench.Wrong } {
+    let gone: Vec<str> = []
+    for q in all {
+        for f in ["a.rrd", "b.rrd", "s.slab"] {
+            let name: str = "${q.folder}/$f"
+            if (try std.sys.Fs.lstat("$recordings/$name")).ok().is_none() && !gone.contains(name) { gone.push(name) }
+        }
+    }
+    sure(gone.is_empty(), "$recordings lacks ${std.text.join(gone, ", ")}. `bench fetch` and `bench prepare` make them.")?
+}

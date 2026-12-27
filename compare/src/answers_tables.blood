@@ -1,0 +1,187 @@
+/// `bench check tables`: asks Rerun's dataframe engine and Slab for the same random tables, and compares every cell.
+///
+/// Each table picks some paths, a clock, a range or a list of moments, and at random fills gaps or keeps only the rows
+/// where one field was given a value (`given`) or shows one (`shown`). `rerun-native tables` writes Rerun's table the
+/// way ours is written, so if every cell is the same, so is every byte.
+namespace bench.answers.tables
+
+pub const USAGE: str = "tables SLAB NATIVE FOLDER HOW_MANY SEED FILE.rrd...      (NATIVE is rerun-native; several files are parts of one recording)"
+
+/// Tables at a time. Theirs can take a lot of room on disk.
+const BATCH: u64 = 20
+
+struct Tally { rows: u64, cells: u64, bad: u64, changed: u64, ours: u64, theirs: u64, kinds: Map<str, u64> }
+
+pub struct Ask { text: str, label: str, kind: str, others: u64, fields: Vec<(str, str)> }
+
+/// Where to put a table's question and both answers.
+struct Place { ask: str, ours: str, theirs: str }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let (slab, native, folder) = (a[1].clone(), a[2].clone(), a[3].clone())
+    let (count, seed) = (bench.whole(a[4])?, bench.whole(a[5])?)
+    let files: Vec<str> = a.slice(6, a.len())
+    let parts: Vec<str> = bench.answers.imported(slab, folder, files)?
+    let what: bench.answers.Recording = bench.answers.recording(native, files)?
+    let name: str = bench.answers.called(files[0])
+    if what.clocks.is_empty() || what.fields.is_empty() { fail bench.Wrong { why: "$name has no clock to make tables by" } }
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let t: Tally = Tally { rows: 0, cells: 0, bad: 0, changed: 0, ours: 0, theirs: 0, kinds: Map.new() }
+    let done: u64 = 0
+    while done < count {
+        let n: u64 = std.num.min(BATCH, count - done)
+        let asks: Vec<Ask> = [question(what, "$name #${done + i}", mut r) for i in 0..n]
+        batch(slab, native, folder, asks, parts, files, mut t)?
+        done += n
+    }
+    let kinds: Vec<str> = []
+    t.kinds.for_each { k, v => kinds.push("$k $v") }
+    kinds.sort()
+    let changed: str = if t.changed > 0 { " Rerun changed its answer ${t.changed} times." } else { "" }
+    bench.say("$name: $count tables, ${bench.count(t.rows)} rows, ${bench.count(t.cells)} cells, ${t.bad} differ.$changed Rerun ${bench.show(t.theirs.to_f64() / 1e6, 2)} s, ours ${bench.show(t.ours.to_f64() / 1e6, 2)} s. ${std.text.join(kinds, ", ")}")
+    for f in parts { let _ = try std.sys.Fs.remove(f) }
+    let _ = try std.sys.Fs.remove("$folder/list.txt")
+    if t.bad == 0 { 0 } else { 1 }
+}
+
+/// A random table. Every field on the chosen paths is in it.
+pub fn question(what: bench.answers.Recording, name: str, mut r: std.rand.Rng) -> Ask {
+    let paths: Vec<str> = []
+    for f in what.fields { if !f.path.starts_with("/__") && !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    let chosen: Vec<str> = bench.answers.some(mut r, paths, bench.answers.any(mut r, [1u64, 2, 5, 12]))
+    let clock: view bench.answers.Clock = what.clocks[r.below(what.clocks.len())]
+    let fields: Vec<(str, str)> = []
+    for p in chosen { for f in what.fields { if f.path == p { fields.push((p.clone(), f.name.clone())) } } }
+    let fill: bool = r.below(2) == 0
+    let how: str = bench.answers.any(mut r, ["all", "all", "range", "range", "at"])
+    let keep: str = bench.answers.any(mut r, ["all", "all", "given", "shown"])
+    let k: u64 = r.below(fields.len())
+    let others: Vec<str> = [c.name.clone() for c in what.clocks if c.name != clock.name]
+    let when: str = match how { "range" => stretch(clock.times, mut r), "at" => moments(clock.times, mut r), _ => "${std.i64.MIN}\t${std.i64.MAX}" }
+    let text: str = "${what.app}\t${what.name}\t${clock.name}\t${if fill { "fill" } else { "gaps" }}\t$keep${if keep == "all" { "" } else { " $k" }}\n$when\n${std.text.join(others, "\t")}\n"
+    for (p, f) in fields { text.push("$p\t$f\n") }
+    let only: str = if keep == "all" { "" } else { "+$keep" }
+    let kind: str = "$how${if fill { "+fill" } else { "" }}$only"
+    Ask { text, label: "$name ${clock.name} $kind${if keep == "all" { "" } else { " ${fields[k].0} ${fields[k].1}" }}", kind, others: others.len(), fields }
+}
+
+/// From one row's time, or just after it, up to another's. No more than 5,000 rows of a long clock.
+fn stretch(times: Vec<i64>, mut r: std.rand.Rng) -> str {
+    let two: Vec<i64> = [bench.answers.any(mut r, times), bench.answers.any(mut r, times)]
+    two.sort()
+    let from: i64 = bench.answers.later(two[0], bench.answers.any(mut r, [0i64, 0, 1]))
+    let to: i64 = std.num.max(bench.answers.later(two[1], bench.answers.any(mut r, [0i64, 1, 1])), bench.answers.later(from, 1))
+    if times.len() > 5000 {
+        let first: u64 = std.slice.partition_point(times.view_of(), { t => t < from })
+        to = std.num.min(to, times[std.num.min(times.len() - 1, first + 5000)])
+    }
+    "$from\t$to"
+}
+
+/// 1, 9 or 200 row times, or one either side of them, and one before and one after everything.
+fn moments(times: Vec<i64>, mut r: std.rand.Rng) -> str {
+    let at: Vec<i64> = [bench.answers.later(times[0], -1), bench.answers.later(times[times.len() - 1], 1)]
+    for _ in 0..bench.answers.any(mut r, [1u64, 9, 200]) { at.push(bench.answers.later(bench.answers.any(mut r, times), bench.answers.any(mut r, [0i64, 0, -1, 1]))) }
+    let out: str = "at"
+    for t in bench.answers.each_once(move at) { out.push("\t$t") }
+    out
+}
+
+/// Asks both sides for some tables, and compares them.
+fn batch(slab: str, native: str, folder: str, asks: Vec<Ask>, parts: Vec<str>, files: Vec<str>, mut t: Tally) needs { bench.World } fails { bench.Wrong } {
+    let places: Vec<Place> = [Place { ask: "$folder/$i.ask.txt", ours: "$folder/$i.ours.bin", theirs: "$folder/$i.theirs.bin" } for i in 0..asks.len()]
+    for i in 0..asks.len() { bench.answers.jot(places[i].ask, std.bytes.of_str(asks[i].text))? }
+    let told: Vec<str> = bench.answers.run_all([bench.answers.asking(slab, "table", p.ask, p.ours, parts) for p in places])?
+    for i in 0..asks.len() {
+        let said: view str = told[i]
+        // It also checks its two ways of laying out a table against each other.
+        if !said.trim().ends_with(" 0 WRONG") { t.bad += 1; bench.say("  Slab's flat copy differs: ${asks[i].label}: ${said.trim()}") }
+        t.ours += took(said)?
+        t.kinds.insert(asks[i].kind.clone(), (t.kinds.lookup(asks[i].kind) ?? 0) + 1)
+    }
+    for x in ask_rerun(native, folder, places, files)? { t.theirs += x }
+    let again: Vec<u64> = []
+    for i in 0..asks.len() {
+        let (mine, theirs) = (bench.read(places[i].ours)?, bench.read(places[i].theirs)?)
+        let rows: u64 = std.bytes.load_u64_le(theirs, 0)
+        t.rows += rows
+        t.cells += rows * (asks[i].others + asks[i].fields.len())
+        match difference(asks[i], mine, theirs)? {
+            .None => {},
+            .Rows(why) => { t.bad += 1; bench.say("  ${asks[i].label}: $why") },
+            .Values(why) => { again.push(i); bench.say("  ${asks[i].label}: $why") },
+        }
+    }
+    for i in again { if changed_its_mind(native, folder, places[i], files)? { t.changed += 1; bench.say("  RERUN CHANGED ITS ANSWER: ${asks[i].label}, then three times ours") } else { t.bad += 1 } }
+    for p in places { for f in [p.ask, p.ours, p.theirs] { let _ = try std.sys.Fs.remove(f) } }
+}
+
+/// The microseconds `slab table` says it took, without opening the files.
+fn took(said: str) -> u64 fails { bench.Wrong } {
+    let .Some(before) = bench.between(said, "bytes, ", " us, open") else { fail bench.Wrong { why: "slab table said: ${bench.tail(said, 200)}" } }
+    bench.whole(before)?
+}
+
+fn ask_rerun(native: str, folder: str, places: [Place], files: Vec<str>) -> Vec<u64> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let list: str = ""
+    for p in places { list.push("${p.ask}\t${p.ours}\t${p.theirs}\n") }
+    bench.answers.jot("$folder/list.txt", std.bytes.of_str(list))?
+    let argv: Vec<str> = [native.clone(), "tables", "$folder/list.txt"]
+    for f in files { argv.push(f.clone()) }
+    bench.numbers_in(bench.run(argv)?.stdout)
+}
+
+/// Now and then a value from Rerun changes when it's asked again, though ours never has. True if it then says what we
+/// do three times in a row.
+fn changed_its_mind(native: str, folder: str, p: Place, files: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    for _ in 0..3 {
+        let _ = ask_rerun(native, folder, [p.clone()], files)?
+        if bench.read(p.theirs)? != bench.read(p.ours)? { return false }
+    }
+    true
+}
+
+/// What's different between two tables: which rows and gaps there are, or only the values in them.
+pub enum Difference { None, Rows(str), Values(str) }
+
+@derive(Copy)
+struct Cells { picks: bench.answers.Span, values: bench.answers.Span }
+
+struct Table { times: bench.answers.Span, others: Vec<bench.answers.Span>, fields: Vec<Cells> }
+
+/// Takes apart what `slab table` and `rerun-native tables` write.
+fn parse(b: [u8], others: u64, fields: u64) -> Table fails { bench.Wrong } {
+    let at: u64 = 0
+    let rows: u64 = bench.answers.take_u64(b, mut at)?
+    let t: Table = Table { times: bench.answers.take(b, mut at, rows * 8)?, others: [], fields: [] }
+    for _ in 0..others { let n: u64 = bench.answers.take_u64(b, mut at)?; t.others.push(bench.answers.take(b, mut at, n * 9)?) }
+    for _ in 0..fields {
+        let picks: bench.answers.Span = bench.answers.take(b, mut at, rows * 4)?
+        let n: u64 = bench.answers.take_u64(b, mut at)?
+        t.fields.push(Cells { picks, values: bench.answers.take(b, mut at, n)? })
+    }
+    if at != b.len() { fail bench.Wrong { why: "${b.len() - at} bytes more than the table needs" } }
+    t
+}
+
+const EMPTY: u32 = 0xFFFF_FFFF
+
+pub fn difference(q: Ask, mine: [u8], theirs: [u8]) -> Difference fails { bench.Wrong } {
+    let (x, y) = (parse(mine, q.others, q.fields.len())?, parse(theirs, q.others, q.fields.len())?)
+    if mine == theirs { return .None }
+    let (rows, theirs_rows) = ((x.times.to - x.times.from) / 8, (y.times.to - y.times.from) / 8)
+    if x.times.of(mine) != y.times.of(theirs) { return .Rows("rows differ: ours $rows, theirs $theirs_rows, from row ${bench.answers.apart(x.times.of(mine), y.times.of(theirs)) / 8}") }
+    for i in 0..q.others { if x.others[i].of(mine) != y.others[i].of(theirs) { return .Rows("other clock $i differs") } }
+    let time: fn(u64, [u8], u64) -> i64 = { from, b, row => std.bytes.load_i64_le(b, from + row * 8) }
+    for k in 0..q.fields.len() {
+        for row in 0..rows {
+            let (a, b) = (std.bytes.load_u32_le(mine, x.fields[k].picks.from + row * 4), std.bytes.load_u32_le(theirs, y.fields[k].picks.from + row * 4))
+            if (a == EMPTY) != (b == EMPTY) { return .Rows("gap differs: ${q.fields[k].0} ${q.fields[k].1} row $row, time ${time(x.times.from, mine, row)}, ours ${a != EMPTY}, theirs ${b != EMPTY}") }
+        }
+    }
+    for k in 0..q.fields.len() {
+        let (a, b) = (x.fields[k], y.fields[k])
+        if a.picks.of(mine) != b.picks.of(theirs) || a.values.of(mine) != b.values.of(theirs) { return .Values("values differ: ${q.fields[k].0} ${q.fields[k].1}, ours ${a.values.to - a.values.from} bytes, theirs ${b.values.to - b.values.from}, from byte ${bench.answers.apart(a.values.of(mine), b.values.of(theirs))}") }
+    }
+    .Rows("the files differ, but not in a cell")
+}

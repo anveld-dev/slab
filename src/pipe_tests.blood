@@ -1,5 +1,5 @@
 /// `-` as standard input and output. What comes in is given as the rest of a file somebody already read a bit of,
-/// which can't be used as it is either, just like a pipe. The real thing is tried in `compare/pipes.py`.
+/// which can't be used as it is either, just like a pipe. The real thing is tried by `bench check pipes`.
 namespace slab
 
 /// Runs a command with `given` coming in, if there's anything, and gives back its exit code, all it said, and

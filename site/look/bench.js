@@ -1,4 +1,4 @@
-// The benchmark half of the page. Every number in it comes from data/results.json, which ../bench/sum.py makes.
+// The benchmark half of the page. Every number in it comes from data/results.json, which `bench report` makes.
 import { bars, tabs, hold, pattern, el } from './bars.js'
 const $ = (q, e = document) => e.querySelector(q)
 const THEM = { rrd: '.rrd', mcap: 'MCAP', plain: 'MCAP, uncompressed' }, SAID = { rrd: '.rrd', mcap: 'MCAP', plain: 'uncompressed MCAP', lz4: 'MCAP with LZ4' }
@@ -104,8 +104,9 @@ function losses(box, d) {
   const logged = (k, o) => ['row', 'batch'].map(h => d.against[`${h} ${k}`].log[o]), lean = logged('memory', 'mcap'), fast = logged('rows/s', 'plain')[0], rate = x => `${M['row rows/s'].print(x)}M`
   const size = d.numbers.size, grown = Object.values(size).map(w => w['mcap plain'] / w.slab)
   $('.lost tbody', box).replaceChildren(...[
-    most('value half', 'plain', 'Reading one value'), most('everything', 'plain', 'Reading everything'), most('one field', 'plain', 'Reading one field'), most('tables', 'plain', 'Three tables'), most('jump half', 'plain', 'Video jumps', 'videos'), most('jump half', 'rrd', 'Video jumps', 'videos'),
-    most('size', 'mcap', 'File size'), lean.every(x => x[0] === 'lose') ? row('Memory while recording', 'mcap', ...lean.flatMap((x, i) => [i ? ', or ' : '', el('strong', {}, `${M['row memory'].print(x[3])} MB`), ` against ${M['row memory'].print(x[2])}`]), ' in batches') : null,
+    ...[['value half', 'Reading one value'], ['everything', 'Reading everything'], ['one field', 'Reading one field'], ['tables', 'Three tables'], ['jump half', 'Video jumps', 'videos'], ['size', 'File size']]
+      .flatMap(([m, what, each]) => Object.keys(THEM).map(o => most(m, o, what, each))),
+    lean.every(x => x[0] === 'lose') ? row('Memory while recording', 'mcap', ...lean.flatMap((x, i) => [i ? ', or ' : '', el('strong', {}, `${M['row memory'].print(x[3])} MB`), ` against ${M['row memory'].print(x[2])}`]), ' in batches') : null,
     fast[0] === 'win' ? null : row('Recording single rows', 'plain', fast[0] === 'same' ? 'A draw to disk. MCAP wins when writing to memory' : `${rate(fast[3])} rows a second against ${rate(fast[2])}`),
   ].filter(Boolean))
   $('.point', box).replaceChildren('Uncompressed MCAP is faster at some reads, but its files are ', el('mark', {}, `${Math.min(...grown).toFixed(1)} to ${Math.max(...grown).toFixed(1)} times`), ' the size of Slab’s.')

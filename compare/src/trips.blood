@@ -1,0 +1,94 @@
+/// Checks that nothing is lost on a trip: `.rrd` and MCAP files into Slab and back, rare and broken `.rrd` files, and what
+/// `split`, `filter` and `combine` make. What's in a file always comes from somebody else's code, never from Slab's.
+namespace bench.trips
+
+const USAGE: str = """
+    usage: bench check rrd-back SLAB RERUN-NATIVE RERUN WORKDIR FILE.rrd...
+           bench check mcap-back SLAB RERUN-NATIVE WORKDIR FILE.rrd...
+           bench check messages SLAB RERUN-NATIVE WORKDIR DAMAGED FILE.mcap...
+           bench check odd SLAB RERUN-NATIVE RERUN WORKDIR [BIG.rrd...]
+           bench check tools SLAB RERUN-NATIVE RERUN WORKDIR [SEED] FILE.rrd...
+    """
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    match a[0] {
+        "rrd-back" => .Some(if a.len() < 6 { usage() } else { rrd_back(tools_in(a, true), a[4], a.slice(5, a.len()))? }),
+        "mcap-back" => .Some(if a.len() < 5 { usage() } else { mcap_back(tools_in(a, false), a[3], a.slice(4, a.len()))? }),
+        "messages" => .Some(if a.len() < 6 { usage() } else { messages(tools_in(a, false), a[3], bench.whole(a[4])?, a.slice(5, a.len()))? }),
+        "odd" => .Some(if a.len() < 5 { usage() } else { odd(tools_in(a, true), a[4], a.slice(5, a.len()))? }),
+        "tools" => .Some(if a.len() < 6 { usage() } else { tools(tools_in(a, true), a[4], a.slice(5, a.len()))? }),
+        _ => .None,
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(USAGE); 2 }
+
+// ---- What the checks share ----
+
+/// The programs, by path.
+pub struct Programs { slab: str, native: str, rerun: str }
+
+fn tools_in(a: Vec<str>, rerun: bool) -> Programs { Programs { slab: a[1].clone(), native: a[2].clone(), rerun: if rerun { a[3].clone() } else { "" } } }
+
+/// How many files are done at the same time. The programs that read them use a few threads each.
+const AT_ONCE: u64 = 4
+
+/// What a report prints of what's wrong. It counts all of it.
+const MOST: u64 = 12
+
+/// What came out of one check: what to print, how much was wrong, and how many values were looked at.
+pub struct Report { lines: Vec<str>, wrong: u64, looked: u64 }
+
+pub fn Report.new() -> Report { Report { lines: [], wrong: 0, looked: 0 } }
+
+pub fn Report.bad(mut r: Report, what: str) {
+    r.wrong += 1
+    if r.wrong <= MOST { r.lines.push("  WRONG ${brief(what)}") }
+}
+
+pub fn Report.say(mut r: Report, what: str) { r.lines.push(what.clone()) }
+
+fn brief(s: str) -> str {
+    if s.len() <= 600 { return s.clone() }
+    "${s[0..s.floor_char_boundary(600)]}..."
+}
+
+/// Does `n` checks, some of them side by side, prints what each found in order, and gives back how many went wrong. One that can't be
+/// finished counts as wrong too.
+fn each(n: u64, at_once: u64, check: u64 -> std.Result<Report, bench.Wrong> from {}) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let done: Vec<std.Result<Report, bench.Wrong>> = std.tasks.for_n_bounded(n, at_once, check)
+    let failed: u64 = 0
+    for d in done {
+        match d {
+            .Ok(r) => { for l in r.lines { bench.say(l) }; if r.wrong > 0 { failed += 1 } },
+            .Err(e) => { bench.say("  WRONG ${e.why}"); failed += 1 },
+        }
+    }
+    failed
+}
+
+/// An empty folder for one file's results. The number keeps apart files with the same name.
+fn room(work: str, i: u64, name: str) -> str needs { std.sys.Fs } fails { bench.Wrong } {
+    let dir: str = "$work/$i-$name"
+    clear(dir)?
+    bench.folder(dir)?
+    dir
+}
+
+/// Removes a folder of ours and everything in it, if it's there.
+fn clear(dir: str) needs { std.sys.Fs } fails { bench.Wrong } {
+    if bench.names(dir).is_empty() { return }
+    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't empty $dir: $kind" } }
+}
+
+/// What a program said when it worked, all of it.
+fn heard(argv: Vec<str>) -> str needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.run(argv)?
+    "${out.stdout}${out.stderr}"
+}
+
+fn ending(wrong: u64, of: u64) -> u8 needs { std.sys.Stdio } {
+    bench.say("$wrong of $of wrong")
+    if wrong > 0 { 1 } else { 0 }
+}

@@ -1,0 +1,195 @@
+/// Breaks the code of `compare` and of pipes, one change at a time, each in a copy of the source. Do the tests notice?
+///
+/// What they miss in the pipes goes through `bench check pipes` as well. First everything runs with nothing changed:
+/// what's wrong then says nothing about a change. Run it in the checkout.
+namespace bench.tough.mutants
+
+pub const USAGE: str = "mutants FOLDER WORKERS [--data DATA_FOLDER] [compare|pipe [WHICH...]]   (pipes need the data, see `pipes`)"
+
+/// Each worker has some cores to itself, or they'd be in each other's way.
+priv const CORES: u64 = 4
+
+/// The names of the tests of `compare`. The quick ones run first, and only if they see nothing, the slow ones.
+pub struct Tests { pub quick: Vec<str>, pub long: Vec<str>, pub random: Vec<str> }
+
+/// `usual` is what `pipes` finds wrong with nothing changed.
+struct Setup { from: str, to: str, data: str, bench: str, env: Vec<str>, tests: Tests, changes: Vec<Change>, usual: Vec<str> }
+
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.tough.Rough, std.sys.Env, std.tasks.Tasks } fails { bench.Wrong } {
+    let rest: Vec<str> = a.slice(3, a.len())
+    let data: str = ""
+    if rest.len() >= 2 && rest[0] == "--data" { data = bench.tough.full_path(rest[1])?; rest = rest.slice(2, rest.len()) }
+    let kind: str = if rest.is_empty() { "" } else { rest[0].clone() }
+    let l: Vec<Change> = chosen(changes(), kind, if rest.is_empty() { [] } else { rest.slice(1, rest.len()) })?
+    let workers: u64 = bench.whole(a[2])?
+    if workers == 0 || l.is_empty() || (data.is_empty() && l.any({ c => c.kind == "pipe" })) { return .None }
+    let s: Setup = set_up(a[1], data, l)?
+    .Some(all_of_them(mut s, workers)?)
+}
+
+/// The changes that were asked for. A name that isn't one of them is a mistake.
+pub fn chosen(l: Vec<Change>, kind: str, names: Vec<str>) -> Vec<Change> fails { bench.Wrong } {
+    for n in names { if !l.any({ c => c.name == n && c.kind == kind }) { fail bench.Wrong { why: "There's no change \"$n\" for \"$kind\"" } } }
+    [c.clone() for c in l if (kind.is_empty() || c.kind == kind) && (names.is_empty() || names.contains(c.name))]
+}
+
+priv fn set_up(folder: str, data: str, l: Vec<Change>) -> Setup needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let from: str = bench.tough.full_path(".")?
+    if !(std.sys.Fs.exists("$from/src/compare_tests.blood") ?? false) { fail bench.Wrong { why: "Run this in the checkout: there's no src/compare_tests.blood here" } }
+    bench.folder("$folder/tmp")?
+    let to: str = bench.tough.full_path(folder)?
+    if "$to/".starts_with("$from/") { fail bench.Wrong { why: "$folder is in the checkout, so it would be copied into itself" } }
+    let me: str = std.sys.Process.self_path() catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't find this program: $kind" } }
+    let env: Vec<str> = bench.tough.with_var(bench.tough.with_var(bench.tough.environment(), "TMPDIR", "$to/tmp"), "BLOOD_TEST_TIMEOUT_MS", "60000")
+    // Each copy has a store of its own.
+    env = [e.clone() for e in env if !e.starts_with("BLOOD_DB=")]
+    Setup { from: from.clone(), to, data: data.clone(), bench: me, env, tests: tests_in(bench.text("$from/src/compare_tests.blood")?), changes: l.clone(), usual: [] }
+}
+
+pub fn tests_in(source: str) -> Tests {
+    let t: Tests = Tests { quick: [], long: [], random: [] }
+    for l in source.lines() {
+        if !l.starts_with("test \"") { continue }
+        let name: str = "slab.${l.split("\"")[1]}"
+        if l.contains("_on_any(") || l.contains("messages and") { t.random.push(name) } else if l.contains(" long_") { t.long.push(name) } else { t.quick.push(name) }
+    }
+    t
+}
+
+priv fn all_of_them(mut s: Setup, workers: u64) -> u8 needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    for i in 0..workers { copy(s, i)? }
+    let sound: bool = true
+    for kind in ["compare", "pipe"] {
+        if s.changes.any({ c => c.kind == kind }) && !unchanged(mut s, kind)? { sound = false }
+    }
+    if !sound { return 1 }
+    let next: Atomic<u64> = Atomic.new(0)
+    let found: Vec<bench.tough.Tally> = std.tasks.for_n_bounded(workers, workers) { i => work(s, i, next) }
+    let t: bench.tough.Tally = bench.tough.Tally.join(found)
+    bench.say("${t.words()}, of ${s.changes.len()}")
+    if t.of("caught") == s.changes.len() { 0 } else { 1 }
+}
+
+/// Takes changes until there are none left.
+priv fn work(s: Setup, i: u64, next: Atomic<u64>) -> bench.tough.Tally needs { bench.tough.Rough } {
+    let t: bench.tough.Tally = bench.tough.Tally.new()
+    while true {
+        let k: u64 = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if k >= s.changes.len() { break }
+        t.add(try { try_one(s, i, s.changes[k])? } catch { bench.Wrong { why } => { bench.say("BAD     ${s.changes[k].name}: $why"); "BAD" } })
+    }
+    t
+}
+
+// ---- The copies ----
+
+priv fn copy_of(s: Setup, i: u64) -> str { "${s.to}/copy$i" }
+
+/// Copies the checkout, but for what isn't Slab or its tests.
+priv fn copy(s: Setup, i: u64) needs { std.sys.Fs } fails { bench.Wrong } {
+    let d: str = copy_of(s, i)
+    bench.tough.gone(d)?
+    copy_folder(s.from, d)?
+    // `compare` isn't in the copy, and Blood refuses a workspace with a member that isn't there.
+    bench.write("$d/workspace.blood", std.bytes.of_str(without_us(bench.text("$d/workspace.blood")?)?))?
+}
+
+pub fn without_us(workspace: str) -> str fails { bench.Wrong } {
+    let out: str = workspace.replace(", \"compare\"", "")
+    if out.contains("\"compare\"") || out == workspace { fail bench.Wrong { why: "Can't take \"compare\" out of workspace.blood" } }
+    out
+}
+
+priv fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { bench.Wrong } {
+    let skipped: Vec<str> = ["compare", "site", ".git", ".blood", "__pycache__"]
+    bench.folder(to)?
+    for n in bench.names(from) {
+        if skipped.contains(n) { continue }
+        if bench.tough.is_folder("$from/$n") { copy_folder("$from/$n", "$to/$n")? } else { bench.write("$to/$n", bench.read("$from/$n")?)? }
+    }
+}
+
+// ---- Trying one ----
+
+/// Whether the tests noticed, and if they did, what they said.
+struct Answer { what: str, how: str, said: str }
+
+/// Runs a program in a copy, on the cores of that worker. It has to end within two minutes.
+priv fn run_in(s: Setup, i: u64, argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bench.Wrong } {
+    let c: std.sys.Command = std.sys.command("timeout")
+    c.args = ["110", "taskset", "-c", "${i * CORES}-${i * CORES + CORES - 1}"]
+    for a in argv { c.args.push(a.clone()) }
+    c.cwd = copy_of(s, i)
+    c.env = .Some(s.env.clone())
+    std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't run ${argv[0]}: $kind" } }
+}
+
+priv fn try_one(s: Setup, i: u64, c: Change) -> str needs { bench.tough.Rough } fails { bench.Wrong } {
+    let p: str = "${copy_of(s, i)}/src/${c.file}"
+    let text: str = bench.text(p)?
+    let n: u64 = text.split(c.old).len() - 1
+    if n != 1 { fail bench.Wrong { why: "what it changes is in ${c.file} $n times" } }
+    bench.write(p, std.bytes.of_str(text.replace(c.old, c.new)))?
+    let a: Result<Answer, bench.Wrong> = try ask(s, i, c.kind)
+    bench.write(p, std.bytes.of_str(text))?
+    let r: Answer = a?
+    if r.what != "caught" { bench.write("${s.to}/${c.name.replace(" ", "_").replace("/", "")}.log", std.bytes.of_str(r.said))? }
+    bench.say("${bench.left(r.what, 7)} ${c.name} (${r.how})")
+    r.what
+}
+
+/// With nothing changed the tests have to pass. What `pipes` finds wrong then isn't the doing of any change.
+priv fn unchanged(mut s: Setup, kind: str) -> bool needs { bench.tough.Rough } fails { bench.Wrong } {
+    let a: Answer = tests(s, 0, kind)?
+    if a.what != "missed" { bench.say("With nothing changed, the tests of $kind already fail: ${bench.tail(a.said, 1500)}"); return false }
+    if kind == "pipe" {
+        let .Some(out) = by_pipes(s, 0)? else { bench.say("With nothing changed, it doesn't build"); return false }
+        // One that crashed or never got to the end would look the same whatever was changed.
+        if !out.stdout.contains(" wrong, ") { bench.say("With nothing changed, `pipes` doesn't get to the end: ${bench.tail(out.stderr, 800)}"); return false }
+        s.usual = wrongs(out.stdout)
+        for w in s.usual { bench.say("With nothing changed: $w") }
+    }
+    bench.say("Nothing changed: the tests of $kind pass")
+    true
+}
+
+/// The lines of `pipes` that say what's wrong.
+pub fn wrongs(said: str) -> Vec<str> { [l.clone() for l in said.lines() if l.starts_with("WRONG ")] }
+
+priv fn ask(s: Setup, i: u64, kind: str) -> Answer needs { bench.tough.Rough } fails { bench.Wrong } {
+    let a: Answer = tests(s, i, kind)?
+    if kind != "pipe" || a.what != "missed" { return a }
+    let .Some(out) = by_pipes(s, i)? else { return Answer { what: "BUILD?", how: "pipes", said: a.said } }
+    let more: Vec<str> = [w.clone() for w in wrongs(out.stdout) if !s.usual.contains(w)]
+    let ended: bool = out.stdout.contains(" wrong, ")
+    let what: str = if ended && more.is_empty() { "missed" } else { "caught" }
+    let how: str = if !more.is_empty() { "pipes: ${more[0]}" } else if ended { "pipes" } else { "pipes: didn't get to the end" }
+    Answer { what, how, said: "${out.stdout}${out.stderr}" }
+}
+
+/// Runs the tests of one kind until some fail.
+priv fn tests(s: Setup, i: u64, kind: str) -> Answer needs { bench.tough.Rough } fails { bench.Wrong } {
+    let lots: Vec<Vec<str>> = if kind == "compare" { [s.tests.quick.clone(), s.tests.long.clone(), s.tests.random.clone()] } else { [["src/pipe_tests.blood"]] }
+    let said: str = ""
+    for some in lots {
+        let argv: Vec<str> = ["blood", "test"]
+        for t in some { argv.push(t.clone()) }
+        let out: std.sys.Output = run_in(s, i, argv)?
+        said = "${out.stdout}${out.stderr}"
+        if !said.contains("refused=0") { return Answer { what: "BUILD?", how: "tests", said } }
+        if !bench.ok(out) { return Answer { what: "caught", how: "tests: ${first_complaint(said)}", said } }
+    }
+    Answer { what: "missed", how: "tests", said }
+}
+
+priv fn first_complaint(said: str) -> str {
+    for l in said.lines() { if l.contains("FAIL") || l.contains("fail") { return l[0..l.floor_char_boundary(std.num.min(l.len(), 90))].clone() } }
+    ""
+}
+
+/// Builds the program and runs `bench check pipes` on it, or nothing if it doesn't build.
+priv fn by_pipes(s: Setup, i: u64) -> Option<std.sys.Output> needs { bench.tough.Rough } fails { bench.Wrong } {
+    let d: str = copy_of(s, i)
+    if !bench.ok(run_in(s, i, ["blood", "build", "slab.tool.main", "-o", "$d/m.bin"])?) { return .None }
+    .Some(run_in(s, i, [s.bench.clone(), "check", "pipes", "$d/m.bin", s.data.clone(), "$d/w"])?)
+}

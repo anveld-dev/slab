@@ -1,0 +1,97 @@
+/// Takes an `.rrd` apart: every message, where it is, and what's in it. The Arrow inside is read by Arrow's own Rust code.
+namespace bench.demos
+
+/// A message, header and all. `len` is what's after its 16 bytes of header. For chunks of data, the Arrow is at `from`
+/// to `to`, and `full` is how long it is unpacked.
+@derive(Copy)
+struct Message { at: u64, kind: u64, len: u64, lz4: bool = false, full: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+fn Message.end(m: Message) -> u64 { m.at + 16 + m.len }
+
+const ARROW: u64 = 2
+
+/// Every message up to the one that says it's the last.
+fn messages(b: [u8]) -> Vec<Message> fails { bench.Wrong } {
+    sure(std.text.from_utf8_lossy(part(b, 0, 4)?) == "RRF2", "This isn't an .rrd")?
+    let out: Vec<Message> = []
+    let at: u64 = 12
+    let more: bool = true
+    while more {
+        let c: Cursor = cursor_at(b, at)
+        let m: Message = Message { at, kind: c.u64()?, len: c.u64()? }
+        let _ = part(b, at, m.end())?
+        if m.kind == ARROW { m = arrow_message(b, m)? }
+        out.push(m)
+        at = m.end()
+        more = m.kind != 0
+    }
+    out
+}
+
+/// The Protobuf around the Arrow. Field 2 says if it's LZ4, 3 how long it is unpacked, and 5 has the bytes.
+fn arrow_message(b: [u8], m: Message) -> Message fails { bench.Wrong } {
+    let c: Cursor = cursor_at(b[0..m.end()], m.at + 16)
+    let out: Message = m
+    while !c.done() {
+        let key: u64 = c.var()?
+        match key & 7 {
+            0 => {
+                let v: u64 = c.var()?
+                if key >> 3 == 2 { out.lz4 = v == 2 }
+                if key >> 3 == 3 { out.full = v }
+            },
+            1 => { c.skip(8)? },
+            2 => {
+                let n: u64 = c.var()?
+                if key >> 3 == 5 { out.from = c.pos(); out.to = c.pos() + n }
+                c.skip(n)?
+            },
+            5 => { c.skip(4)? },
+            _ => { fail bench.Wrong { why: "The message at ${m.at} is damaged" } },
+        }
+    }
+    sure(out.to > out.from, "The message at ${m.at} has no data")?
+    out
+}
+
+/// The Arrow in a message, unpacked.
+fn unpack(b: [u8], m: Message) -> Vec<u8> fails { bench.Wrong } {
+    let z: [u8] = b[m.from..m.to]
+    if m.lz4 { unlz4(z, m.full)? } else { z.to_vec() }
+}
+
+/// A column of a chunk. `buffers` say where its bytes are in the unpacked Arrow: from, and how many.
+struct Column { name: str, buffers: Vec<(u64, u64)> }
+
+struct Chunk { path: str, rows: u64, columns: Vec<Column> }
+
+/// What's in every chunk, in the order of `messages`. We unpack them and `rerun-native` hands them to Arrow.
+fn chunks(native: str, b: [u8], all: Vec<Message>, work: str) -> Vec<Chunk> needs { Hands } fails { bench.Wrong } {
+    let file: str = "$work/chunks_${std.sys.Clock.now()}"
+    let raw: Vec<u8> = []
+    let many: u64 = 0
+    for m in all {
+        if m.kind != ARROW { continue }
+        let one: Vec<u8> = unpack(b, m)?
+        raw.push_u64_le(one.len())
+        raw.append_move(move one)
+        many += 1
+    }
+    bench.write(file, raw)?
+    let said: std.sys.Output = bench.run([native.clone(), "arrow", file.clone()])?
+    remove(file)
+    let out: Vec<Chunk> = []
+    for l in said.stdout.lines() {
+        let w: Vec<str> = l.split("\t")
+        if w[0] == "chunk" { out.push(Chunk { path: w[1].clone(), rows: bench.whole(w[2])?, columns: [] }); continue }
+        let buffers: Vec<(u64, u64)> = []
+        for x in w.view_of()[2..] { let p: Vec<str> = x.split(":"); buffers.push((bench.whole(p[0])?, bench.whole(p[1])?)) }
+        let last: u64 = out.len() - 1
+        out[last].columns.push(Column { name: w[1].clone(), buffers: move buffers })
+    }
+    sure(out.len() == many, "Arrow found ${out.len()} chunks where there are $many")?
+    out
+}
+
+/// Deletes one of our own files. It doesn't matter if it's gone already.
+fn remove(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }

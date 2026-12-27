@@ -1,0 +1,47 @@
+/// Stops the tools halfway, and looks at what's left.
+///
+/// A file is filtered over itself and killed at a random moment, again and again. What's there afterwards has to be the
+/// old file or the new one, whole. Then the disk runs out of room, as far as the tools can tell.
+namespace bench.tough.tools_killed
+
+pub const USAGE: str = "tools-killed SLAB WORKDIR [SEED] FILE.slab"
+
+priv const TIMES: u64 = 40
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough } fails { bench.Wrong } {
+    let from: str = a[a.len() - 1].clone()
+    let r: std.rand.Rng = bench.tough.chance(if a.len() == 5 { bench.whole(a[3])? } else { 1 }, 0)
+    bench.folder(a[2])?
+    let at: str = "${a[2]}/killed.slab"
+    let old: Vec<u8> = bench.read(from)?
+    let filter: Vec<str> = [a[1].clone(), "filter", at.clone(), "-o", at.clone(), "--drop-layouts", "--replace"]
+    let check: Vec<str> = [a[1].clone(), "check", at.clone()]
+    bench.write(at, old)?
+    let secs: f64 = bench.tough.timed(filter)?
+    let good: std.sys.Output = bench.run(check)?
+    if !good.stdout.contains("perfect=true") && !good.stderr.contains("perfect=true") { fail bench.Wrong { why: "The filtered file isn't perfect: ${good.stderr}" } }
+    if bench.read(at)? == old { fail bench.Wrong { why: "Filtering $from changes nothing, so this can't tell the old file from the new one" } }
+
+    let kept: u64 = 0; let new_ones: u64 = 0; let left: u64 = 0; let wrong: u64 = 0
+    for _ in 0..TIMES {
+        bench.write(at, old)?
+        bench.tough.kill_after(filter, r.unit() * secs * 1.1)?
+        if bench.read(at)? == old { kept += 1 } else {
+            // A new file has an ID of its own, so it isn't the same to the byte.
+            let now: std.sys.Output = bench.ran(check)?
+            if bench.ok(now) && now.stdout == good.stdout && now.stderr == good.stderr { new_ones += 1 } else { wrong += 1; bench.say("WRONG ${now.stdout} ${now.stderr}") }
+        }
+        for x in unfinished(a[2]) { left += 1; bench.tough.gone("${a[2]}/$x")? }
+    }
+
+    bench.write(at, old)?
+    let x: std.sys.Output = bench.ran(bench.tough.cramped(filter, old.len() / 3))?
+    let fine: bool = x.status == .Code(1) && bench.read(at)? == old && unfinished(a[2]).is_empty()
+    if !fine { wrong += 1 }
+    bench.tough.gone(at)?
+    bench.say("$TIMES kills: $kept left the old file, $new_ones the new one, $left left an unfinished file next to it. With no room: \"${x.stdout.trim()}${x.stderr.trim()}\", ${if fine { "nothing changed" } else { "WRONG" }}. $wrong wrong")
+    if wrong > 0 { 1 } else { 0 }
+}
+
+/// Files that a tool didn't finish are next to the real one.
+priv fn unfinished(dir: str) -> Vec<str> needs { std.sys.Fs } { [n.clone() for n in bench.names(dir) if n.starts_with("killed.slab.") && n.ends_with(".part")] }

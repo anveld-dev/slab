@@ -85,8 +85,17 @@ pub fn open_one(path: str, mut notes: Vec<str>) -> slab.Part needs { std.sys.Fs,
         slab.Unsupported { .. } => { fail slab.Refused { why: "$name was made by a newer version of this program." } },
     }
     if p.o.lost_blocks > 0 { slab.Part.close(move p); fail slab.Refused { why: "Part of $name is damaged. To save what's good, use: slab repair ${typed_as(path)} REPAIRED" } }
-    if !p.o.clean { notes.push("$name was never finished, so this only has what was written by then.") }
+    if p.unsure(path) is .Some(why) { notes.push(move why) }
     p
+}
+
+/// What to say if a file isn't finished, or something is wrong with how it's sealed. What's in it can still all be right,
+/// but nothing vouches for that, so a copy is marked incomplete.
+pub fn slab.Part.unsure(p: slab.Part, path: str) -> Option<str> needs { std.os.Libc, slab.Mem } {
+    if !p.broken() { return .None }
+    let name: str = slab.named(path)
+    if !p.o.clean { return .Some("$name was never finished, so this only has what was written by then.") }
+    .Some("$name couldn't be fully verified, so something may be missing. Copies of it are marked incomplete. To see more, use: slab check ${typed_as(path)}")
 }
 
 /// Why a file or folder couldn't be read or written. Everybody says it like this.

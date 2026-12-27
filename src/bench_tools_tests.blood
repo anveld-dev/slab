@@ -262,3 +262,70 @@ test "rows on other clocks go in every part, and that's said" {
         assert r.0 == 1 && r.1 == "The clock t of run doesn't count the same thing in all of these, so they can't be one recording.\n" && !std.sys.Fs.exists("$dir/z.slab")?
     }
 }
+
+/// The same as `typed_in`, for the commands that import and export.
+fn traded(a: Vec<str>) -> (u8, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.Malformed, std.Overflow, std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    provide { std.sys.Stdio.Capture } {
+        let code: Option<u8> = slab.bench.extra.command(a)?
+        (code ?? 99, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "importing a damaged MCAP saves what it can and is an error, and one that was cut short isn't" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 23
+        for (name, f, bad, cut, whole) in hurt_ones(mut seed)? {
+            std.sys.Fs.write("$dir/in.mcap", f)?
+            let (code, text) = traded(["mcap-import", "$dir/in.mcap", "$dir/out.slab"])?
+            let marked: bool = bad || cut
+            let (saved, stops, no_end) = (text.contains("What could be saved is in $dir/out.slab, and is marked incomplete."), text.contains("The MCAP stops before its data does."), text.contains("All of the data is here, but what comes after it"))
+            assert "$name: $code $saved $stops $no_end" == "$name: ${if bad { "1" } else { "0" }} $marked $cut ${!marked && !whole}"
+            // It's a good file either way, and `check` says what it's missing.
+            let (code, text) = said(["check", "$dir/out.slab"])?
+            assert code == 0 && text.starts_with("perfect=true ") && text.contains("marked incomplete") == marked
+            assert names_in(dir)? == ["in.mcap", "out.slab"]
+        }
+        // A record that lies about its size looks like a cut, but this file still has its end.
+        let f: Vec<u8> = hurt_ones(mut seed)?[0].1.clone()
+        let ((from, _), end) = landmarks(f)
+        std.bytes.store_u64_le(mut f.items, from - 8, 1 << 40)
+        std.sys.Fs.write("$dir/in.mcap", f)?
+        let (code, text) = traded(["mcap-import", "$dir/in.mcap", "$dir/out.slab"])?
+        assert end > from && code == 1 && text.contains("The MCAP is damaged, and there's no telling how it goes on after that. Its last ") && text.contains("is marked incomplete.") && !text.contains("cut short")
+        std.sys.Fs.write("$dir/in.mcap", hurt_ones(mut seed)?[0].1.clone())?
+        let (code, text) = traded(["mcap-import", "$dir/in.mcap", "$dir/in.mcap"])?
+        assert code == 0 && !text.contains("missing")
+    }
+}
+
+test "copying a file with one good index says that it couldn't be verified" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 3
+        let good: Vec<u8> = little(1, ["a"], false, mut seed)?
+        let word: str = "$dir/in.slab couldn't be fully verified, so something may be missing. Copies of it are marked incomplete. To see more, use: slab check $dir/in.slab\n"
+        // Nothing, the index at the start, and the spare at the end.
+        for i in 0u64..3 {
+            let f: Vec<u8> = good.clone()
+            if i == 1 { f[FILE_HEADER + 20] ^= 1 }
+            if i == 2 { let at: u64 = f.len() - 17; f[at] ^= 1 }
+            std.sys.Fs.write("$dir/in.slab", f)?
+            let every: Vec<Vec<str>> = [["filter", "$dir/in.slab", "--drop", "/nothing", "--missing-ok", "-o", "$dir/out.slab", "--replace"], ["combine", "$dir/in.slab", "-o", "$dir/out.slab", "--replace"], ["split", "$dir/in.slab", "--parts", "1", "-o", "$dir/cut", "--replace"], ["tidy", "$dir/in.slab", "$dir/out.slab"], ["repair", "$dir/in.slab", "$dir/out.slab"]]
+            for a in every {
+                let (code, text) = if a[0] == "tidy" || a[0] == "repair" { said(a)? } else { typed_in(a)? }
+                assert "${a[0]} $i: $code ${text.contains(word)} ${text.contains("couldn't")}" == "${a[0]} $i: 0 ${i > 0} ${i > 0}"
+                let p: Part = Part.load(if a[0] == "split" { "$dir/cut/in_1.slab" } else { "$dir/out.slab" })?
+                defer Part.close(move p)
+                assert marks([r.clone() for r in p.o.recordings if !r.is_layout]).all({ n => n == (if i > 0 { 1u64 } else { 0 }) })
+                let rows: u64 = 0
+                for k in p.o.blocks { rows += k.rows.to_u64() }
+                assert rows >= 400
+            }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+/// The small recording that gets its columns packed and its bits flipped: one second of a camera, and all angles, speeds
+/// and forces of two arms and grippers.
+namespace bench.demos
+
+/// One second at 30 pictures a second.
+const PICTURES: u64 = 30
+const PARTS: [str; 4] = ["left/gripper", "left/arm", "right/gripper", "right/arm"]
+const MEASURED: [str; 3] = ["q", "dq", "tau"]
+
+/// The same recording in every format. The MCAPs are packed with Zstd and with LZ4.
+struct Small { rrd: str, slab: str, mcaps: Vec<str> }
+
+/// Takes it out of the two-armed robot's recording.
+fn make_small(t: Tools, from: str, work: str) -> Small needs { Hands } fails { bench.Wrong } {
+    bench.folder(work)?
+    let (rrd, raw, slab) = ("$work/small.rrd", "$work/small_i.slab", "$work/small.slab")
+    let argv: Vec<str> = [t.native.clone(), "small", from.clone(), rrd.clone(), VIDEO, "VideoStream:sample", "$PICTURES"]
+    for p in PARTS { for m in MEASURED { argv.push("/$p/state/$m"); argv.push("Scalars:scalars"); argv.push("0") } }
+    let _ = bench.run(argv)?
+    let _ = bench.run([t.slab.clone(), "import", rrd.clone(), raw.clone()])?
+    let _ = bench.run([t.slab.clone(), "tidy", raw.clone(), slab.clone()])?
+    let mcaps: Vec<str> = ["$work/z.mcap", "$work/l.mcap"]
+    let _ = bench.run([t.native.clone(), "others", "make", rrd.clone(), "message_log_time", mcaps[0].clone(), mcaps[1].clone()])?
+    bench.say("The small recording: ${bench.count(bench.size(rrd)?)} bytes as .rrd, ${bench.count(bench.size(slab)?)} as .slab")
+    Small { rrd: move rrd, slab: move slab, mcaps: move mcaps }
+}

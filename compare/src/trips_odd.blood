@@ -1,0 +1,252 @@
+/// `odd`: hand-made `.rrd` files with things in them that are allowed but rare, or that Rerun refuses.
+///
+/// Each file is read by Rerun and by our importer, and either ours refuses it for the right reason or every value matches. What
+/// we accept is also turned back into an `.rrd` and read again, which should change nothing.
+///
+/// The Arrow tables come from Rust (`rerun-native trips-odd`) and the frames around them from here. The BIG files are joined end
+/// to end, cut short, and so on. They must come from the same version of Rerun as its reader: it upgrades screen layouts from
+/// older ones as it reads, and those then count as wrong.
+namespace bench.trips
+
+/// The tables with a rare type of value.
+const KINDS: [str; 19] = [
+    "empty struct", "empty vector", "map", "nulls", "decimal", "decimal256", "decimal with whole thousands", "string view", "binary view", "dictionary", "dictionary of lists", "interval",
+    "bytes some null", "bytes maybe null", "bytes with a note", "bytes by another name", "large list of bytes", "odd union", "dense union",
+]
+
+/// Other tables that make a file of their own.
+const SINGLES: [str; 9] = ["clock timestamp", "clock timestamp UTC", "clock duration", "clock int64", "column by another name", "field called t", "other words", "never null", "many rows"]
+
+/// Chunks that say when they arrived, which is all that's different about them.
+const ARRIVED: u64 = 50
+
+/// How our importer has to take a file.
+@derive(std.Eq)
+enum Verdict {
+    /// Every value as Rerun reads it.
+    Same
+    /// The same, and it has to say these words.
+    Saying { words: str }
+    /// Not at all, for a reason with these words in it.
+    Refused { words: str }
+}
+
+/// A file to try. `joined` are several files in one: Rerun's reader for single files stops at a join, but its merge tool doesn't.
+struct Case { label: str, verdict: Verdict = .Same, joined: bool = false, kind: bool = false }
+
+/// What hand-made files are made of. `about` and `store` are from a file by Rerun: what it says about the recording, and its ID.
+struct Mould { dir: str, head: Vec<u8>, about: Vec<Part>, store: Vec<u8>, plain: u64 }
+
+pub fn odd(p: Programs, work: str, big: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let dir: str = "$work/odd"
+    clear(dir)?
+    bench.folder(dir)?
+    let _ = heard([p.native.clone(), "trips-odd", dir.clone()])?
+    let m: Mould = mould(dir)?
+    let cases: Vec<Case> = made_of_tables(m)?
+    cases.append_move(made_of_frames(mut m)?)
+    cases.append_move(made_of_heads(mut m)?)
+    cases.append_move(made_of_real(dir, big)?)
+    layout_by_hand(mut m)?
+    let n: u64 = cases.len()
+    let wrong: u64 = each(n + 1, AT_ONCE) { i => if i < n { try odd_trip(p, dir, i, cases[i]) } else { try yes_and_no(p, dir) } }
+    if big.len() < 2 { bench.say("  left out: real files, joined and cut, which need two BIG files") }
+    if wrong == 0 { clear(dir)? }
+    ending(wrong, n + 1)
+}
+
+// ---- Making files ----
+
+fn mould(dir: str) -> Mould needs { std.sys.Fs } fails { bench.Wrong } {
+    let base: Vec<u8> = bench.read("$dir/base.rrd")?
+    let l: Vec<Frame> = frames(base)?
+    if (l.find_index({ f => f.kind == ABOUT }) is .Some(a)) && (l.find_index({ f => f.kind == TABLE }) is .Some(t)) {
+        return Mould { dir: dir.clone(), head: base[0..HEAD].to_vec(), about: parts(l[a].body)?, store: bytes_of(parts(l[t].body)?, 1), plain: 0 }
+    }
+    fail bench.Wrong { why: "Rerun's own file has no chunk" }
+}
+
+/// Another ordinary table, with an ID that nothing else has.
+fn Mould.fresh(mut m: Mould) -> str { m.plain += 1; "plain ${m.plain}" }
+
+/// How a chunk says it's stored. 1 and 1 is as it is, in Arrow.
+struct Stored { packing: u64 = 1, encoding: u64 = 1, store: Option<Vec<u8>> = .None }
+
+fn Mould.chunk(m: Mould, table: str, how: Stored) -> Vec<u8> needs { std.sys.Fs } fails { bench.Wrong } {
+    let raw: Vec<u8> = bench.read("${m.dir}/$table.arrow")?
+    let store: Vec<u8> = match how.store { .Some(s) => s.clone(), .None => m.store.clone() }
+    pack([bytes(1, move store), number(2, how.packing), number(3, raw.len()), number(4, how.encoding), bytes(5, move raw)])
+}
+
+const NO_END: [u8; 0] = []
+
+fn end_mark() -> Vec<u8> { let b: std.bytes.Bytes = std.bytes.Bytes.new(); put_frame(mut b, END, NO_END[..]); std.bytes.Bytes.into_vec(move b) }
+
+/// An end with a pointer to an index, as there is between joined files.
+fn full_end() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(end_mark())
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u32_le(0)
+    b.push_str("RRF2FOOT")
+    b.push_u32_le(1)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A whole file: the head, what it says about the recording, these frames, and an end.
+fn Mould.file(m: Mould, head: [u8], about: Vec<Part>, bodies: Vec<(u64, Vec<u8>)>, end: [u8]) -> Vec<u8> {
+    let room: u64 = 1000
+    for (_, b) in bodies { room += b.len() + 16 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(room)
+    out.push_bytes(head)
+    put_frame(mut out, ABOUT, pack(about))
+    for (kind, b) in bodies { put_frame(mut out, kind, b) }
+    out.push_bytes(end)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A file with these tables and nothing odd around them.
+fn Mould.of(m: Mould, tables: Vec<str>, end: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { bench.Wrong } {
+    let bodies: Vec<(u64, Vec<u8>)> = []
+    for t in tables { bodies.push((TABLE, m.chunk(t, Stored {})?)) }
+    m.file(m.head, m.about, bodies, end)
+}
+
+fn Mould.put(m: Mould, label: str, b: [u8]) needs { std.sys.Fs } fails { bench.Wrong } { bench.write("${m.dir}/$label.rrd", b)? }
+
+/// Rare types, clocks and names, one table to a file, and files where only the number of tables is odd.
+fn made_of_tables(m: Mould) -> Vec<Case> needs { std.sys.Fs } fails { bench.Wrong } {
+    let out: Vec<Case> = []
+    for k in KINDS { m.put(k, m.of([k.clone()], end_mark())?)?; out.push(Case { label: k.clone(), kind: true }) }
+    for k in SINGLES { m.put(k, m.of([k.clone()], end_mark())?)?; out.push(Case { label: k.clone() }) }
+    m.put("one big value", m.of(["one big value"], end_mark())?)?
+    out.push(Case { label: "one big value" })
+    m.put("arrival times", m.of(["arrival $i" for i in 0..ARRIVED], end_mark())?)?
+    out.push(Case { label: "arrival times", verdict: .Saying("1 channels") })
+    out
+}
+
+/// Repeats, empties and order, and files that stop early or go on after their end.
+fn made_of_frames(mut m: Mould) -> Vec<Case> needs { std.sys.Fs } fails { bench.Wrong } {
+    let one: str = m.fresh()
+    m.put("twice", m.of([one.clone(), one.clone()], end_mark())?)?
+    m.put("no rows", m.of(["no rows", m.fresh()], end_mark())?)?
+    m.put("no end", m.of([m.fresh()], NO_END[..])?)?
+    let out: Vec<Case> = [Case { label: "twice" }, Case { label: "no rows" }, Case { label: "no end" }]
+    for (label, end) in [("two joined", full_end()), ("two joined, first unfinished", [])] {
+        let b: Vec<u8> = m.of([m.fresh()], end)?
+        b.push_bytes(m.of([m.fresh()], end_mark())?)
+        m.put(label, b)?
+        out.push(Case { label: label.clone(), joined: true })
+    }
+    for cut in [3u64, 15, 40, 200] {
+        let b: Vec<u8> = m.of([m.fresh(), m.fresh()], NO_END[..])?
+        m.put("cut $cut", b[0..b.len() - cut])?
+        out.push(Case { label: "cut $cut", verdict: .Saying("couldn't be used") })
+    }
+    out
+}
+
+/// Files that say something else about how they're stored, or that say it the old way.
+fn made_of_heads(mut m: Mould) -> Vec<Case> needs { std.sys.Fs } fails { bench.Wrong } {
+    let h: Vec<u8> = m.head.clone()
+    let out: Vec<Case> = [Case { label: "newer" }]
+    // The version in 4 bytes, how it's packed, how messages are written, and two spare ones.
+    let heads: Vec<(str, Vec<u8>)> = [
+        ("newer", [0, 99, 0, 0, h[8], h[9], h[10], h[11]]), ("old version", [0, 22, 0, 0, h[8], h[9], h[10], h[11]]), ("no version", [0, 0, 0, 0, h[8], h[9], h[10], h[11]]),
+        ("other packing", [h[4], h[5], h[6], h[7], 9, h[9], h[10], h[11]]), ("msgpack", [h[4], h[5], h[6], h[7], 1, 1, 0, 0]), ("spare bytes", [h[4], h[5], h[6], h[7], h[8], h[9], 1, 0]),
+    ]
+    for (label, rest) in heads {
+        let head: Vec<u8> = h[0..4].to_vec()
+        head.push_bytes(rest)
+        let body: Vec<u8> = m.chunk(m.fresh(), Stored {})?
+        m.put(label, m.file(head, m.about, [(TABLE, move body)], end_mark()))?
+        if label != "newer" { out.push(Case { label: label.clone(), verdict: .Refused(".rrd") }) }
+    }
+    let odd_ways: Vec<(str, str, Stored, str)> = [
+        ("unknown packing", m.fresh(), Stored { packing: 3 }, "stored in a way"), ("unknown encoding", m.fresh(), Stored { encoding: 2 }, "stored in a way"),
+        ("packed inside", "packed inside", Stored {}, "packed in a way"), ("old names", "old names", Stored {}, "migrate"),
+    ]
+    for (label, table, how, words) in odd_ways {
+        m.put(label, m.file(h, m.about, [(TABLE, m.chunk(table, how)?)], end_mark()))?
+        out.push(Case { label: label.clone(), verdict: .Refused(words.clone()) })
+    }
+    named_once(mut m)?
+    out.push(Case { label: "app named once" })
+    out
+}
+
+/// Old files name the app once, at the start, and not in every chunk.
+fn named_once(mut m: Mould) needs { std.sys.Fs } fails { bench.Wrong } {
+    let old: Vec<u8> = pack([number(1, 1), bytes(2, std.bytes.of_str("odd"))])
+    let said: Vec<Part> = [bytes(1, pack([bytes(1, std.bytes.of_str("odd app"))]))]
+    said.append_cloned(parts(bytes_of(m.about, 2))?.filter { p => p.id > 2 })
+    said.push(bytes(2, old.clone()))
+    let about: Vec<Part> = m.about.filter { p => p.id != 2 }
+    about.push(bytes(2, pack(said)))
+    let body: Vec<u8> = m.chunk(m.fresh(), Stored { store: .Some(move old) })?
+    m.put("app named once", m.file(m.head, about, [(TABLE, move body)], end_mark()))?
+}
+
+/// Real files, joined and cut.
+fn made_of_real(dir: str, big: Vec<str>) -> Vec<Case> needs { std.sys.Fs } fails { bench.Wrong } {
+    if big.len() < 2 { return [] }
+    let b: Vec<u8> = bench.read(big[0])?
+    bench.write("$dir/real, cut.rrd", b[0..b.len() * 2 / 3])?
+    b.push_bytes(bench.read(big[1])?)
+    bench.write("$dir/real, joined.rrd", b)?
+    [Case { label: "real, joined", joined: true }, Case { label: "real, cut" }]
+}
+
+// ---- Trying them ----
+
+fn odd_trip(p: Programs, dir: str, i: u64, c: Case) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let r: Report = Report.new()
+    let file: str = "$dir/${c.label}.rrd"
+    let own: str = room(dir, i, "trip")?
+    let ours: str = "$own/a.slab"
+    let done: std.sys.Output = bench.ran([p.slab.clone(), "import", file.clone(), ours.clone()])?
+    let said: str = done.stderr.trim().replace("\n", " | ")
+    if c.verdict is .Refused(words) {
+        // A crash isn't a refusal.
+        if !(done.status is .Code(n) && n != 0) || !said.contains(words) { r.bad("${c.label} should be refused for \"$words\", but it ended with ${bench.ended(done.status)} and said: $said") }
+        return r
+    }
+    if !bench.ok(done) { r.bad("${c.label} was refused: $said"); return r }
+    if (c.verdict is .Saying(words)) && !said.contains(words) { r.bad("${c.label} should have said \"$words\", not: $said") }
+    for step in [["dump", "$ours", "$own/a.bin"], ["export", "$ours", "$own/b.rrd"], ["import", "$own/b.rrd", "$own/b.slab"], ["dump", "$own/b.slab", "$own/b.bin"]] {
+        let _ = bench.run([p.slab.clone(), step[0].clone(), step[1].clone(), step[2].clone()])?
+    }
+    let dump: Vec<u8> = bench.read("$own/a.bin")?
+    if dump != bench.read("$own/b.bin")? { r.bad("${c.label} changed on its way back") }
+    // The Arrow types too. Only what a vector with nothing in it would have held is forgotten.
+    if c.kind && c.label != "empty vector" { same_boiled(mut r, c.label, read_there(p, file, "$own/before")?.chunks, contents(p.native, "$own/b.rrd", "whole")?.chunks) }
+    let from: str = if c.joined { "$own/merged.rrd" } else { file }
+    if c.joined { let _ = bench.run([p.rerun.clone(), "rrd", "merge", file.clone(), "-o", from.clone()])? }
+    let _ = bench.run([p.native.clone(), "trips-chunks", from.clone(), "$own/theirs", "reader"])?
+    same_values(mut r, c.label, their_values(read_contents(bench.read("$own/theirs")?, false)?.chunks), our_values(dump)?)
+    if r.wrong == 0 { clear(own)? }
+    r
+}
+
+/// The same chunks in the same order, with the same types and notes.
+fn same_boiled(mut r: Report, label: str, a: Vec<Chunk>, b: Vec<Chunk>) {
+    if a.len() != b.len() { r.bad("$label had ${a.len()} chunks, and now ${b.len()}") }
+    for i in 0..std.num.min(a.len(), b.len()) { if chunk_differs(a[i], b[i]) is .Some(what) { r.bad("$label is something else on its way back: $what") } }
+}
+
+/// "No" written out is still no: a message that a layout should be shown has it as a 0.
+fn layout_by_hand(mut m: Mould) needs { std.sys.Fs } fails { bench.Wrong } {
+    let blue: Vec<u8> = pack([number(1, 2), bytes(2, std.bytes.of_str("blue")), bytes(3, pack([bytes(1, std.bytes.of_str("odd"))]))])
+    let show: Vec<u8> = pack([bytes(1, blue.clone()), number(2, 0), number(3, 1)])
+    let body: Vec<u8> = m.chunk(m.fresh(), Stored { store: .Some(move blue) })?
+    m.put("show", m.file(m.head, m.about, [(SHOW, move show), (TABLE, move body)], end_mark()))?
+}
+
+fn yes_and_no(p: Programs, dir: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let _ = heard([p.slab.clone(), "import", "$dir/show.rrd", "$dir/show.slab"])?
+    let r: Report = Report.new()
+    let b: Vec<u8> = bench.read("$dir/show.slab")?
+    if std.bytes.find(b, 0, b.len(), std.bytes.of_str("active=false default=true")) == b.len() { r.bad("yes and no: our file doesn't say active=false default=true") }
+    r
+}

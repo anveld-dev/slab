@@ -1,0 +1,140 @@
+/// `bench check`: says which checks there are, and runs them on the prepared recordings if nobody says on what.
+namespace bench.checks
+
+/// `long` ones aren't part of `check all`.
+struct Check { name: str, what: str, long: bool = false }
+
+fn list() -> Vec<Check> {
+    [
+        Check { name: "same", what: "every value stored, against Rerun's reader" },
+        Check { name: "referee", what: "answers for single fields, against Rerun's query engine" },
+        Check { name: "tables", what: "tables, against Rerun's query engine" },
+        Check { name: "clips", what: "keyframes and video clips. Needs ffmpeg to decode some" },
+        Check { name: "rrd-back", what: ".rrd files there and back" },
+        Check { name: "mcap-back", what: ".rrd files to MCAP and back" },
+        Check { name: "messages", what: "MCAP files there and back, broken ones too" },
+        Check { name: "odd", what: "rare and broken .rrd files" },
+        Check { name: "tools", what: "split, filter and combine, against Rerun's own tools" },
+        Check { name: "parquet", what: "Parquet files from recordings, read by two libraries that aren't ours" },
+        Check { name: "shapes", what: "the same for random shapes of table" },
+        Check { name: "readings", what: "made-up readings to MCAP and back, and to Parquet" },
+        Check { name: "damage", what: "files with one bad byte" },
+        Check { name: "cut", what: "files that end too soon" },
+        Check { name: "crash", what: "recordings that are killed, and power cuts" },
+        Check { name: "killed", what: "what's left when an export is killed, or the disk is full" },
+        Check { name: "rrd-killed", what: "the same for .rrd files, in and out" },
+        Check { name: "tools-killed", what: "the same for split, filter and combine" },
+        Check { name: "pipes", what: "every command with `-`: broken input, full disks, and being killed" },
+        Check { name: "mutants", what: "breaks `compare` and pipes on purpose. Do the tests notice? Takes hours", long: true },
+    ]
+}
+
+/// The exit code, or nothing if the arguments say what to run on, so it isn't for here.
+pub fn command(h: bench.Home, a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    if a.is_empty() { print(); return .Some(0) }
+    if a.len() > 1 { return .None }
+    if a[0] == "all" { return .Some(all(h)?) }
+    for c in list() { if c.name == a[0] { return .Some(one(h, c.name)?) } }
+    .None
+}
+
+fn print() needs { std.sys.Stdio } {
+    for c in list() { bench.say("  ${bench.left(c.name, 14)}${c.what}") }
+    bench.say("\n`bench check NAME` runs one on the prepared recordings, and `bench check all` all but the longest.\nWith more after the name, you choose the files. `bench check NAME -` says how.")
+}
+
+/// One after the other. Those that kill programs and measure how far they got would be in each other's way.
+fn all(h: bench.Home) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let bad: Vec<str> = []
+    let n: u64 = 0
+    for c in list() {
+        if c.long { continue }
+        bench.say("\n== ${c.name}: ${c.what}")
+        n += 1
+        let code: u8 = one(h, c.name) catch { bench.Wrong { why } => { bench.say(why); 1 } }
+        if code != 0 { bad.push(c.name.clone()) }
+    }
+    bench.say(if bad.is_empty() { "\nAll $n checks are right." } else { "\n${bad.len()} of $n checks found something: ${std.text.join(bad, ", ")}" })
+    if bad.is_empty() { 0 } else { 1 }
+}
+
+/// Runs a check on what `bench prepare` made. The worst exit code counts. Its files only stay if something is wrong.
+fn one(h: bench.Home, name: str) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let worst: u8 = 0
+    for argv in usual(h, name)? {
+        let code: u8 = run(argv)?
+        if code > worst { worst = code }
+    }
+    if worst == 0 { bench.run(["rm", "-rf", "${h.work()}/$name"])? }
+    worst
+}
+
+/// Runs a check with all its arguments. 2 if there isn't one like that.
+pub fn run(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    if bench.answers.command(a)? is .Some(code) { return code }
+    if bench.trips.command(a)? is .Some(code) { return code }
+    if bench.shapes.command(a)? is .Some(code) { return code }
+    if bench.tough.command(a)? is .Some(code) { return code }
+    std.sys.Stdio.eprintln("There's no check \"${a[0]}\". `bench check` says which there are.")
+    2
+}
+
+/// The recordings, and the little ones of them.
+const EVERY: [str; 7] = ["px4a_raw", "quad_raw", "rerobot1", "libero", "nuscenes", "abc", "hiw"]
+const LITTLE: [str; 4] = ["px4a_raw", "quad_raw", "rerobot1", "libero"]
+
+/// Which arguments a check gets when nobody says.
+fn usual(h: bench.Home, name: str) -> Vec<Vec<str>> needs { bench.World } fails { bench.Wrong } {
+    let (slab, native): (str, str) = (h.need("slab")?, h.need("rerun-native")?)
+    let work: str = "${h.work()}/$name"
+    let d: str = h.data()
+    for f in EVERY { if !bench.there("$d/$f/s.slab") { fail bench.Wrong { why: "$d/$f/s.slab isn't there. `bench fetch` and `bench prepare` make it." } } }
+    bench.folder(work)?
+    let every: Vec<str> = files(d, EVERY, "a.rrd")
+    let little: Vec<str> = files(d, LITTLE, "a.rrd")
+    match name.clone() {
+        "same" => same(slab, native, work, d)?,
+        "referee" => [with([name.clone(), slab.clone(), native.clone(), "$work/$f", "5", "$d/$f/a.rrd"], []) for f in EVERY],
+        "tables" => [with([name.clone(), slab.clone(), native.clone(), "$work/$f", "10", "1", "$d/$f/a.rrd"], []) for f in EVERY],
+        "clips" => clips(h, native, work)?,
+        "rrd-back" | "tools" => [with([name.clone(), slab, native, h.need("rerun")?, work], every)],
+        "mcap-back" => [with([name.clone(), slab, native, work], every)],
+        "messages" => [with([name.clone(), slab, native, work, "20"], files(d, LITTLE, "z.mcap"))],
+        // Two without old screen layouts, which Rerun would upgrade
+        "odd" => [with([name.clone(), slab, native, h.need("rerun")?, work], files(d, ["rerobot1", "nuscenes"], "a.rrd"))],
+        "parquet" => [with([name.clone(), slab, native, reader(h), work], little)],
+        "shapes" => [[name.clone(), slab, native, reader(h), work]],
+        "readings" => [[name.clone(), slab, native, work]],
+        "damage" => [[name.clone(), slab, native, work, "$d/libero/a.rrd", "100", "1"]],
+        "cut" => [[name.clone(), slab, native, work, "$d/libero/a.rrd", "40"]],
+        "crash" => [[name.clone(), slab, "$d/px4a.bin", work, "24", "1"]],
+        "killed" => [[name.clone(), slab, work, "$d/libero/s.slab", "$d/nuscenes/s.slab", "20"]],
+        "rrd-killed" => [with([name.clone(), slab, work, "20"], files(d, ["libero", "nuscenes"], "a.rrd"))],
+        "tools-killed" => [[name.clone(), slab, work, "$d/nuscenes/s.slab"]],
+        "pipes" => [[name.clone(), slab, d, work]],
+        _ => [[name.clone(), "/tmp/slab-mutants", "4", "--data", d]],
+    }
+}
+
+fn files(data: str, l: [str], name: str) -> Vec<str> { ["$data/$x/$name" for x in l] }
+
+fn with(first: Vec<str>, more: Vec<str>) -> Vec<str> { let out: Vec<str> = first.clone(); for x in more { out.push(x.clone()) }; out }
+
+/// Arrow's C++ library if it's been built. It takes long, so one reader has to do otherwise.
+fn reader(h: bench.Home) -> str needs { std.sys.Fs } { if bench.there(h.bin("parquet-cpp")) { h.bin("parquet-cpp") } else { "-" } }
+
+/// Slab writes out all it has of each recording, and that's compared three ways.
+fn same(slab: str, native: str, work: str, data: str) -> Vec<Vec<str>> needs { bench.World } fails { bench.Wrong } {
+    let out: Vec<Vec<str>> = []
+    for f in EVERY {
+        bench.run([slab.clone(), "dump", "$data/$f/i.slab", "$work/$f.dump"])?
+        for how in ["front", "index", "raw"] { out.push(["same", native.clone(), "$data/$f/a.rrd", "$work/$f.dump", "$how"]) }
+    }
+    out
+}
+
+/// One recording of videos in every codec, put together from the films.
+fn clips(h: bench.Home, native: str, work: str) -> Vec<Vec<str>> needs { bench.World } fails { bench.Wrong } {
+    let films: Vec<str> = ["${h.data()}/v/$n/film.mp4" for n in bench.names("${h.data()}/v") if bench.there("${h.data()}/v/$n/film.mp4")]
+    [with(["make-clips", native.clone(), "$work/clips.rrd", "1"], films), ["clips", h.need("slab")?, native.clone(), h.need("rerun")?, work.clone(), "1", "$work/clips.rrd"]]
+}

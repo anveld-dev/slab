@@ -1,0 +1,261 @@
+/// `bench check clips`: which frames are keyframes, how `slab tidy` marks and groups them, and the clips Slab finds.
+///
+/// Rerun's own detector says which frames are keyframes, and `rerun rrd optimize` has to agree with the marks. Clips
+/// are compared with a plain search through every frame. If `ffmpeg` is there, some are also decoded, to see that the
+/// last picture is the same as when playing from the start.
+namespace bench.answers.clips
+
+pub const USAGE: str = "clips SLAB NATIVE RERUN FOLDER SEED FILE.rrd      (NATIVE is rerun-native, and RERUN is Rerun's own program)"
+
+pub const USAGE_MAKE: str = "make-clips NATIVE OUT.rrd SEED VIDEO.mp4...      (at least one each of H.264, H.265, VP8, VP9 and AV1)"
+
+/// Clips to decode at most.
+const DECODED: u64 = 60
+
+/// What's wrong so far. Only the first few are shown.
+struct Faults { name: str, count: u64 }
+
+fn Faults.add(mut f: Faults, why: str) needs { std.sys.Stdio } {
+    f.count += 1
+    if f.count < 25 { bench.say("  ${f.name} $why") }
+}
+
+/// The programs and files of one run.
+struct Work { slab: str, native: str, folder: str, file: str }
+
+fn Work.at(w: Work, name: str) -> str { "${w.folder}/$name" }
+
+/// A path in the recording: its frames in the order they were logged, and which are keyframes. `found` is how many
+/// the detector found.
+struct Path { name: str, codec: u64, rows: Vec<Row>, keys: Vec<bool>, unsure: Vec<bool>, found: u64 }
+
+/// A copy of the recording that's asked for clips.
+struct Copy { label: str, file: str, tidied: bool }
+
+/// Everything to ask about one path by one clock.
+struct Batch { path: u64, clock: str, line: Line, times: Vec<i64> }
+
+/// Real videos logged in awkward ways, and broken frames.
+pub fn make(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let argv: Vec<str> = [a[1].clone(), "make-clips"]
+    for x in a[2..a.len()] { argv.push(x.clone()) }
+    bench.say(bench.run(argv)?.stdout.trim())
+    0
+}
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let w: Work = Work { slab: a[1].clone(), native: a[2].clone(), folder: a[4].clone(), file: a[6].clone() }
+    let r: std.rand.Rng = std.rand.seeded(bench.whole(a[5])?)
+    let f: Faults = Faults { name: bench.answers.called(w.file), count: 0 }
+    bench.folder(w.folder)?
+    let optimized: bool = prepare(w, a[3], mut f)?
+    let what: bench.answers.Recording = bench.answers.recording(w.native, [w.file.clone()])?
+    let truth: Vec<u8> = dumped(w, [w.native.clone(), "values", w.file.clone()])?
+    let tidy: Vec<u8> = dumped(w, [w.slab.clone(), "dump", w.at("neat.slab")])?
+    let paths: Vec<Path> = paths(videos(truth)?, bench.run([w.native.clone(), "keyframes", w.file.clone()])?.stdout)?
+    if paths.is_empty() { fail bench.Wrong { why: "${f.name} has no video to check" } }
+    let after: Map<str, Video> = videos(tidy)?
+    for p in paths { frames(p, truth, after.lookup(p.name) ?? Video.empty(), tidy, mut f) }
+    marks(mut paths, after, mut f)
+    if optimized { same_marks(paths, after, videos(dumped(w, [w.slab.clone(), "dump", w.at("optimized.slab")])?)?, mut f) }
+    let copies: Vec<Copy> = [Copy { label: "as imported", file: w.at("raw.slab"), tidied: false }, Copy { label: "tidied", file: w.at("neat.slab"), tidied: true }]
+    if optimized { copies.push(Copy { label: "optimized by Rerun", file: w.at("optimized.slab"), tidied: false }) }
+    let batches: Vec<Batch> = questions(paths, mut r)
+    let films: Vec<Film> = []
+    for c in copies { clips(w, what, c, paths, batches, truth, mut films, mut f)? }
+    let decoded: str = pictures(w, paths, batches, truth, bench.answers.some(mut r, films, DECODED), mut f)?
+    summary(paths, batches, decoded, f)
+    for x in ["raw.slab", "neat.slab", "again.slab", "optimized.slab", "optimized.rrd", "values.bin"] { let _ = try std.sys.Fs.remove(w.at(x)) }
+    if f.count == 0 { 0 } else { 1 }
+}
+
+fn summary(paths: Vec<Path>, batches: Vec<Batch>, decoded: str, f: Faults) needs { std.sys.Stdio } {
+    let (frames, keys, unsure, asked) = (0u64, 0u64, 0u64, 0u64)
+    for p in paths { frames += p.rows.len(); keys += p.found; unsure += many(p.unsure) }
+    for b in batches { asked += b.times.len() }
+    let odd: str = if unsure > 0 { ", and ${bench.count(unsure)} that Rerun's detector can't read or crashes on" } else { "" }
+    bench.say("${f.name}: ${bench.count(frames)} frames, ${bench.count(keys)} keyframes$odd, ${bench.count(asked)} clips from each copy, $decoded, ${f.count} wrong")
+}
+
+fn many(v: Vec<bool>) -> u64 { let n: u64 = 0; for x in v { if x { n += 1 } }; n }
+
+/// Makes the copies: as imported, tidied, and optimized by Rerun. False if Rerun couldn't.
+fn prepare(w: Work, rerun: str, mut f: Faults) -> bool needs { bench.World } fails { bench.Wrong } {
+    let (raw, neat, again) = (w.at("raw.slab"), w.at("neat.slab"), w.at("again.slab"))
+    let _ = bench.run([w.slab.clone(), "import", w.file.clone(), raw.clone()])?
+    let note: str = bench.run([w.slab.clone(), "tidy", raw.clone(), neat.clone(), "remark"])?.stderr
+    let kept: str = bench.run([w.slab.clone(), "tidy", raw.clone(), again.clone()])?.stderr
+    bench.say("${f.name} | ${note.trim()} | ${if kept.contains("wrong") { first_line(kept) } else { "marks fine" }}")
+    let left: str = bench.run([w.slab.clone(), "tidy", neat.clone(), again.clone()])?.stderr
+    if left.contains("wrong") { f.add("marks are still wrong after `remark`: ${first_line(left)}") }
+    let out: std.sys.Output = bench.ran([rerun.clone(), "rrd", "optimize", w.file.clone(), "-o", w.at("optimized.rrd")])?
+    if !bench.ok(out) { bench.say("  SKIPPED: `rerun rrd optimize` can't do this file, so its marks and clips aren't compared: ${bench.tail(out.stderr.trim(), 300)}"); return false }
+    let _ = bench.run([w.slab.clone(), "import", w.at("optimized.rrd"), w.at("optimized.slab")])?
+    true
+}
+
+fn first_line(s: str) -> str { s.trim().split("\n")[0].clone() }
+
+/// Every value in a recording. `argv` is the program without the name of the file it writes.
+fn dumped(w: Work, argv: Vec<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let all: Vec<str> = argv.clone()
+    all.push(w.at("values.bin"))
+    let _ = bench.run(all)?
+    bench.read(w.at("values.bin"))?
+}
+
+/// Puts what `rerun-native keyframes` says next to the frames.
+fn paths(all: Map<str, Video>, said: str) -> Vec<Path> fails { bench.Wrong } {
+    let out: Vec<Path> = []
+    for l in said.lines() {
+        let x: Vec<str> = l.split("\t")
+        let rows: Vec<Row> = (all.lookup(x[0]) ?? Video.empty()).rows
+        if rows.len() != x[2].len() { fail bench.Wrong { why: "${x[0]} has ${rows.len()} frames, but the detector saw ${x[2].len()}" } }
+        let letters: [u8] = std.bytes.of_str(x[2])
+        out.push(Path { name: x[0].clone(), codec: bench.whole(x[1])?, rows, found: many([c == 'Y' for c in letters]), keys: [c == 'Y' for c in letters], unsure: [c == '?' || c == '!' for c in letters] })
+    }
+    if out.len() != all.len() { fail bench.Wrong { why: "${all.len()} paths have video, but the detector saw ${out.len()}" } }
+    out
+}
+
+/// Tidying moves frames between chunks. It can't change, lose or add any.
+fn frames(p: Path, truth: [u8], v: Video, tidy: [u8], mut f: Faults) needs { std.sys.Stdio } {
+    if p.rows.len() != v.rows.len() { f.add("${p.name}: ${p.rows.len()} frames, and ${v.rows.len()} after tidying"); return }
+    for i in 0..p.rows.len() {
+        let (a, b) = (p.rows[i].clone(), v.rows[i].clone())
+        if a.id != b.id || a.times != b.times || a.shown(truth) != b.shown(tidy) { f.add("${p.name}: tidying changed frame $i"); return }
+    }
+}
+
+/// The marks `tidy` leaves have to be where the detector says. Where it can't say, ours count.
+fn marks(mut paths: Vec<Path>, after: Map<str, Video>, mut f: Faults) needs { std.sys.Stdio } {
+    for i in 0..paths.len() {
+        let v: Video = after.lookup(paths[i].name) ?? Video.empty()
+        let missed: Vec<str> = misplaced(paths[i].rows, paths[i].keys, paths[i].unsure, v.marks)
+        if !missed.is_empty() { f.add("${paths[i].name}: ${missed.len()} marks differ from Rerun's detector, first ${missed[0]}") }
+        for j in 0..paths[i].rows.len() { if paths[i].unsure[j] && v.marked(paths[i].rows[j].id) { paths[i].keys[j] = true } }
+        for c in ungrouped(paths[i].rows, paths[i].keys, v.groups) { f.add("${paths[i].name}: chunk $c doesn't start with a keyframe") }
+    }
+}
+
+/// `rerun rrd optimize` marks keyframes too. It believes wrong marks, and what it does with broken frames says nothing.
+fn same_marks(paths: Vec<Path>, ours: Map<str, Video>, theirs: Map<str, Video>, mut f: Faults) needs { std.sys.Stdio } {
+    let compared: u64 = 0
+    for p in paths {
+        let y: Video = theirs.lookup(p.name) ?? Video.empty()
+        if y.marks.is_empty() || many(p.unsure) > 0 || p.name.starts_with("/wrong") { continue }
+        compared += 1
+        let clock: str = p.rows[0].times[0].0.clone()
+        let (a, b) = ((ours.lookup(p.name) ?? Video.empty()).marked_times(clock), y.marked_times(clock))
+        if a != b { f.add("${p.name}: ${a.len()} marks, and ${b.len()} from `rerun rrd optimize`, or at other times") }
+    }
+    bench.say("  marks compared with `rerun rrd optimize` on $compared of ${paths.len()} paths")
+}
+
+/// Random moments on every clock of every path: exact times, one either side, in between, and far outside.
+fn questions(paths: Vec<Path>, mut r: std.rand.Rng) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    for i in 0..paths.len() {
+        let p: view Path = paths[i]
+        if p.name.starts_with("/broken") { continue }
+        for (clock, _) in p.rows[0].times {
+            let line: Line = Line.new(p.rows, p.keys, clock)
+            let times: Vec<i64> = [moment(line.times, mut r) for _ in 0..if paths.len() > 1 { 25u64 } else { 60 }]
+            out.push(Batch { path: i, clock: clock.clone(), line, times })
+        }
+    }
+    out
+}
+
+fn moment(times: Vec<i64>, mut r: std.rand.Rng) -> i64 {
+    let (low, high) = (times[0], times[times.len() - 1])
+    if r.below(20) == 0 { return bench.answers.any(mut r, [bench.answers.later(low, -1), bench.answers.later(high, 1_000_000), std.i64.MAX, std.i64.MIN]) }
+    bench.answers.later(bench.answers.any(mut r, times), bench.answers.any(mut r, [0i64, 0, 1, -1, 50]))
+}
+
+/// Asks one copy for every clip. A clip can be megabytes, so it goes a few paths at a time.
+fn clips(w: Work, what: bench.answers.Recording, c: Copy, paths: Vec<Path>, all: Vec<Batch>, truth: [u8], mut films: Vec<Film>, mut f: Faults) needs { bench.World } fails { bench.Wrong } {
+    let (longer, at) = (0u64, 0u64)
+    while at < all.len() {
+        let some: Vec<u64> = [i for i in at..std.num.min(at + 6, all.len())]
+        let runs: Vec<Vec<str>> = []
+        for i in some {
+            let asked: str = ""
+            for t in all[i].times { asked.push("${what.app}\t${what.name}\t${paths[all[i].path].name}\t${all[i].clock}\t$t\n") }
+            bench.answers.jot(w.at("$i.txt"), std.bytes.of_str(asked))?
+            runs.push(bench.answers.asking(w.slab, "clips", w.at("$i.txt"), w.at("$i.bin"), [c.file.clone()]))
+        }
+        let _ = bench.answers.run_all(runs)?
+        for i in some {
+            longer += judged(c, paths[all[i].path], i, all[i], bench.read(w.at("$i.bin"))?, truth, mut films, mut f)?
+            for x in ["$i.txt", "$i.bin"] { let _ = try std.sys.Fs.remove(w.at(x)) }
+        }
+        at += 6
+    }
+    bench.say("  ${c.label}: every clip compared${if longer > 0 { ", $longer longer than needed because of wrong marks" } else { "" }}")
+}
+
+/// Compares the clips by one clock with a plain search. Gives back how many were longer than needed.
+fn judged(c: Copy, p: Path, batch: u64, b: Batch, said: [u8], truth: [u8], mut films: Vec<Film>, mut f: Faults) -> u64 needs { std.sys.Stdio } fails { bench.Wrong } {
+    let (at, longer) = (0u64, 0u64)
+    for t in b.times {
+        let want: Option<(u64, u64)> = b.line.clip(t)
+        let got: Option<Clip> = next_clip(said, mut at)?
+        let about: str = "${c.label}: ${p.name} by ${b.clock} at $t"
+        let (Option.Some((from, to)), Option.Some(clip)) = (want, got.clone()) else {
+            if want.is_some() != got.is_some() { f.add("$about: ours ${if got.is_some() { "has" } else { "has no" }} clip, and there should be ${if want.is_some() { "one" } else { "none" }}") }
+            continue
+        }
+        if clip.codec != p.codec { f.add("$about: codec ${clip.codec}, not ${p.codec}") }
+        match b.line.fit(p.rows, truth, clip, said, from, to) {
+            .Same => {},
+            // Marks that miss a keyframe only make a clip longer. `tidy` with `remark` put them right.
+            .Longer if !c.tidied && p.name.contains("/wrong") => { longer += 1 },
+            _ => { f.add("$about: the clip differs, ours has ${clip.times.len()} frames, and it should have ${to - from}"); continue },
+        }
+        if c.tidied && b.clock != "back" { films.push(Film { batch, from, to, time: t }) }
+    }
+    if at != said.len() { fail bench.Wrong { why: "${said.len() - at} bytes more than the clips need" } }
+    longer
+}
+
+// ---- Decoding ----
+
+/// A clip that can be decoded, as rows of its batch's line.
+@derive(Copy)
+struct Film { batch: u64, from: u64, to: u64, time: i64 }
+
+/// Whether the last picture of a clip is the same as when playing from the start. Says how many were decoded.
+fn pictures(w: Work, paths: Vec<Path>, all: Vec<Batch>, truth: [u8], films: Vec<Film>, mut f: Faults) -> str needs { bench.World } fails { bench.Wrong } {
+    let there: bool = (try bench.ran(["ffmpeg", "-version"])) is .Ok(_)
+    if !there { bench.say("  SKIPPED: there's no `ffmpeg` here, so no clip was decoded to look at its last picture"); return "none decoded" }
+    let i: u64 = 0
+    while i < films.len() {
+        let some: Vec<Film> = films.slice(i, std.num.min(i + 3, films.len()))
+        let runs: Vec<Vec<str>> = []
+        for k in 0..some.len() {
+            let b: view Batch = all[some[k].batch]
+            let p: view Path = paths[b.path]
+            for (name, from) in [("$k.clip", some[k].from), ("$k.whole", 0u64)] {
+                bench.answers.jot(w.at(name), bench.answers.film.file(p.codec, [p.rows[r].shown(truth) for r in b.line.rows.slice(from, some[k].to)]))?
+                runs.push(bench.answers.film.decode(p.codec, w.at(name)))
+            }
+        }
+        let said: Vec<str> = decoded(runs)?
+        for k in 0..some.len() {
+            let (a, b) = (bench.answers.film.last_picture(said[k * 2]), bench.answers.film.last_picture(said[k * 2 + 1]))
+            if a.is_none() || a != b { f.add("${paths[all[some[k].batch].path].name} at ${some[k].time}: the last picture differs from playing it all: ${a ?? "none"}, ${b ?? "none"}${if a.is_none() { ": ${bench.tail(said[k * 2].trim(), 300)}" } else { "" }}") }
+            for name in ["$k.clip", "$k.whole"] { let _ = try std.sys.Fs.remove(w.at(name)) }
+        }
+        i += 3
+    }
+    "${films.len()} decoded"
+}
+
+/// One of Rerun's own test videos has a frame no decoder takes, even played from the start, so the exit code says nothing.
+fn decoded(runs: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Process, std.tasks.Tasks } fails { bench.Wrong } {
+    let out: Vec<str> = []
+    let done: Vec<Result<std.sys.Output, bench.Wrong>> = std.tasks.par_map(runs.view_of(), { argv: Vec<str> => try bench.ran(argv) })
+    for x in move done { match move x { .Ok(o) => out.push(o.stderr), .Err(e) => { fail e } } }
+    out
+}

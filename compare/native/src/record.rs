@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Instant};
 pub struct Column { pub kind: u8, pub name: String, pub data: Vec<u8> }
 pub struct Source { pub path: String, pub rows: usize, pub cols: Vec<Column> }
 
-/// Reads what `compare/export.py` wrote. The first column is the clock, in nanoseconds.
+/// Reads a flight log as `bench prepare` writes it. The first column is the clock, in nanoseconds.
 pub fn parse(b: &[u8]) -> Vec<Source> {
     assert_eq!(&b[..4], b"LOG2");
     let mut at = 8;

@@ -1,0 +1,162 @@
+/// What the rough tests have in common: programs that are fed, killed or run out of room, and files that are harmed.
+namespace bench.tough
+
+/// What these need. Unlike all of `bench.World`, it can be used by several tasks at the same time.
+pub bundle Rough = { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+/// How a program ended and what it said, to the byte.
+pub struct Said { pub end: std.sys.Exit, pub out: Vec<u8>, pub err: str }
+
+pub fn Said.code(s: Said) -> i64 { bench.code(s.end) }
+
+pub fn Said.good(s: Said) -> bool { s.code() == 0 }
+
+/// For messages: the end of what it said, and how it ended.
+pub fn Said.words(s: Said) -> str { "${bench.ended(s.end)}, ${s.out.len()} bytes out: ${bench.tail(s.err.trim(), 400)}" }
+
+/// A program that hangs has failed too. Nothing here takes nearly this long.
+priv const TOO_LONG: u64 = 60_000_000_000
+
+// ---- Programs ----
+
+priv fn command_of(argv: Vec<str>, env: Vec<str>) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.command(argv[0])
+    for a in argv[1..argv.len()] { c.args.push(a.clone()) }
+    if !env.is_empty() { c.env = .Some(env.clone()) }
+    c.timeout_ns = TOO_LONG
+    c
+}
+
+priv fn trouble<T: ?Discard>(argv: Vec<str>, kind: std.sys.IoKind) -> T fails { bench.Wrong } { fail bench.Wrong { why: "Can't run ${std.text.join(argv, " ")}: $kind" } }
+
+/// Starts a program with pipes for what goes in and comes out. An empty `env` is this program's own.
+pub fn start(argv: Vec<str>, env: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { bench.Wrong } { launch(argv, env, std.sys.SpawnOptions.piped())? }
+
+/// The same, but nobody listens to it.
+pub fn start_unheard(argv: Vec<str>, env: Vec<str>, stdin: std.sys.StdinMode) -> std.sys.IoChild needs { std.sys.Process } fails { bench.Wrong } {
+    launch(argv, env, std.sys.SpawnOptions { stdin, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn launch(argv: Vec<str>, env: Vec<str>, how: std.sys.SpawnOptions) -> std.sys.IoChild needs { std.sys.Process } fails { bench.Wrong } {
+    std.sys.spawn_io(command_of(argv, env), how) catch { std.sys.IoError { kind, .. } => trouble(argv, kind)? }
+}
+
+/// This program's environment, for changing with `with_var`.
+pub fn environment() -> Vec<str> needs { std.sys.Env } { ["${v.0}=${v.1}" for v in std.sys.Env.vars()] }
+
+/// The environment with one variable changed or added.
+pub fn with_var(env: Vec<str>, name: str, value: str) -> Vec<str> {
+    let out: Vec<str> = [e.clone() for e in env if !e.starts_with("$name=")]
+    out.push("$name=$value")
+    out
+}
+
+/// Sends `given` through a pipe, and gives back everything that's said. The program may stop reading before the end.
+pub fn talk(argv: Vec<str>, env: Vec<str>, given: [u8]) -> Said needs { std.sys.Process } fails { bench.Wrong } {
+    let p: std.sys.IoChild = start(argv, env)?
+    feed(mut p, given)
+    listen(move p, argv)?
+}
+
+/// Sends all of it and closes the pipe. Whoever reads it may go away first, which isn't a failure of ours.
+pub fn feed(mut p: std.sys.IoChild, given: [u8]) needs { std.sys.Process } {
+    let _ = try p.write_all(given)
+    p.close_stdin()
+}
+
+/// What a program says until it ends.
+pub fn listen(move p: std.sys.IoChild, argv: Vec<str>) -> Said needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let heard: Result<(), std.sys.IoError> = try hear(mut p, mut out, mut err)
+    if heard is .Err(e) { std.sys.IoChild.abort(move p); return trouble(argv, e.kind)? }
+    let end: std.sys.Exit = std.sys.IoChild.close_exit(move p) catch { std.sys.IoError { kind, .. } => trouble(argv, kind)? }
+    Said { end, out: std.bytes.Bytes.into_vec(move out), err: std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move err)) }
+}
+
+priv fn hear(mut p: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) fails { std.sys.IoError } {
+    while p.read_stdout_some(mut out)? > 0 {}
+    while p.read_stderr_some(mut err)? > 0 {}
+}
+
+/// Runs a program, kills it with `kill -9` after so many seconds, and waits until it's gone.
+pub fn kill_after(argv: Vec<str>, secs: f64) needs { std.sys.Clock, std.sys.Process } fails { bench.Wrong } {
+    let p: std.sys.IoChild = start_unheard(argv, [], .Null)?
+    wait(secs)
+    std.sys.IoChild.abort(move p)
+}
+
+pub fn wait(secs: f64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos((secs * 1.0e9).to_u64())) }
+
+/// The same program, but no file it writes can get bigger than this. It's told so, as on a full disk, instead of
+/// being ended by a signal.
+pub fn cramped(argv: Vec<str>, bytes: u64) -> Vec<str> {
+    let out: Vec<str> = ["bash", "-c", "trap '' XFSZ; exec prlimit --fsize=$bytes -- \"$$@\"", "-"]
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+/// How many seconds a program that has to work takes.
+pub fn timed(argv: Vec<str>) -> f64 needs { std.sys.Clock, std.sys.Process } fails { bench.Wrong } {
+    let t: u64 = std.sys.Clock.now()
+    let _ = bench.run(argv)?
+    since(t)
+}
+
+pub fn since(t: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - t).to_f64() / 1.0e9 }
+
+// ---- Files ----
+
+/// Removes a file or a whole folder. It may be gone already.
+pub fn gone(path: str) needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't remove $path: $kind" } } }
+
+/// The names of what's in a folder that isn't `keep`.
+pub fn others(dir: str, keep: str) -> Vec<str> needs { std.sys.Fs } { [n.clone() for n in bench.names(dir) if n != keep] }
+
+/// Removes files at the end of a try. One that can't be removed doesn't change what was found, so it's only said.
+pub fn sweep(paths: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } { for p in paths { try { gone(p)? } catch { bench.Wrong { why } => std.sys.Stdio.eprintln(why) } } }
+
+/// The whole path of something that's there, so it still works from another folder.
+pub fn full_path(path: str) -> str needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't find $path: $kind" } } }
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(s) && s.kind == .Dir }
+
+// ---- Chance ----
+
+/// A stream of its own for try `t`, so it doesn't matter which one runs first.
+pub fn chance(seed: u64, t: u64) -> std.rand.Rng { std.rand.seeded(std.rand.splitmix_mix(seed.wrapping_mul(1_000_003).wrapping_add(t))) }
+
+/// One of a few texts.
+pub fn pick(mut r: std.rand.Rng, l: Vec<str>) -> str { l[r.below(l.len())].clone() }
+
+/// Changes one byte to another value.
+pub fn spoil(mut b: Vec<u8>, mut r: std.rand.Rng) -> u64 {
+    let at: u64 = r.below(b.len())
+    b[at] = b[at] ^ (1 + r.below(255)).to_u8()
+    at
+}
+
+// ---- Counting ----
+
+/// How often each thing happened, in the order it first did.
+pub struct Tally { pub what: Vec<str>, pub n: Vec<u64> }
+
+pub fn Tally.new() -> Tally { Tally { what: [], n: [] } }
+
+pub fn Tally.add(mut t: Tally, what: str) {
+    for i in 0..t.what.len() { if t.what[i] == what { t.n[i] += 1; return } }
+    t.what.push(what.clone())
+    t.n.push(1)
+}
+
+pub fn Tally.of(t: Tally, what: str) -> u64 { for i in 0..t.what.len() { if t.what[i] == what { return t.n[i] } }; 0 }
+
+/// `3 the old one, 5 the new one`
+pub fn Tally.words(t: Tally) -> str { std.text.join(["${t.n[i]} ${t.what[i]}" for i in 0..t.what.len()], ", ") }
+
+/// Adds up what several tasks found.
+pub fn Tally.join(l: Vec<Tally>) -> Tally {
+    let all: Tally = Tally.new()
+    for t in l { for i in 0..t.what.len() { for _ in 0..t.n[i] { all.add(t.what[i]) } } }
+    all
+}

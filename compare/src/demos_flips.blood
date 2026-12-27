@@ -1,0 +1,301 @@
+/// One bit goes bad at every so many bytes of a small recording. What do the real readers say?
+///
+/// Rerun's reader opens the file by its index, as its viewer and its queries do, and every value it gives is compared with
+/// the undamaged file. `rerun rrd verify` gets the same damaged files. Slab's side is `slab check` and `slab dump`. For a
+/// wrong value, it's kept which one it was and what became of it.
+namespace bench.demos
+
+const WRONG: u64 = 0
+const MISSING: u64 = 1
+const REFUSED: u64 = 2
+const FINE: u64 = 3
+/// A flip in every so many bytes for the page, and how often an MCAP gets damaged: that often for each file and way to
+/// read it.
+const EACH: u64 = 750
+const TRIES: u64 = 1000
+const VERDICTS: [str; 4] = ["wrong", "missing", "error", "fine"]
+
+/// Where a bit goes bad, by its byte and its number in it.
+@derive(Copy)
+struct Spot { at: u64, bit: u64 }
+
+/// What a reader made of one. `words` are what it said, or for a wrong value the path and the column. `was` and `now` are
+/// a number after an `f`, or text after an `s`, and empty for video. If something is missing, they are the path that's gone and
+/// the one that's there instead, if there is one. `noticed` is what the format's own check said.
+struct Flip { spot: Spot, verdict: u64, words: str, column: str = "", row: u64 = 0, count: u64 = 0, was: str = "", now: str = "", noticed: bool = false }
+
+/// One place in every `each` bytes, always the same ones.
+fn spots(size: u64, each: u64, seed: u64) -> Vec<Spot> {
+    let r: std.rand.Rng = std.rand.Rng { state: seed }
+    let out: Vec<Spot> = []
+    let at: u64 = 0
+    while at < size {
+        out.push(Spot { at: std.num.min(at + r.below(each), size - 1), bit: r.below(8) })
+        at += each
+    }
+    out
+}
+
+/// Lines with `rrd` or `slab`, a byte and a bit, to try the same places as somebody else did.
+fn spots_in(path: str, which: str, size: u64) -> Vec<Spot> needs { std.sys.Fs } fails { bench.Wrong } {
+    let out: Vec<Spot> = []
+    for l in bench.text(path)?.lines() {
+        let w: Vec<str> = l.split("\t")
+        sure(w.len() == 3 && (w[0] == "rrd" || w[0] == "slab"), "$path should have `rrd` or `slab`, a byte and a bit on each line")?
+        if w[0] != which { continue }
+        let s: Spot = Spot { at: bench.whole(w[1])?, bit: bench.whole(w[2])? }
+        sure(s.at < size && s.bit < 8, "The .$which has no byte ${s.at} with a bit ${s.bit}")?
+        out.push(s)
+    }
+    sure(!out.is_empty(), "$path has no place in the .$which")?
+    out
+}
+
+fn flipped(b: [u8], s: Spot) -> Vec<u8> { let c: Vec<u8> = b.to_vec(); c[s.at] ^= 1u8 << s.bit.to_u8(); c }
+
+/// The pieces of a list, so that some can go beside others.
+fn pieces(all: Vec<Spot>, n: u64) -> Vec<Vec<Spot>> {
+    let out: Vec<Vec<Spot>> = []
+    let i: u64 = 0
+    while i < all.len() { out.push(all.slice(i, std.num.min(i + n, all.len()))); i += n }
+    out
+}
+
+fn joined<T>(move all: Vec<Vec<T>>) -> Vec<T> { let out: Vec<T> = []; for v in move all { out.append_move(move v) }; out }
+
+// ---- Rerun ----
+
+fn rrd_flips(native: str, rerun: str, rrd: str, all: Vec<Spot>, work: str) -> Vec<Flip> needs { bench.World } fails { bench.Wrong } {
+    let read: Vec<Flip> = joined(every(std.tasks.par_map_dynamic(pieces(all, 50), 1) { p => try reader_says(native, rrd, p, work) })?)
+    let b: Vec<u8> = bench.read(rrd)?
+    let seen: Vec<bool> = joined(every(std.tasks.par_map_dynamic(pieces(all, 50), 1) { p => try verify_says(rerun, b, p, work) })?)
+    sure(read.len() == all.len() && seen.len() == all.len(), "Some flips have no answer")?
+    for i in 0..read.len() { read[i].noticed = seen[i] }
+    read
+}
+
+/// Rerun's reader, in a process for each flip, because some make it crash.
+fn reader_says(native: str, rrd: str, some: Vec<Spot>, work: str) -> Vec<Flip> needs { Hands } fails { bench.Wrong } {
+    let list: str = "$work/flips_${some[0].at}.txt"
+    let text: str = ""
+    for s in some { text.push("${s.at}\t${s.bit}\n") }
+    bench.write(list, text)?
+    let said: std.sys.Output = bench.run([native.clone(), "flips", rrd.clone(), list.clone(), work.clone()])?
+    remove(list)
+    let out: Vec<Flip> = [read_flip(l)? for l in said.stdout.lines()]
+    sure(out.len() == some.len(), "The reader answered ${out.len()} times for ${some.len()} flips")?
+    for i in 0..out.len() { sure(out[i].spot.at == some[i].at, "The reader answered out of turn")? }
+    out
+}
+
+fn read_flip(l: str) -> Flip fails { bench.Wrong } {
+    let w: Vec<str> = l.split("\t")
+    sure(w.len() >= 4, "Can't read this answer: $l")?
+    let spot: Spot = Spot { at: bench.whole(w[0])?, bit: bench.whole(w[1])? }
+    for v in 0..4u64 {
+        if VERDICTS[v] != w[2] { continue }
+        if v == MISSING {
+            sure(w.len() == 5 && !w[3].is_empty(), "This doesn't say what's missing: $l")?
+            return Flip { spot, verdict: v, words: "", was: "s${w[3]}", now: "s${w[4]}" }
+        }
+        if v != WRONG { return Flip { spot, verdict: v, words: w[3].clone() } }
+        sure(w.len() == 7 || w.len() == 9, "Can't read this answer: $l")?
+        let f: Flip = Flip { spot, verdict: v, words: w[3].clone(), column: w[4].clone(), row: bench.whole(w[5])?, count: bench.whole(w[6])? }
+        if w.len() == 9 { f.was = w[7].clone(); f.now = w[8].clone() }
+        return f
+    }
+    fail bench.Wrong { why: "Can't read this answer: $l" }
+}
+
+/// Whether `rerun rrd verify` names each of the damaged files.
+fn verify_says(rerun: str, b: [u8], some: Vec<Spot>, work: str) -> Vec<bool> needs { Hands } fails { bench.Wrong } {
+    let names: Vec<str> = ["v${s.at}.rrd" for s in some]
+    let argv: Vec<str> = [rerun.clone(), "rrd", "verify"]
+    for i in 0..some.len() {
+        argv.push("$work/${names[i]}")
+        bench.write(argv[i + 3], flipped(b, some[i]))?
+    }
+    let said: std.sys.Output = bench.ran(argv)?
+    for f in argv.view_of()[3..] { remove(f) }
+    [said.stdout.contains(n) || said.stderr.contains(n) for n in names]
+}
+
+// ---- Slab ----
+
+/// Slab prints what it reads into a file, and that has to be the same as for the undamaged one, or an error.
+fn slab_flips(slab: str, file: str, all: Vec<Spot>, work: str) -> Vec<Flip> needs { bench.World } fails { bench.Wrong } {
+    let b: Vec<u8> = bench.read(file)?
+    let right: str = "$work/right.dump"
+    let _ = bench.run([slab.clone(), "dump", file.clone(), right.clone()])?
+    let want: Vec<u8> = bench.read(right)?
+    remove(right)
+    sure(!want.is_empty(), "`slab dump` says nothing about $file")?
+    every(std.tasks.par_map_dynamic(all, 8) { s => try slab_says(slab, b, want, s, work) })?
+}
+
+fn slab_says(slab: str, b: [u8], want: [u8], s: Spot, work: str) -> Flip needs { Hands } fails { bench.Wrong } {
+    let file: str = "$work/flip${s.at}.slab"
+    let dump: str = "$file.dump"
+    bench.write(file, flipped(b, s))?
+    let check: std.sys.Output = bench.ran([slab.clone(), "check", file.clone()])?
+    let read: std.sys.Output = bench.ran([slab.clone(), "dump", file.clone(), dump.clone()])?
+    let same: bool = bench.ok(read) && bench.read(dump)?.view_of().eq(want)
+    remove(file)
+    remove(dump)
+    let noticed: bool = !bench.ok(check)
+    let verdict: u64 = if !bench.ok(read) { REFUSED } else if same { FINE } else if noticed { MISSING } else { WRONG }
+    Flip { spot: s, verdict, words: "", noticed }
+}
+
+// ---- The page's part ----
+
+/// Both formats after a flip in every `each` bytes, or at the places in a file if there is one.
+struct Flips { each: u64, sizes: (u64, u64), rrd: Vec<Flip>, slab: Vec<Flip> }
+
+fn flips(slab: str, native: str, rerun: str, rrd: str, mine: str, each: u64, places: Option<str>, work: str) -> Flips needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    let sizes: (u64, u64) = (bench.size(rrd)?, bench.size(mine)?)
+    let theirs: Vec<Spot> = if places is .Some(p) { spots_in(p, "rrd", sizes.0)? } else { spots(sizes.0, each, 25) }
+    let ours: Vec<Spot> = if places is .Some(p) { spots_in(p, "slab", sizes.1)? } else { spots(sizes.1, each, 26) }
+    let out: Flips = Flips { each, sizes, rrd: rrd_flips(native, rerun, rrd, theirs, work)?, slab: slab_flips(slab, mine, ours, work)? }
+    tell_flips(".rrd", out.rrd)
+    tell_flips(".slab", out.slab)
+    out
+}
+
+/// How many flips did harm that no error told of.
+fn quiet(all: Vec<Flip>) -> u64 { let n: u64 = 0; for f in all { if f.verdict < REFUSED { n += 1 } }; n }
+
+fn tell_flips(name: str, all: Vec<Flip>) needs { std.sys.Stdio } {
+    let n: Vec<u64> = Vec.filled(4, 0)
+    let (noticed, missed) = (0u64, 0u64)
+    for f in all {
+        n[f.verdict] += 1
+        if f.noticed { noticed += 1 }
+        if !f.noticed && f.verdict < REFUSED { missed += 1 }
+    }
+    bench.say("${bench.left(name, 6)} ${all.len()} flips: ${n[WRONG]} wrong values and ${n[MISSING]} with something missing without an error, ${n[REFUSED]} errors, ${n[FINE]} no harm. Its own check noticed $noticed, and missed $missed that did harm.")
+}
+
+/// `demo-flips SLAB RERUN_NATIVE RERUN SMALL.rrd SMALL.slab STEP WORK OUT.json [PLACES]`
+fn demo_flips(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: Flips = flips(a[1], a[2], a[3], a[4], a[5], bench.whole(a[6])?, a.get_cloned(9), a[7])?
+    let w: std.json.Writer = std.json.Writer.new()
+    write_flips(mut w, f, [])?
+    bench.write(a[8], w.finish())?
+    if quiet(f.slab) > 0 { bench.say("Slab gave ${quiet(f.slab)} wrong answers without an error"); return 1 }
+    0
+}
+
+/// Every different thing that was said once, and a row for each flip with its number.
+fn write_flips(mut w: std.json.Writer, f: Flips, mcap: Vec<Tally>) fails { bench.Wrong } {
+    w.begin_object()
+    w.field_u64("step", f.each)
+    w.key("sizes")
+    w.begin_object()
+    w.field_u64("rrd", f.sizes.0)
+    w.field_u64("slab", f.sizes.1)
+    w.end_object()
+    for (name, all) in [("rrd", f.rrd.clone()), ("slab", f.slab.clone())] {
+        w.key(name)
+        write_side(mut w, all)?
+    }
+    w.key("mcap")
+    w.begin_object()
+    for t in mcap {
+        w.key(t.how)
+        w.begin_object()
+        for x in t.counts { w.field_u64(x.0, x.1) }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+fn write_side(mut w: std.json.Writer, all: Vec<Flip>) fails { bench.Wrong } {
+    let said: Vec<str> = []
+    let turn: Map<str, u64> = Map.new()
+    let kinds: Map<str, u64> = Map.new()
+    w.begin_object()
+    w.key("rows")
+    w.begin_array()
+    for f in all {
+        let words: str = match f.verdict { WRONG => "${f.words} ${f.column}", MISSING => "", _ => letters(f.words.trim(), 90) }
+        if !turn.contains(words) { turn.insert(words.clone(), said.len()); said.push(words.clone()) }
+        w.begin_array()
+        w.u64(f.spot.at)
+        w.u64(f.verdict)
+        w.u64(turn.lookup(words) ?? 0)
+        if f.verdict == WRONG || f.verdict == MISSING {
+            w.u64(f.row)
+            w.u64(f.count)
+            if !f.was.is_empty() { write_value(mut w, f.was)?; write_value(mut w, f.now)? }
+        }
+        if f.verdict == WRONG {
+            let k: str = kind_of(f.column)
+            kinds.insert(k.clone(), (kinds.lookup(k) ?? 0) + 1)
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.field("said", said)
+    w.field("kinds", kinds)
+    w.end_object()
+}
+
+fn kind_of(column: str) -> str { match column { "VideoStream:sample" => "video", "Scalars:scalars" => "readings", "message_log_time" | "message_publish_time" | "timestamp" => "times", "rerun.controls.RowId" => "row ids", _ => column.clone() } }
+
+/// The first `n` characters.
+fn letters(s: str, n: u64) -> str {
+    let i: u64 = 0
+    let left: u64 = n
+    while i < s.len() && left > 0 { i += 1; while !s.is_char_boundary(i) { i += 1 }; left -= 1 }
+    s[0..i].clone()
+}
+
+/// Numbers get 13 digits, which is plenty to see that they differ.
+fn write_value(mut w: std.json.Writer, v: str) fails { bench.Wrong } {
+    if v.starts_with("f") { w.f64(bench.num(std.text.fmt_f64_sci(bench.num(v[1..v.len()])?, 12))?) } else { w.str(v[1..v.len()]) }
+}
+
+// ---- MCAP ----
+
+/// How often each thing happened when an MCAP was read one way.
+struct Tally { how: str, counts: Vec<(str, u64)> }
+
+/// Damages the MCAPs, some beside others. The MCAP crate reads them front to back, the same while checking every chunk's
+/// checksum, and by the index.
+fn mcap_flips(native: str, files: Vec<str>) -> Vec<Tally> needs { bench.World } fails { bench.Wrong } {
+    let jobs: Vec<(str, u64)> = []
+    for f in files { for part in 1..5u64 { jobs.push((f.clone(), part)) } }
+    let said: Vec<str> = every(std.tasks.par_map_dynamic(jobs, 1) { j => try mcap_says(native, j.0, j.1) })?
+    let out: Vec<Tally> = tallies(std.text.join(said, ""))?
+    for t in out { bench.say("MCAP, ${bench.left(t.how, 30)} ${std.text.join([("${x.0} ${x.1}") for x in t.counts], ", ")}") }
+    out
+}
+
+fn mcap_says(native: str, file: str, part: u64) -> str needs { Hands } fails { bench.Wrong } {
+    bench.run([native.clone(), "others", "damage", file.clone(), "${TRIES / 4}", "$part"])?.stdout
+}
+
+/// The lines of `rerun-native others damage`: the file, how it was read, then `refused 12` and so on. Those of several
+/// files are added up.
+fn tallies(said: str) -> Vec<Tally> fails { bench.Wrong } {
+    let out: Vec<Tally> = []
+    for l in said.lines() {
+        let w: Vec<str> = l.split("\t")
+        sure(w.len() == 6, "Can't read this: $l")?
+        let i: u64 = 0
+        while i < out.len() && out[i].how != w[1] { i += 1 }
+        if i == out.len() { out.push(Tally { how: w[1].clone(), counts: [] }) }
+        for x in w.view_of()[2..] {
+            let n: str = x.split(" ")[x.split(" ").len() - 1].clone()
+            let what: str = x[0..x.len() - n.len() - 1].clone()
+            let k: u64 = 0
+            while k < out[i].counts.len() && out[i].counts[k].0 != what { k += 1 }
+            if k == out[i].counts.len() { out[i].counts.push((what, 0)) }
+            out[i].counts[k].1 += bench.whole(n)?
+        }
+    }
+    out
+}

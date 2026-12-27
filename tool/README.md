@@ -9,15 +9,25 @@ Getting data in and out, the tools for recordings, and reading from cloud storag
 - **Parquet has no place for** Rerun's screen layouts, or message definitions. You're told if there were any.
 - **An MCAP doesn't say which messages are whose** if they're from several recordings, and leaves out definitions that nothing uses. You're told about both.
 - **An `.rrd` field that's always an empty vector** forgets what kind of number it would have held.
+- **An MCAP with only attachments or metadata** has no place to say that the recording is incomplete. You're told.
 - **Pictures and point clouds from MCAP** become plain fields in an `.rrd`. Rerun will plot them but won't show them as pictures.
 
 **Memory:** every import and export works through the file a piece at a time, also if the recording was never finished. With files of 2 to 5.5 GB, none took more than 262 MB. The nuScenes MCAP takes about 350 MB to import.
 
 **`.rrd` import against `rerun rrd merge`,** the closest thing Rerun has: ours takes 2.5 s and 157 MB for a 2 GB file, and Rerun takes 3.2 s and 2,107 MB. Rerun is still quicker on a 14 MB file full of pictures (114 against 151 ms), and uses a bit less memory on two of the files.
 
-**An export never harms what was there.** A new file has no name until it's whole, and then it takes the old one's place in one step. So if the export is killed, nothing is left behind. A folder can't be without a name: a killed Parquet export leaves `NAME.<random>.part`, and the next export to the same place deletes it. That's also what's left of a file on a disk that can't do this, or with more than 256 files at once. A Parquet folder is only replaced if everything in it is from an earlier export.
+**An export never harms what was there.** A new file has no name until it's whole, and then it takes the old one's place in one step. So if the export is killed, nothing is left behind, unless that's in the very short time between naming it and moving it into place. Then there's a `NAME.<random>.part` file. A folder can't be without a name: a killed Parquet export leaves `NAME.<random>.part`, and the next export to the same place deletes it. That's also what's left of a file on a disk that can't do this, or with more than 256 files at once. A Parquet folder is only replaced if everything in it is from an earlier export.
 
 **MCAP import** over 64 MB works in pieces too. While it does, it needs free disk space for up to twice the result, and so does tidying or repairing a big recording. The old file is never touched until the new one is whole.
+
+**A damaged MCAP** is still imported as far as possible. What's saved is marked incomplete, and so is every copy made of it later. `slab check` tells you.
+
+| The MCAP | Exit code |
+|---|---|
+| Is fine | 0 |
+| Was cut short, as after a crash | 0, with a warning |
+| Is damaged, or doesn't match its own check value | **1, but what could be saved is there** |
+| Has all of its data, but its index or its end is missing | 0, with a warning, and it isn't marked |
 
 **Refused on purpose,** with a reason: `.rrd` files from before Rerun 0.24 (run `rerun rrd migrate` first), and four rare Arrow layouts (list views, run-end encoding, zero-size binary, and Arrow's own compression).
 
@@ -37,6 +47,8 @@ The first three beat Rerun's `split`, `filter` and `merge` on time and memory in
 | Combine 4 parts (`hiw`) | 587 ms, 304 MB | **104 ms, 84 MB** |
 | The closest: split `libero` | 119 ms, 130 MB | **85 ms, 75 MB** |
 | Compare two equal files of 1.45 GB | 2,779 ms, 3,337 MB | **108 ms, 13 MB** |
+
+**A finished recording has its index twice,** at the start and at the end. If one is damaged, `split`, `filter`, `combine`, `tidy` and `repair` use the other. They tell you, and mark the copy as incomplete, because nothing vouches for the whole file anymore.
 
 ## Pipes
 

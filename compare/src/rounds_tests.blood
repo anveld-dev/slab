@@ -1,0 +1,38 @@
+namespace bench.rounds_tests
+
+test "rounds come back from a file as they were, and a second file goes on top" {
+    provide { std.sys.MemFs } {
+        let r: bench.rounds.Rounds = bench.rounds.new()
+        bench.rounds.put(mut r, "size|abc", "slab", 117458388.0)
+        bench.rounds.put(mut r, "one field|abc", "slab", 0.272)
+        bench.rounds.put(mut r, "one field|abc", "slab", 0.3)
+        r.busy.push(0.5)
+        r.frames.insert("abc", {
+            let m: Map<str, u64> = Map.new()
+            m.insert("rrd", 3)
+            m
+        })
+        bench.rounds.save(r, "/a.json")?
+        let back: bench.rounds.Rounds = bench.rounds.new()
+        bench.rounds.load(mut back, "/a.json")?
+        bench.rounds.load(mut back, "/a.json")?
+        assert std.json.encode(back.times) == "{\"size|abc\":{\"slab\":[117458388.0,117458388.0]},\"one field|abc\":{\"slab\":[0.272,0.3,0.272,0.3]}}"
+        assert std.json.encode(back.frames) == "{\"abc\":{\"rrd\":3}}"
+        assert back.busy == [0.5, 0.5]
+    }
+}
+
+test "a file that isn't rounds is refused" {
+    provide { std.sys.MemFs } {
+        bench.write("/a.json", std.bytes.of_str("{\"size|abc\": 5}"))?
+        let r: bench.rounds.Rounds = bench.rounds.new()
+        let got: str = try { bench.rounds.load(mut r, "/a.json")?; "" } catch { bench.Wrong { why } => why }
+        assert got.starts_with("/a.json isn't a file with rounds")
+    }
+}
+
+test "every recording and video has a name of its own" {
+    let seen: Set<str> = Set.new()
+    for c in bench.rounds.cases() { assert seen.insert(c.folder.clone()) }
+    assert seen.len() == 7 && bench.rounds.films().len() == 7
+}

@@ -1,0 +1,71 @@
+/// How much of a recording survives if the program dies partway through? Cuts the file at random places.
+namespace bench.tough.cut
+
+pub const USAGE: str = "cut SLAB RERUN-NATIVE WORKDIR FILE.rrd TRIES"
+
+/// How many files are tried at the same time.
+priv const AT_ONCE: u64 = 4
+
+priv const FINE: str = "ours: opened, nothing in it damaged"
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    let s: bench.tough.damage.Setup = bench.tough.damage.Setup { slab: a[1].clone(), native: a[2].clone(), work: a[3].clone(), seed: 5 }
+    let tries: u64 = bench.whole(a[5])?
+    bench.folder(s.work)?
+    let raw: Vec<u8> = bench.read(a[4])?
+    let ends: Vec<u64> = chunk_ends(raw)?
+    if ends.is_empty() { fail bench.Wrong { why: "There are no chunks in ${a[4]}" } }
+    let mine: str = "${s.work}/c.slab"
+    let _ = bench.run([s.slab.clone(), "import", a[4].clone(), mine.clone()])?
+    let own: Vec<u8> = bench.read(mine)?
+    bench.tough.gone(mine)?
+    let l: Vec<bench.tough.Tally> = std.tasks.for_n_bounded(tries, AT_ONCE) { t => one(s, raw, ends, own, t) }
+    let all: bench.tough.Tally = bench.tough.Tally.join(l)
+    bench.say("${bench.title(a[4])}: ${all.words()}")
+    if all.of(FINE) == tries { 0 } else { 1 }
+}
+
+/// Where each chunk in an `.rrd` ends. A file is a header of 12 bytes and then messages: what kind, how long, and what's
+/// in it. Kind 2 is a chunk, and 0 is the end.
+pub fn chunk_ends(b: [u8]) -> Vec<u64> fails { bench.Wrong } {
+    if b.len() < 12 || b[0..4] != b"RRF2" { fail bench.Wrong { why: "Not an .rrd" } }
+    let out: Vec<u64> = []
+    let at: u64 = 12
+    while at + 16 <= b.len() {
+        let kind: u64 = std.bytes.load_u64_le(b, at)
+        let size: u64 = std.bytes.load_u64_le(b, at + 8)
+        if kind == 0 || kind > 3 || size > b.len() - at - 16 { break }
+        at += 16 + size
+        if kind == 2 { out.push(at) }
+    }
+    out
+}
+
+priv fn one(s: bench.tough.damage.Setup, raw: Vec<u8>, ends: Vec<u64>, own: Vec<u8>, t: u64) -> bench.tough.Tally needs { bench.tough.Rough } {
+    let all: bench.tough.Tally = bench.tough.Tally.new()
+    let r: std.rand.Rng = bench.tough.chance(s.seed, t)
+    let theirs: str = "${s.work}/c$t.rrd"
+    let mine: str = "${s.work}/c$t.slab"
+    try {
+        all.add(cut_theirs(s, raw, ends, ends[0] + r.below(raw.len() - ends[0]), theirs)?)
+        all.add(cut_ours(s, own, 100 + r.below(own.len() - 100), mine)?)
+    } catch { bench.Wrong { why } => { bench.say(why); all.add("COULDN'T BE TRIED") } }
+    bench.tough.sweep([theirs, mine])
+    all
+}
+
+/// Whether Rerun still gives every chunk that was finished before the cut.
+priv fn cut_theirs(s: bench.tough.damage.Setup, raw: Vec<u8>, ends: Vec<u64>, cut: u64, path: str) -> str needs { bench.tough.Rough } fails { bench.Wrong } {
+    bench.write(path, raw[0..cut])?
+    let whole: u64 = 0
+    for e in ends { if e <= cut { whole += 1 } }
+    let .Some(got) = bench.tough.damage.read_by_rerun(s, path, "front")? else { return "Rerun: refused the whole file" }
+    if got.chunks == whole { "Rerun: every finished chunk" } else { "Rerun: some" }
+}
+
+priv fn cut_ours(s: bench.tough.damage.Setup, own: Vec<u8>, cut: u64, path: str) -> str needs { bench.tough.Rough } fails { bench.Wrong } {
+    bench.write(path, own[0..cut])?
+    let said: str = bench.ran([s.slab.clone(), "check", path.clone()])?.stderr
+    let fine: bool = (try bench.tough.crash.none_of(said, ["bad_blocks", "bad_columns"])) == .Ok(true)
+    if fine { FINE.clone() } else { "ours: ${said.trim()}" }
+}

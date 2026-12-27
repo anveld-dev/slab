@@ -1,0 +1,265 @@
+/// `bench run`: Slab, `.rrd` and MCAP, asked the same things in turn. One thread each, the files already in memory.
+///
+/// A round asks every format once, one after the other, so a busy moment hits them all. Every number of every round is
+/// kept, and `bench report` picks. It stops if the formats don't find the same answers, rows or frames.
+namespace bench.run
+
+fn parts() -> Vec<str> { ["log", "video", "tables", "files"] }
+
+/// The programs, and where the recordings and the files that come and go are.
+pub struct Tools { slab: str, rerun: str, mcap: str, data: str, work: str }
+
+/// What to measure. No names is all of them.
+pub struct Plan { parts: Vec<str>, rounds: u64, names: Vec<str>, more: bool, busy: bool }
+
+/// A way to store a recording: what it's called in the results, and its file.
+struct Way { who: str, file: str }
+
+fn rrds() -> Vec<Way> { [Way { who: "rrd as recorded", file: "a.rrd" }, Way { who: "rrd optimized", file: "b.rrd" }] }
+
+fn mcaps() -> Vec<Way> { [Way { who: "mcap zstd", file: "z.mcap" }, Way { who: "mcap lz4", file: "l.mcap" }, Way { who: "mcap plain", file: "n.mcap" }] }
+
+const USAGE: str = "usage: bench run [log|video|tables|files]... [--rounds N] [--only NAME]... [--more] [--busy]"
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--rounds", "--only"], ["--more", "--busy"])?
+    for x in f.words { if !parts().contains(x) { std.sys.Stdio.eprintln(USAGE); return 2 } }
+    let p: Plan = Plan { parts: if f.words.is_empty() { parts() } else { f.words.clone() }, rounds: f.number("--rounds", 7)?, names: f.all("--only"), more: f.has("--more"), busy: f.has("--busy") }
+    bench.quiet.check(p.busy)?
+    let t: Tools = Tools { slab: h.need("slab")?, rerun: h.need("rerun-native")?, mcap: h.need("mcap")?, data: h.data(), work: h.work() }
+    bench.folder(h.work())?
+    bench.folder(h.rounds())?
+    bench.memory.with(h.data(), wanted(p)) { copy => rounds(Tools { data: copy.clone(), ..t.clone() }, p, h.rounds())? }?
+    bench.say("The rounds are in ${h.rounds()}. `bench report` puts them together.")
+    0
+}
+
+/// The files that get read, inside the folder with recordings.
+fn wanted(p: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.parts.contains("files") || p.parts.contains("tables") {
+        for c in cases(p) {
+            for w in rrds() { out.push("${c.folder}/${w.file}") }
+            for w in mcaps() { out.push("${c.folder}/${w.file}") }
+            for f in ["s.slab", "i.slab", "mo.txt", "t0.txt", "t1.txt", "t2.txt"] { out.push("${c.folder}/$f") }
+        }
+    }
+    if p.parts.contains("video") {
+        for f in films(p) {
+            for w in mcaps() { out.push("v/${f.folder}/${w.file}") }
+            for x in ["b.rrd", "s.slab", "q.txt"] { out.push("v/${f.folder}/$x") }
+        }
+    }
+    if p.parts.contains("log") { out.push("quad.bin") }
+    out
+}
+
+fn cases(p: Plan) -> Vec<bench.rounds.Case> { bench.rounds.cases().filter { c => p.names.is_empty() || p.names.contains(c.folder) } }
+
+fn films(p: Plan) -> Vec<bench.rounds.Film> { bench.rounds.films().filter { f => p.names.is_empty() || p.names.contains(f.folder) } }
+
+/// Every part has its own file with rounds, written again after each round.
+pub fn rounds(t: Tools, p: Plan, out: str) needs { bench.World } fails { bench.Wrong } {
+    let all: Vec<bench.rounds.Rounds> = [bench.rounds.new() for _ in p.parts]
+    if p.more { for i in 0..p.parts.len() { bench.rounds.load(mut all[i], "$out/${p.parts[i]}.json")? } }
+    for n in 1..=p.rounds {
+        for i in 0..p.parts.len() {
+            let (from, was): (u64, bench.quiet.Ticks) = (std.sys.Clock.now(), bench.quiet.now()?)
+            one(t, p, p.parts[i], mut all[i])?
+            let busy: f64 = bench.quiet.others(was, bench.quiet.now()?)?
+            all[i].busy.push(busy)
+            bench.rounds.save(all[i], "$out/${p.parts[i]}.json")?
+            let took: f64 = (std.sys.Clock.now() - from).to_f64() / 1e9
+            bench.say("round $n of ${p.rounds}  ${bench.left(p.parts[i], 7)}${bench.right(bench.show(took, 0), 5)} s, other programs used ${bench.show(busy, 1)} cores")
+        }
+    }
+}
+
+fn one(t: Tools, p: Plan, part: str, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    match part.clone() {
+        "files" => { for c in cases(p) { files(t, c, mut r)? } },
+        "tables" => { for c in cases(p) { tables(t, c, mut r)? } },
+        "video" => { for f in films(p) { video(t, f, mut r)? } },
+        _ => log(t, mut r)?,
+    }
+}
+
+// ---- What the programs say ----
+
+fn said(argv: Vec<str>) -> str needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.run(argv)?
+    "${out.stdout}${out.stderr}"
+}
+
+/// The numbers on the first line.
+fn line(argv: Vec<str>) -> Vec<f64> needs { std.sys.Process } fails { bench.Wrong } {
+    let l: Vec<str> = bench.run(argv)?.stdout.lines()
+    if l.is_empty() { fail bench.Wrong { why: "${std.text.join(argv, " ")} said nothing" } }
+    bench.nums(l[0])?
+}
+
+/// Half and 99% of the times, in µs, and how many of what was asked for were there. Slab tells the time to the nanosecond at the end.
+fn asked(s: str, what: str) -> (f64, f64, u64) fails { bench.Wrong } {
+    let to: u64 = s.find("nanosecond ") catch { NotFound { .. } => fail bench.Wrong { why: "No times in: ${bench.tail(s, 400)}" } }
+    let ns: Vec<u64> = bench.numbers_in(s[to..s.len()])
+    if ns.len() < 2 { fail bench.Wrong { why: "No times in: ${bench.tail(s, 400)}" } }
+    (ns[0].to_f64() / 1e3, ns[1].to_f64() / 1e3, bench.before(s, " $what")?.to_u64())
+}
+
+/// How much every format found. It has to be the same.
+struct Found { what: str, by: Vec<(str, u64)> }
+
+fn Found.new(what: str) -> Found { Found { what: what.clone(), by: [] } }
+
+fn Found.add(mut f: Found, who: str, n: u64) { f.by.push((who.clone(), n)) }
+
+fn Found.agree(f: Found) fails { bench.Wrong } {
+    for (_, n) in f.by {
+        if n != f.by[0].1 { fail bench.Wrong { why: "The formats don't agree on ${f.what}: ${std.text.join(["$who found $k" for (who, k) in f.by], ", ")}" } }
+    }
+}
+
+// ---- One field, everything and single values ----
+
+pub fn files(t: Tools, c: bench.rounds.Case, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    if !r.times.contains("size|${c.folder}") { sizes(t, c, mut r)? }
+    let at: str = "${t.data}/${c.folder}"
+    let rows: Found = Found.new("the rows of ${c.path} ${c.field} in ${c.folder}")
+    let answers: Found = Found.new("the single values of ${c.folder}")
+    for w in rrds() {
+        let q: Vec<f64> = line([t.rerun.clone(), "time", "$at/${w.file}", c.path.clone(), c.field.clone()])?
+        whole_file(mut r, c, w.who, q[1], q[2])
+        rows.add(w.who, q[4].to_u64())
+        values(mut r, c, w.who, line([t.rerun.clone(), "ask", "$at/${w.file}", "$at/mo.txt"])?, mut answers)
+    }
+    let q: Vec<u64> = bench.numbers_in(bench.run([t.slab.clone(), "time", "$at/s.slab", c.app.clone(), c.recording.clone(), c.path.clone(), c.field.clone(), c.clock.clone()])?.stdout)
+    whole_file(mut r, c, "slab", (q[0] + q[1]).to_f64() / 1e3, q[2].to_f64() / 1e3)
+    rows.add("slab", q[3])
+    let (half, most, n): (f64, f64, u64) = asked(said([t.slab.clone(), "ask", "$at/mo.txt", "${t.data}/answers", "$at/s.slab"])?, "answered")?
+    values(mut r, c, "slab", [half, most, 0.0, n.to_f64()], mut answers)
+    for w in mcaps() {
+        let q: Vec<f64> = line([t.rerun.clone(), "others", "time", "$at/${w.file}", c.path.clone(), c.field.clone()])?
+        whole_file(mut r, c, w.who, q[1], q[2])
+        rows.add(w.who, q[3].to_u64())
+        values(mut r, c, w.who, line([t.rerun.clone(), "others", "ask", "$at/${w.file}", "$at/mo.txt"])?, mut answers)
+    }
+    rows.agree()?
+    answers.agree()?
+}
+
+fn sizes(t: Tools, c: bench.rounds.Case, mut r: bench.rounds.Rounds) needs { std.sys.Fs } fails { bench.Wrong } {
+    let l: Vec<Way> = rrds()
+    l.push(Way { who: "slab", file: "s.slab" })
+    l.push(Way { who: "slab as recorded", file: "i.slab" })
+    for w in mcaps() { l.push(w.clone()) }
+    for w in l { bench.rounds.put(mut r, "size|${c.folder}", w.who, bench.size("${t.data}/${c.folder}/${w.file}")?.to_f64()) }
+}
+
+fn whole_file(mut r: bench.rounds.Rounds, c: bench.rounds.Case, who: str, field: f64, everything: f64) {
+    bench.rounds.put(mut r, "one field|${c.folder}", who, field)
+    bench.rounds.put(mut r, "everything|${c.folder}", who, everything)
+}
+
+fn values(mut r: bench.rounds.Rounds, c: bench.rounds.Case, who: str, q: Vec<f64>, mut answers: Found) {
+    bench.rounds.put(mut r, "value half|${c.folder}", who, q[0])
+    bench.rounds.put(mut r, "value 99|${c.folder}", who, q[1])
+    answers.add(who, q[3].to_u64())
+}
+
+// ---- Tables ----
+
+pub fn tables(t: Tools, c: bench.rounds.Case, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    let at: str = "${t.data}/${c.folder}"
+    let found: Vec<Found> = [Found.new("the rows of table $i of ${c.folder}") for i in 0..3]
+    for w in rrds() { three(mut r, c, w.who, [t.rerun.clone(), "table", "$at/${w.file}"], 1.0, mut found)? }
+    three(mut r, c, "slab", [t.slab.clone(), "tables", "$at/s.slab"], 1e3, mut found)?
+    for w in mcaps() { three(mut r, c, w.who, [t.rerun.clone(), "others", "table", "$at/${w.file}"], 1.0, mut found)? }
+    for f in found { f.agree()? }
+}
+
+/// One program and all three tables: a line for each, with a time, the rows, and for Slab some more in words. `by` turns the time into ms.
+fn three(mut r: bench.rounds.Rounds, c: bench.rounds.Case, who: str, argv: Vec<str>, by: f64, mut found: Vec<Found>) needs { std.sys.Process } fails { bench.Wrong } {
+    let all: Vec<str> = argv.clone()
+    let folder: str = std.path.parent(argv[argv.len() - 1]) ?? "."
+    for i in 0..3 { all.push("$folder/t$i.txt") }
+    let l: Vec<str> = bench.run(all)?.stdout.lines()
+    if l.len() != 3 { fail bench.Wrong { why: "${std.text.join(all, " ")} should say three lines" } }
+    for i in 0..3 {
+        let q: Vec<str> = l[i].split("\t")
+        bench.rounds.put(mut r, "table $i|${c.folder}", who, bench.num(q[0])? / by)
+        found[i].add(who, bench.whole(q.get_cloned(1) ?? "")?)
+    }
+}
+
+// ---- Video ----
+
+fn video(t: Tools, f: bench.rounds.Film, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    video_of(t, "${t.data}/v/${f.folder}", f.folder, if f.folder == "abc" { "message_log_time" } else { "" }, mut r)?
+}
+
+/// `own` is the clock the MCAP files are sorted by. MCAP can only search by that one, so if the jumps are on others too,
+/// it's timed by its own as well, and gets that.
+pub fn video_of(t: Tools, at: str, name: str, own: str, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    let found: Found = Found.new("the frames of $name")
+    jumps(mut r, name, "jump", "rrd optimized", line([t.rerun.clone(), "clips", "$at/b.rrd", "$at/q.txt"])?, mut found)
+    let (half, most, n): (f64, f64, u64) = asked(said([t.slab.clone(), "clips", "$at/q.txt", "${t.data}/answers", "$at/s.slab"])?, "frames")?
+    jumps(mut r, name, "jump", "slab", [half, most, 0.0, n.to_f64()], mut found)
+    for w in mcaps() {
+        jumps(mut r, name, "jump", w.who, line([t.rerun.clone(), "others", "clips", "$at/${w.file}", "$at/q.txt"])?, mut found)
+        if own != "" {
+            let fewer: Found = Found.new("")
+            jumps(mut r, name, "own clock", w.who, line([t.rerun.clone(), "others", "clips", "$at/${w.file}", "$at/q.txt", own.clone()])?, mut fewer)
+        }
+    }
+    let frames: Map<str, u64> = Map.new()
+    for (who, n) in found.by { frames.insert(if who == "rrd optimized" { "rrd" } else { who.clone() }, n) }
+    r.frames.insert(name.clone(), frames)
+}
+
+fn jumps(mut r: bench.rounds.Rounds, name: str, what: str, who: str, q: Vec<f64>, mut found: Found) {
+    bench.rounds.put(mut r, "$what half|$name", who, q[0])
+    bench.rounds.put(mut r, "$what 99|$name", who, q[1])
+    found.add(who, q[3].to_u64())
+}
+
+// ---- Recording ----
+
+/// Records the drone's flight log five times over. The files go to a disk, not to memory.
+fn log(t: Tools, mut r: bench.rounds.Rounds) needs { bench.World } fails { bench.Wrong } {
+    let source: str = "${t.data}/quad.bin"
+    for (how, k) in [("fields", "row"), ("list", "row"), ("columns", "batch")] {
+        recorded(mut r, k, "rrd $how", said(tuned([t.rerun.clone(), "record", "$source", "${t.work}/rec.rrd", "$how", "5", "0"]))?)?
+    }
+    for k in ["row", "batch"] {
+        slab_log(mut r, k, "slab forced to disk", said(tuned([t.slab.clone(), "log", "$source", "${t.work}/rec.slab", "$k", "5", "1", "1000"]))?)?
+        slab_log(mut r, k, "slab to the OS", said(tuned([t.slab.clone(), "log", "$source", "${t.work}/rec.slab", "$k", "5", "1", "1000", "buffered"]))?)?
+        for (letter, who) in [("z", "mcap zstd, C++"), ("l", "mcap lz4, C++"), ("n", "mcap plain, C++")] {
+            recorded(mut r, k, who, said(tuned([t.mcap.clone(), "$source", "${t.work}/rec.mcap", "$letter", if k == "row" { "1" } else { "1000" }, "5"]))?)?
+        }
+    }
+}
+
+/// The same memory settings for everyone: big blocks go back to the system once they're free.
+fn tuned(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["env", "MALLOC_MMAP_THRESHOLD_=131072"]
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+fn recorded(mut r: bench.rounds.Rounds, k: str, who: str, s: str) fails { bench.Wrong } {
+    let v: Vec<f64> = [bench.before(s, " rows/s")?, bench.before(s, " ns of processor")?, bench.after(s, "\tpeak ")?, bench.before(s, " MB on disk")?, bench.after(s, "half under ")?, bench.after(s, "99% under ")?]
+    six(mut r, k, who, v)
+}
+
+fn slab_log(mut r: bench.rounds.Rounds, k: str, who: str, s: str) fails { bench.Wrong } {
+    let v: Vec<f64> = [
+        bench.told(s, "rows_s")?.to_f64(), bench.told(s, "cpu_ns_row")?.to_f64(), bench.told(s, "rss")?.to_f64() / 1e6,
+        bench.told(s, "bytes")?.to_f64() / 1e6, bench.told(s, "p50")?.to_f64(), bench.told(s, "p99")?.to_f64(),
+    ]
+    six(mut r, k, who, v)
+}
+
+fn six(mut r: bench.rounds.Rounds, k: str, who: str, v: Vec<f64>) {
+    let names: [str; 6] = ["rows/s", "cpu ns", "memory", "file", "call half", "call 99"]
+    for i in 0..6 { bench.rounds.put(mut r, "$k ${names[i]}", who, v[i]) }
+}

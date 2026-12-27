@@ -2,14 +2,14 @@
 
 One page that explains how Slab differs from Rerun's `.rrd`, and compares both with MCAP on seven real recordings. Plain HTML, CSS and JavaScript. Nothing to build, and it loads nothing from other sites.
 
-**Look at it:** `python3 -m http.server 8091 --bind 127.0.0.1 --directory site`, then open <http://127.0.0.1:8091>. The live simulation uses the graphics card only on `localhost` or over HTTPS. Anywhere else it draws with the processor.
+**Look at it:** put any web server on this folder, such as `npx http-server site -a 127.0.0.1 -p 8091`, and open <http://127.0.0.1:8091>. The live simulation uses the graphics card only on `localhost` or over HTTPS. Anywhere else it draws with the processor.
 
 | Folder | What's in it |
 |---|---|
 | `index.html` | All the words |
 | `look/` | `dots.js` draws dots, `blood.js` the dripping name, `demos.js` the four things to poke at, `bars.js` and `bench.js` the charts |
-| `data/` | What was measured. The page draws from these files, and `bench/` makes them |
-| `bench/` | How it was measured, and [how to repeat it](bench/README.md) |
+| `data/` | What was measured. The page draws from these files, and [`bench`](bench/README.md) makes them |
+| `bench/` | [How it was measured, and how to repeat it](bench/README.md) |
 | `relay/` | relay 5, built with `./build.sh web FOLDER` in Autopsy's `experiments/arcade`. Its files belong together, so replace all of them at once. The arrows next to the machine's name are drawn in the picture (`title` in `web/game.blood`), and `show.js` puts a button on each, so both have to agree on where they are |
 | `fonts/` | Departure Mono, IBM Plex Mono and Anton, with their licences (all OFL) |
 | `check/` | `chrome.mjs` takes pictures of the page in a Chrome without a window |

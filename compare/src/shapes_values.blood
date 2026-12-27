@@ -1,0 +1,194 @@
+/// Made-up readings: fields of every kind, values for them, and both the way an MCAP from Slab has them. That's written from the rules at the top of
+/// `src/mcap.blood` and in what Slab's format says about channels, not with their code.
+namespace bench.shapes
+
+@derive(Copy, Eq)
+pub enum Kind { I64, F64, F32, I32, I16, I8, U64, U32, U16, U8, Bool, Text, Bytes, F16, List, Fixed, Struct, Union }
+
+/// In the order of the numbers they have in a file. The last 4 have others inside.
+const KINDS: [Kind; 18] = [.I64, .F64, .F32, .I32, .I16, .I8, .U64, .U32, .U16, .U8, .Bool, .Text, .Bytes, .F16, .List, .Fixed, .Struct, .Union]
+const PLAIN: u64 = 14
+
+fn Kind.code(k: Kind) -> u64 { let n: u64 = 0; while KINDS[n] != k { n += 1 }; n }
+
+/// How many bits a number takes. 0 if it isn't one.
+fn Kind.bits(k: Kind) -> u64 { match k { .I64 | .U64 | .F64 => 64, .I32 | .U32 | .F32 => 32, .I16 | .U16 | .F16 => 16, .I8 | .U8 => 8, _ => 0 } }
+
+fn Kind.is_real(k: Kind) -> bool { k is .F64 | .F32 | .F16 }
+
+fn Kind.is_signed(k: Kind) -> bool { k is .I64 | .I32 | .I16 | .I8 }
+
+pub struct Field { name: str, kind: Kind, kids: Vec<Field> = [], size: u32 = 0, unit: str = "" }
+
+/// A value. Numbers are their bits: a real one's in its own size, a whole one's stretched to 64.
+pub enum Value { Missing, Number(u64), Yes(bool), Text(str), Bytes(Vec<u8>), Many(Vec<Value>), One(u64, Vec<Value>) }
+
+// ---- Making them up ----
+
+/// Random numbers (SplitMix64). The same seed always gives the same ones.
+pub struct Dice { state: u64 }
+
+@overflow(wrap)
+pub fn Dice.next(mut d: Dice) -> u64 {
+    d.state += 0x9E3779B97F4A7C15
+    let z: u64 = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// From 0 up to but not including `n`.
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+pub fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.below(100) < percent }
+
+/// Characters that text in JSON goes wrong with.
+const ODD: str = "ab \"\\\n\t\0\u{7f}/é漢😀{}[],:"
+
+fn odd_text(mut d: Dice) -> str {
+    let all: Vec<str> = []
+    let at: u64 = 0
+    while at < ODD.len() { let n: u64 = std.text.decode_char(ODD, at).len; all.push(ODD[at..at + n].clone()); at += n }
+    let out: str = ""
+    for _ in 0..d.below(9) { out.push(all[d.below(all.len())]) }
+    out
+}
+
+/// A field of a random kind, with others inside it up to 3 deep. Two fields next to each other can have the same name.
+pub fn made_up_field(mut d: Dice, name: str, depth: u64) -> Field {
+    let k: Kind = KINDS[d.below(if depth > 2 { PLAIN } else { KINDS.len() })]
+    let kids: u64 = if k is .List | .Fixed { 1 } else if k is .Struct | .Union { 1 + d.below(3) } else { 0 }
+    let f: Field = Field { name: name.clone(), kind: k, size: if k is .Fixed { 1 + d.below(3).to_u32() } else { 0 } }
+    let names: [str; 3] = ["x", "y", "a key"]
+    for _ in 0..kids { let n: u64 = d.below(3); f.kids.push(made_up_field(mut d, names[n], depth + 1)) }
+    f
+}
+
+pub fn made_up(mut d: Dice, f: Field) -> Value {
+    if d.chance(15) { return .Missing }
+    match f.kind {
+        .Bool => .Yes(d.chance(50)),
+        .Text => .Text(odd_text(mut d)),
+        .Bytes => { let n: u64 = d.below(9); .Bytes([(d.next() & 255).to_u8() for _ in 0..n]) },
+        .List => { let n: u64 = d.below(4); .Many([made_up(mut d, f.kids[0]) for _ in 0..n]) },
+        .Fixed => .Many([made_up(mut d, f.kids[0]) for _ in 0..f.size.to_u64()]),
+        .Struct => .Many([made_up(mut d, k) for k in f.kids]),
+        .Union => { let n: u64 = d.below(f.kids.len()); .One(n, [made_up(mut d, f.kids[n])]) },
+        _ => .Number(if f.kind.is_real() { made_up_real(mut d, f.kind) } else { made_up_whole(mut d, f.kind) }),
+    }
+}
+
+/// The lowest, the highest, 0, 1, or anything.
+fn made_up_whole(mut d: Dice, k: Kind) -> u64 {
+    let w: u64 = k.bits()
+    let top: u64 = 1 << (w - 1)
+    let bits: u64 = match d.below(5) { 0 => if k.is_signed() { top } else { 0 }, 1 => if k.is_signed() { top - 1 } else { top - 1 + top }, 2 => 0, 3 => 1, _ => cut(d.next(), w) }
+    if k.is_signed() && w < 64 && bits >= top { bits | (std.u64.MAX << w) } else { bits }
+}
+
+fn cut(x: u64, w: u64) -> u64 { if w == 64 { x } else { x & ((1 << w) - 1) } }
+
+/// Any bits at all, which can be NaN with something in it. Or else 0.0, -0.0, 1.5, 0.25, the infinities or the usual NaN.
+fn made_up_real(mut d: Dice, k: Kind) -> u64 {
+    if d.chance(60) { return cut(d.next(), k.bits()) }
+    let n: u64 = d.below(7)
+    if k is .F16 { let b: [u64; 7] = [0, 0x8000, 0x3E00, 0x3400, 0x7C00, 0xFC00, 0x7E00]; return b[n] }
+    let x: [f64; 7] = [0.0, -0.0, 1.5, 0.25, std.f64.INFINITY, std.f64.NEG_INFINITY, 0.0]
+    if n == 6 { return plain_nan(k) }
+    if k is .F32 { std.f32.to_bits(x[n].to_f32()).to_u64() } else { std.f64.to_bits(x[n]) }
+}
+
+fn plain_nan(k: Kind) -> u64 { if k is .F16 { 0x7E00 } else if k is .F32 { 0x7FC00000 } else { 0x7FF8000000000000 } }
+
+// ---- As JSON ----
+
+/// The names of fields in JSON. The second `x` is `x (2)`.
+pub fn keys(fields: Vec<Field>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fields {
+        let n: str = f.name.clone()
+        let i: u64 = 2
+        while out.contains(n) { n = "${f.name} ($i)"; i += 1 }
+        out.push(n)
+    }
+    out
+}
+
+/// A row as an object. A field that's missing has no value.
+pub fn row(fields: Vec<Field>, values: Vec<Value>) -> Json {
+    let names: Vec<str> = keys(fields)
+    let out: Vec<(str, Json)> = []
+    for i in 0..fields.len() { if !(values[i] is .Missing) { out.push((names[i].clone(), told(fields[i], values[i]))) } }
+    .Object(out)
+}
+
+pub fn told(f: Field, v: Value) -> Json {
+    match v {
+        .Missing => .Null,
+        .Yes(x) => .Yes(x),
+        .Text(s) => .Text(s.clone()),
+        .Bytes(b) => .Text(std.enc.base64_str(b, .Standard)),
+        .Number(x) => if f.kind.is_real() { real(f.kind, x) } else if f.kind.is_signed() { .Number("${x.to_i64()}") } else { .Number("$x") },
+        .Many(l) => if f.kind is .Struct { row(f.kids, l) } else { .List([told(f.kids[0], x) for x in l]) },
+        .One(n, x) => .Object([(keys(f.kids)[n].clone(), told(f.kids[n], x[0]))]),
+    }
+}
+
+/// JSON has no way to write infinity or NaN, so those are text. A NaN that isn't the usual one has its bits with it. A 32-bit number is the shortest text
+/// that gives those 32 bits back, and a 16-bit one is exactly what it is.
+fn real(k: Kind, bits: u64) -> Json {
+    let (top, sign): (u64, u64) = if k is .F16 { (0x7C00, 0x8000) } else if k is .F32 { (0x7F800000, 0x80000000) } else { (0x7FF0000000000000, 0x8000000000000000) }
+    if bits == top { return .Text("Infinity") }
+    if bits == top | sign { return .Text("-Infinity") }
+    if bits == plain_nan(k) { return .Text("NaN") }
+    if bits & top == top { return .Text("NaN:${std.text.fmt_hex_u64(bits, k.bits() / 4)}") }
+    let s: str = ""
+    match k { .F16 => { std.text.push_f64_shortest(mut s, half(bits)) }, .F32 => { std.text.push_f32_shortest(mut s, std.f32.from_bits(bits.to_u32())) }, _ => { std.text.push_f64_shortest(mut s, std.f64.from_bits(bits)) } }
+    if !has_point(s) { s.push(".0") }
+    .Number(s)
+}
+
+/// What a 16-bit number is, which 64 bits can always hold.
+pub fn half(bits: u64) -> f64 {
+    let (e, m): (u64, u64) = ((bits >> 10) & 31, bits & 1023)
+    // Times 2 to the power of -24 for the smallest ones, up to 5 for the biggest.
+    let x: f64 = if e == 0 { m.to_f64() * power(-24) } else { (m + 1024).to_f64() * power(e.to_i64() - 25) }
+    if bits & 0x8000 != 0 { -x } else { x }
+}
+
+fn power(n: i64) -> f64 { std.f64.from_bits((n + 1023).to_u64() << 52) }
+
+// ---- A channel's description, as our format writes it ----
+
+fn put_text(mut b: Vec<u8>, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+
+fn put_notes(mut b: Vec<u8>, notes: Vec<(str, str)>) { b.push_u32_le(notes.len().to_u32()); for n in notes { put_text(mut b, n.0); put_text(mut b, n.1) } }
+
+fn put_field(mut b: Vec<u8>, f: Field) {
+    b.push(f.kind.code().to_u8())
+    put_text(mut b, f.name); put_text(mut b, f.unit); put_notes(mut b, [])
+    if f.kind is .Fixed { b.push_u32_le(f.size) }
+    if f.kids.is_empty() { return }
+    b.push_u16_le(f.kids.len().to_u16())
+    for k in f.kids { put_field(mut b, k) }
+}
+
+pub fn described(path: str, fields: Vec<Field>, clocks: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(0); b.push_u32_le(0); b.push_u32_le(clocks); b.push(0)
+    put_text(mut b, path)
+    b.push_u32_le(fields.len().to_u32())
+    for f in fields { put_field(mut b, f) }
+    put_notes(mut b, [("made by", MAKER)])
+    b
+}
+
+/// Who the notes on a channel say made it.
+pub const MAKER: str = "bench"
+
+pub fn recording(app: str, name: str, notes: Vec<(str, str)>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(0); b.push(0)
+    put_text(mut b, app); put_text(mut b, name); put_notes(mut b, notes)
+    b
+}

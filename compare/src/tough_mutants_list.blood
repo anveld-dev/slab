@@ -1,0 +1,94 @@
+/// The changes that `mutants` makes to the code, one at a time. Each one breaks something that a test should notice.
+namespace bench.tough.mutants
+
+/// A piece of a file in `src/`, which has to be in there exactly once, and what goes there instead. `kind` is the tests
+/// that should notice: `compare` or `pipe`.
+pub struct Change { pub kind: str, pub name: str, pub file: str, pub old: str, pub new: str }
+
+priv fn change(kind: str, name: str, file: str, old: str, new: str) -> Change { Change { kind: kind.clone(), name: name.clone(), file: file.clone(), old: old.clone(), new: new.clone() } }
+
+pub fn changes() -> Vec<Change> {
+    let l: Vec<Change> = what_is_the_same()
+    l.append_move(whats_off())
+    l.append_move(order())
+    l.append_move(pipes())
+    l
+}
+
+/// What counts as the same.
+priv fn what_is_the_same() -> Vec<Change> {
+    [
+        change("compare", "NaNs differ by their bits", "compare.blood", "if nan != 0 { for v in mut out { if is_nan(v, w) { v = nan } } }", ""),
+        change("compare", "NaNs in lists differ by their bits", "compare.blood", "if kid.kind.nan() == 0 || !any_nan(d, w) {", "if true {"),
+        change("compare", "a missing value in a list counts as what is under it", "compare.blood", "if v[r] == 0 { out[r - a] = NOTHING }", "if v[r] == 0 { out[r - a] = out[r - a] }"),
+        change("compare", "lists of numbers with nulls hash as if they had none", "compare.blood", "if v[j] == 0 { flat = false }", ""),
+        change("compare", "the length of long texts is all that counts", "compare.blood", "if n > 16 { return sum(b) }", "if n > 16 { return sum(b[0..16]) ^ n }"),
+        change("compare", "fields of a struct can swap values", "compare.blood", "out[r] = knead(out[r], some[r])", "out[r] = out[r] + some[r]"),
+        change("compare", "types are not compared", "compare.blood", "if f.kinds[0] != f.kinds[1] {", "if false && f.kinds[0] != f.kinds[1] {"),
+        change("compare", "two kinds under one name mix", "compare_rows.blood", "if w != BLANK { w = knead(w, c.tag) }", ""),
+        change("compare", "keyframe marks are a difference", "compare.blood", "if f.name == KEYFRAME {", "if false {"),
+        change("compare", "a missing field is not reported", "compare.blood", r#"else { v.add(.Missing, "The field ${f.name} on $who is only in ${letter(side)}") }"#, ""),
+        change("compare", "a missing path is not reported", "compare.blood", r#"v.add(.Missing, "$who is only in ${letter(side)}, with"#, r#"if false { return }; let _ = ("$who is only in ${letter(side)}, with"#),
+        change("compare", "units are not compared", "compare.blood", r#"if f.unit != "" { s.tell(who, "unit$at", topic, side, f.unit) }"#, ""),
+        change("compare", "names are not reported", "compare.blood", "if x.name != y.name { v.add(", "if false { v.add("),
+        change("compare", "empty rows are not counted", "compare_rows.blood", "else if !full && !terms.no_empty {", "else if false && !full && !terms.no_empty {"),
+        change("compare", "repeated rows with one ID count twice", "compare_rows.blood", "w.whole == x.whole && w.id == x.id { continue }", "w.whole == x.whole && w.id == x.id && x.id == 0 { continue }"),
+        change("compare", "the other half of a repeated row is not looked for", "compare.blood", "if again.len() > 0 {", "if false && again.len() > 0 {"),
+        change("compare", "row IDs are not compared when asked", "compare_rows.blood", "let x: u64 = tick(ROW, out.ids[r]); out.whole[r] += x;", "let x: u64 = tick(ROW, 1); out.whole[r] += x;"),
+    ]
+}
+
+/// Finding what's off.
+priv fn whats_off() -> Vec<Change> {
+    [
+        change("compare", "blocks that look alike are not read", "compare_rows.blood", "let same: bool = x.dir[4..x.dir.len()] == y.dir[4..y.dir.len()] && x.small == y.small", "let same: bool = true"),
+        change("compare", "long runs of twins are not checked", "compare_rows.blood", "if same { p.runs_are_right(j, x, mut kit)?; q.runs_are_right(k, y, mut kit)? }", ""),
+        change("compare", "only one of the twins is checked", "compare_rows.blood", "p.runs_are_right(j, x, mut kit)?; q.runs_are_right(k, y, mut kit)?", "p.runs_are_right(j, x, mut kit)?"),
+        change("compare", "gaps between runs are not checked", "compare_rows.blood", "if x.0 < seen || x.0 - seen >= LINE || !zeros(kit.raw.view(g, seen, x.0 - seen)) { fail Damaged { at: seen } }; ", ""),
+        change("compare", "short runs are not checked", "compare_rows.blood", "if !c.big && !kit.raw.good(g, c, 0, c.size.to_u64()) { return false }", ""),
+        change("compare", "names in a live file are not checked", "compare.blood", "if p.o.schemas != names.schemas || p.told != names.recordings { fail", "if false { fail"),
+        change("compare", "the index block is not checked", "compare.blood", "if h.kind == INDEX && std.hash.crc32c(", "if false && h.kind == INDEX && std.hash.crc32c("),
+        change("compare", "windows lose what is at their end", "compare_rows.blood", "(t < a.to || a.to == std.i64.MAX)", "(t + 1 < a.to || a.to == std.i64.MAX)"),
+        change("compare", "blocks across a cut are only in one window", "compare_rows.blood", "x.1 >= from && (x.0 < to || to == std.i64.MAX)", "x.0 >= from && (x.0 < to || to == std.i64.MAX)"),
+        change("compare", "a clock that is off is still trusted", "compare.blood", "let moved: Vec<bool> = [sums[i][0][c] != sums[i][1][c] for", "let moved: Vec<bool> = [false && sums[i][0][c] != sums[i][1][c] for"),
+        change("compare", "moved values are not matched", "compare.blood", "for h in mut out { h.match_moved() }", ""),
+        change("compare", "a changed value is two rows", "compare_rows.blood", "if x.slot == y.slot && x.loose == y.loose { out.push((x, y))", "if false && x.slot == y.slot && x.loose == y.loose { out.push((x, y))"),
+    ]
+}
+
+/// Order.
+priv fn order() -> Vec<Change> {
+    [
+        change("compare", "order is never looked at", "compare.blood", "if s.in_order(parts, i, all) ||", "if true || s.in_order(parts, i, all) ||"),
+        change("compare", "twins in another order pass", "compare.blood", "if same && twins[0] == twins[1] { return true }", "if same { return true }"),
+        change("compare", "overlapping blocks are passed over", "compare.blood", "if !x.3 || (j > 0 && x.0 <= most) || (j + 1 < all.len() && all[j + 1].0 <= x.1) { out.push(x.2) }", "if !x.3 { out.push(x.2) }"),
+        change("compare", "only the block after counts as overlapping", "compare.blood", "(j > 0 && x.0 <= most) || ", ""),
+        change("compare", "ties go by where they are, not by ID", "compare_rows.blood", "else if x.hi != y.hi { x.hi.cmp(y.hi) } else if x.lo != y.lo { x.lo.cmp(y.lo) }", ""),
+        change("compare", "clears above are left out of the order", "compare.blood", "if clears && t.role == READINGS { s.wipers(i) } else { [] }", "[]"),
+        change("compare", "order counts even when told not to", "compare_rows.blood", "if terms.no_order { now[q].h + c }", "if false && terms.no_order { now[q].h + c }"),
+        change("compare", "what differs has exit code 0", "bench_compare.blood", "else if v.same() { 0 } else { 1 }", "else { 0 }"),
+        change("compare", "a torn end is no reason to doubt", "bench_compare.blood", "if v.in_doubt() || (torn && (v.same() || !sure)) { 2 }", "if v.in_doubt() { 2 }"),
+    ]
+}
+
+/// Pipes.
+priv fn pipes() -> Vec<Change> {
+    [
+        change("pipe", "any input counts as whole", "pipe.blood", "if size == 0 { fail", "if size > 0 { return true }; if size == 0 { fail"),
+        change("pipe", "the spare may be missing", "pipe.blood", "p.front.stop + (spare_len(read_span(fd, size - SPARE_END, SPARE_END)?) ?? 0) == size", "true"),
+        change("pipe", "an unfinished recording passes", "pipe.blood", "if !p.o.clean || p.o.lost_blocks > 0 { return false }", ""),
+        change("pipe", "half an .rrd passes", "pipe.blood", "        at += 16 + n\n    }\n    over\n", "        at += 16 + n\n    }\n    true\n"),
+        change("pipe", "half an MCAP passes", "pipe.blood", "return size >= 16 && read_span(fd, size - 8, 8)? == start[0..8]", "return true"),
+        change("pipe", "the program dies without a word when its reader does", "pipe.blood", "let _ = Mem.on_signal(std.os.SIGPIPE, std.os.SIG_IGN)", ""),
+        change("pipe", "a recording may go to a terminal", "pipe.blood", "if Mem.is_terminal(1) == 1 { fail", "if false { fail"),
+        change("pipe", "waits for input from a terminal", "pipe.blood", "if Mem.is_terminal(0) == 1 { fail", "if false { fail"),
+        change("pipe", "a file that was read from already is used as it is", "pipe.blood", "if at != .Some(0) || size == 0 { return false }", "if size == 0 { return false }"),
+        change("pipe", "the copy of what comes in keeps its name", "pipe.blood", "(try std.os.open(dir, std.os.O_RDWR | std.os.o_directory() | 0x40_0000, 384))", r#"(try std.os.open(std.path.join(dir, "left"), std.os.O_RDWR | std.os.O_CREAT, 384))"#),
+        change("pipe", "the copy goes to /tmp whatever TMPDIR says", "bench_pipe.blood", "slab.take_in(std.sys.temp_dir())?", r#"slab.take_in("/tmp")?"#),
+        change("pipe", "messages go in between the data", "bench_pipe.blood", "if slab.is_out(to) { std.sys.Stdio.eprintln(s) } else {", "if false { std.sys.Stdio.eprintln(s) } else {"),
+        change("pipe", "half a recording is let in", "bench_pipe.blood", "&& !any && !slab.all_came()? {", "&& false && !any && !slab.all_came()? {"),
+        change("pipe", "the front is not checked before it goes out", "copy.blood", "d.came_out(s.with_hole(name, size)?, ready, s.bulk, size)?", ""),
+        change("pipe", "the spare is not sent", "copy.blood", "    std.os.write_all(fd, s.spare)?\n    if out { return size }", "    if out { return size }\n    std.os.write_all(fd, s.spare)?"),
+        change("pipe", "a full disk has no good message", "bench_pipe.blood", "if code != std.os.ENOSPC { for x in a { if slab.is_web(x) { return slab.far_trouble(code) } }; return .None }", "return .None"),
+    ]
+}

@@ -606,7 +606,7 @@ test "check, repair, tidy, front and info on a recording that was cut off and da
         let info: str = "/arm/joint: 156 rows in 13 chunks\n    log Kind.I64 ns\n    sensor Kind.I64 ns\n    angle Kind.F64 rad\n    raw Kind.F32 \n    mode Kind.U8 \n/log: 144 rows in 12 chunks\n    log Kind.I64 ns\n    text Kind.Text \n    blob Kind.Bytes \n"
         assert said(["info", "$path"])? == (0, info)
         let (code, text) = said(["repair", "$path", "$to"])?
-        assert code == 0 && text.starts_with("0 blocks missing, 1 damaged, 25 saved\nlost 12 rows of /arm/joint, but only mode\n25 chunks, ${f.len()} bytes -> ") && text.ends_with(" bytes, 300 rows\n")
+        assert code == 0 && text.starts_with("0 blocks missing, 1 damaged, 25 saved\nlost 12 rows of /arm/joint, but only mode\n$path was never finished, so this only has what was written by then.\n25 chunks, ${f.len()} bytes -> ") && text.ends_with(" bytes, 300 rows\n")
         assert said(["check", "$to"])?.1.starts_with("perfect=true ") && names_at(d.path())?.len() == 2
         // One block after the last index part is damaged too, and there's another one after it.
         let (g, _) = sample(5, 30, false)?

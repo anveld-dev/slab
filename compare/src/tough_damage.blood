@@ -1,0 +1,109 @@
+/// What happens when one byte of a recording goes bad? The same damage to an `.rrd`, read back with Rerun's own reader,
+/// and to our copy of it.
+///
+/// "Unnoticed" means Rerun's reader raised no error. It may still have logged a warning. If it crashes, that counts as
+/// refusing the file. Front to back it's Rerun's Rust decoder, which never looks at the index at the end. Their Python
+/// reader opens that first either way, so it also refuses files where only the index is damaged.
+namespace bench.tough.damage
+
+pub const USAGE: str = "damage SLAB RERUN-NATIVE WORKDIR FILE.rrd TRIES SEED"
+
+/// How many files are tried at the same time.
+priv const AT_ONCE: u64 = 4
+
+pub struct Setup { pub slab: str, pub native: str, pub work: str, pub seed: u64 }
+
+/// Everything Rerun reads from a file: how many chunks, and all their values.
+pub struct Read { pub chunks: u64, pub values: Vec<u8> }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    let s: Setup = Setup { slab: a[1].clone(), native: a[2].clone(), work: a[3].clone(), seed: bench.whole(a[6])? }
+    let tries: u64 = bench.whole(a[5])?
+    bench.folder(s.work)?
+    for how in ["front", "index"] { theirs(s, a[4], how, tries)? }
+    ours(s, a[4], tries)?
+}
+
+/// Reads a file with Rerun's reader, `front` to back or by its `index`. Nothing if it gives an error or crashes.
+pub fn read_by_rerun(s: Setup, path: str, how: str) -> Option<Read> needs { bench.tough.Rough } fails { bench.Wrong } {
+    let to: str = "$path.values"
+    let r: bench.tough.Said = bench.tough.talk([s.native.clone(), "values", path.clone(), to.clone(), how.clone()], [], [])?
+    if !r.good() { bench.tough.gone(to)?; return .None }
+    let n: Vec<u64> = bench.numbers_in(std.sys.decode_utf8_lossy(r.out))
+    if n.is_empty() { fail bench.Wrong { why: "${s.native} should say how many chunks there are" } }
+    let values: Vec<u8> = bench.read(to)?
+    bench.tough.gone(to)?
+    .Some(Read { chunks: n[0], values })
+}
+
+/// What damage did to what Rerun gives back.
+pub fn verdict(got: Option<Read>, good: Read) -> str {
+    let .Some(g) = got else { return "refused the whole file" }
+    if g.values == good.values && g.chunks == good.chunks { "no harm done" } else if g.chunks < good.chunks { "chunks missing, unnoticed" } else { "wrong values, unnoticed" }
+}
+
+priv fn theirs(s: Setup, path: str, how: str, tries: u64) needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    let raw: Vec<u8> = bench.read(path)?
+    let whole: str = "${s.work}/whole.rrd"
+    bench.write(whole, raw)?
+    let .Some(good) = read_by_rerun(s, whole, how)? else { fail bench.Wrong { why: "Rerun can't read $path" } }
+    // Otherwise a difference would say nothing about the damage.
+    for _ in 0..5 {
+        if verdict(read_by_rerun(s, whole, how)?, good) != "no harm done" { fail bench.Wrong { why: "Rerun doesn't read $path the same every time" } }
+    }
+    bench.tough.gone(whole)?
+    let l: Vec<str> = std.tasks.for_n_bounded(tries, AT_ONCE) { t => one_of_theirs(s, raw, good, how, t) }
+    let way: str = if how == "index" { "by its index" } else { "front to back" }
+    bench.say("Rerun, $way: one bad byte, $tries tries: ${counted(l).words()}")
+}
+
+priv fn counted(l: Vec<str>) -> bench.tough.Tally { let t: bench.tough.Tally = bench.tough.Tally.new(); for x in l { t.add(x) }; t }
+
+priv fn one_of_theirs(s: Setup, raw: Vec<u8>, good: Read, how: str, t: u64) -> str needs { bench.tough.Rough } {
+    let p: str = "${s.work}/d${s.seed}_$t.rrd"
+    // The seed is another one for each way, so they don't damage the same places.
+    let r: std.rand.Rng = bench.tough.chance(s.seed + (if how == "index" { 1000 } else { 0 }), t)
+    let b: Vec<u8> = raw.clone()
+    let _ = bench.tough.spoil(mut b, mut r)
+    let said: str = try { bench.write(p, b)?; verdict(read_by_rerun(s, p, how)?, good) } catch { bench.Wrong { why } => { bench.say(why); "COULDN'T BE TRIED" } }
+    bench.tough.sweep([p.clone(), "$p.values"])
+    said
+}
+
+/// What our own check and our own reader made of a file with one bad byte.
+struct Ours { check: str, reading: str }
+
+priv const MISSED: str = "NOT noticed by a full check"
+
+priv fn ours(s: Setup, path: str, tries: u64) -> u8 needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    let mine: str = "${s.work}/d${s.seed}.slab"
+    let _ = bench.run([s.slab.clone(), "import", path.clone(), mine.clone()])?
+    let _ = bench.run([s.slab.clone(), "dump", mine.clone(), "$mine.dump"])?
+    let own: Vec<u8> = bench.read(mine)?
+    let right: Vec<u8> = bench.read("$mine.dump")?
+    let l: Vec<Ours> = std.tasks.for_n_bounded(tries, AT_ONCE) { t => one_of_ours(s, own, right, t) }
+    bench.tough.gone(mine)?
+    bench.tough.gone("$mine.dump")?
+    let checks: bench.tough.Tally = counted([o.check.clone() for o in l])
+    let reads: bench.tough.Tally = counted([o.reading.clone() for o in l])
+    bench.say("Ours: one bad byte, $tries tries: ${checks.words()}; reading: ${reads.words()}")
+    if checks.of("noticed by a full check") == tries { 0 } else { 1 }
+}
+
+priv fn one_of_ours(s: Setup, own: Vec<u8>, right: Vec<u8>, t: u64) -> Ours needs { bench.tough.Rough } {
+    let p: str = "${s.work}/o${s.seed}_$t.slab"
+    let r: std.rand.Rng = bench.tough.chance(s.seed + 2000, t)
+    let b: Vec<u8> = own.clone()
+    let at: u64 = bench.tough.spoil(mut b, mut r)
+    let o: Ours = try { bench.write(p, b)?; look(s, p, right)? } catch { bench.Wrong { why } => { bench.say(why); Ours { check: "COULDN'T BE TRIED", reading: "COULDN'T BE TRIED" } } }
+    if o.check == MISSED { bench.say("NOT NOTICED: byte $at of ${b.len()}") }
+    bench.tough.sweep([p.clone(), "$p.dump"])
+    o
+}
+
+priv fn look(s: Setup, p: str, right: Vec<u8>) -> Ours needs { bench.tough.Rough } fails { bench.Wrong } {
+    let noticed: bool = !bench.ok(bench.ran([s.slab.clone(), "check", p.clone()])?)
+    let d: std.sys.Output = bench.ran([s.slab.clone(), "dump", p.clone(), "$p.dump"])?
+    let reading: str = if !bench.ok(d) { "refused the damaged part" } else if bench.read("$p.dump")? == right { "no harm done" } else { "rows missing" }
+    Ours { check: if noticed { "noticed by a full check" } else { MISSED.clone() }, reading }
+}

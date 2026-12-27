@@ -1,0 +1,204 @@
+/// Bytes, a number at a time, and the two things in a `.slab` or `.rrd` that Blood's own library doesn't have: XXH3 and
+/// LZ4 blocks. None of it comes from Slab, which has its own of both.
+namespace bench.demos
+
+/// Goes through some bytes. Reading past the end is an error, not a crash.
+@derive(Copy)
+pub struct Cursor { priv b: [u8], priv at: u64 }
+
+fn cursor(b: [u8]) -> Cursor { Cursor { b, at: 0 } }
+
+fn cursor_at(b: [u8], at: u64) -> Cursor { Cursor { b, at } }
+
+pub fn Cursor.pos(c: Cursor) -> u64 { c.at }
+
+pub fn Cursor.done(c: Cursor) -> bool { c.at >= c.b.len() }
+
+/// The place of the next `n` bytes, which it goes past.
+fn past(mut c: Cursor, n: u64) -> u64 fails { bench.Wrong } {
+    let at: u64 = c.at
+    if at > c.b.len() || n > c.b.len() - at { fail bench.Wrong { why: "Something ends too early: $n bytes wanted at $at of ${c.b.len()}" } }
+    c.at = at + n
+    at
+}
+
+pub fn Cursor.take(mut c: Cursor, n: u64) -> [u8] fails { bench.Wrong } { let at: u64 = past(mut c, n)?; c.b[at..at + n] }
+
+pub fn Cursor.skip(mut c: Cursor, n: u64) fails { bench.Wrong } { let _ = past(mut c, n)? }
+
+pub fn Cursor.u8(mut c: Cursor) -> u64 fails { bench.Wrong } { let at: u64 = past(mut c, 1)?; c.b[at].to_u64() }
+
+pub fn Cursor.u16(mut c: Cursor) -> u64 fails { bench.Wrong } { let at: u64 = past(mut c, 2)?; std.bytes.load_u16_le(c.b, at).to_u64() }
+
+pub fn Cursor.u32(mut c: Cursor) -> u64 fails { bench.Wrong } { let at: u64 = past(mut c, 4)?; std.bytes.load_u32_le(c.b, at).to_u64() }
+
+pub fn Cursor.u64(mut c: Cursor) -> u64 fails { bench.Wrong } { let at: u64 = past(mut c, 8)?; std.bytes.load_u64_le(c.b, at) }
+
+/// A number in as few bytes as it needs, 7 bits in each.
+pub fn Cursor.var(mut c: Cursor) -> u64 fails { bench.Wrong } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let x: u64 = c.u8()?
+        v |= (x & 127) << shift
+        if x < 128 { return v }
+        shift += 7
+    }
+    fail bench.Wrong { why: "A number at ${c.at} doesn't end" }
+}
+
+pub fn Cursor.vars(mut c: Cursor, n: u64) -> Vec<u64> fails { bench.Wrong } {
+    let out: Vec<u64> = []
+    for _ in 0..n { out.push(c.var()?) }
+    out
+}
+
+/// Text with its length before it, as four bytes.
+pub fn Cursor.text(mut c: Cursor) -> str fails { bench.Wrong } { let n: u64 = c.u32()?; utf8(c.take(n)?)? }
+
+fn utf8(b: [u8]) -> str fails { bench.Wrong } { std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail bench.Wrong { why: "Something that should be text isn't" } } }
+
+/// Stops with the reason if something isn't so.
+fn sure(ok: bool, why: str) fails { bench.Wrong } { if !ok { fail bench.Wrong { why: why.clone() } } }
+
+/// Some of a file, or an error if it isn't that long.
+fn part(b: [u8], from: u64, to: u64) -> [u8] fails { bench.Wrong } {
+    if from > to || to > b.len() { fail bench.Wrong { why: "Something should be at $from to $to, but there are only ${b.len()} bytes" } }
+    b[from..to]
+}
+
+/// Even numbers are 0, 1, 2 and so on, and odd ones are -1, -2, -3.
+fn zag(z: u64) -> i64 { (z >> 1).to_i64() ^ (0 - (z & 1).to_i64()) }
+
+fn unzstd(b: [u8]) -> Vec<u8> fails { bench.Wrong } { std.compress.zstd.decompress(b, 1 << 30) catch { _ => fail bench.Wrong { why: "The Zstd in it is damaged" } } }
+
+// ---- XXH3 ----
+
+const P32_1: u64 = 0x9E3779B1
+const P32_2: u64 = 0x85EBCA77
+const P32_3: u64 = 0xC2B2AE3D
+const P64_1: u64 = 0x9E3779B185EBCA87
+const P64_2: u64 = 0xC2B2AE3D27D4EB4F
+const P64_3: u64 = 0x165667B19E3779F9
+const P64_4: u64 = 0x85EBCA77C2B2AE63
+const P64_5: u64 = 0x27D4EB2F165667C5
+const STRIPE: u64 = 64
+/// How many stripes there are before the sums get scrambled.
+const STRIPES: u64 = 16
+
+/// XXH3's own secret, from its specification.
+const SECRET: [u8; 192] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c, 0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21, 0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3, 0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d, 0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb, 0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce, 0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+]
+
+/// XXH3 with 64 bits and no seed, for more than 240 bytes. Shorter input has rules of its own, which nothing here needs.
+@overflow(wrap)
+fn xxh3(b: [u8]) -> u64 {
+    assert b.len() > 240
+    let acc: [u64; 8] = [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1]
+    let stripes: u64 = (b.len() - 1) / STRIPE
+    for s in 0..stripes {
+        gather(mut acc, b, s * STRIPE, s % STRIPES * 8)
+        if s % STRIPES == STRIPES - 1 { scramble(mut acc) }
+    }
+    // The last one ends where the input does, so it can overlap the one before.
+    gather(mut acc, b, b.len() - STRIPE, 192 - STRIPE - 7)
+    let h: u64 = b.len() * P64_1
+    for i in 0..4u64 {
+        let at: u64 = 11 + i * 16
+        h += folded(acc[2 * i] ^ std.bytes.load_u64_le(SECRET, at), acc[2 * i + 1] ^ std.bytes.load_u64_le(SECRET, at + 8))
+    }
+    h ^= h >> 37
+    h *= 0x165667919E3779F9
+    h ^ (h >> 32)
+}
+
+/// Adds 64 bytes to the sums.
+@overflow(wrap)
+fn gather(mut acc: [u64; 8], b: [u8], at: u64, secret: u64) {
+    for i in 0..8u64 {
+        let x: u64 = std.bytes.load_u64_le(b, at + i * 8)
+        let k: u64 = x ^ std.bytes.load_u64_le(SECRET, secret + i * 8)
+        acc[i ^ 1] += x
+        acc[i] += (k & 0xffffffff) * (k >> 32)
+    }
+}
+
+@overflow(wrap)
+fn scramble(mut acc: [u64; 8]) { for i in 0..8u64 { acc[i] = (acc[i] ^ (acc[i] >> 47) ^ std.bytes.load_u64_le(SECRET, 128 + i * 8)) * P32_1 } }
+
+/// All 128 bits of a product, with one half laid over the other.
+@overflow(wrap)
+fn folded(a: u64, b: u64) -> u64 { (a * b) ^ std.u64.mul_hi(a, b) }
+
+/// The checksum of a piece of a column.
+fn digest(b: [u8]) -> u64 { if b.len() > 240 { xxh3(b) } else { std.hash.xxh64(b, 0) } }
+
+// ---- LZ4 ----
+
+/// One step of an LZ4 block: `lits` bytes as they are, which start at `from`, then `copy` bytes again from `back` ago.
+/// `head` is how many bytes of the block only describe this. The last step has nothing to copy.
+@derive(Copy)
+struct Step { from: u64, lits: u64, copy: u64, back: u64, head: u64 }
+
+/// A length that goes on for as long as its bytes are 255.
+fn longer(mut c: Cursor, short: u64) -> u64 fails { bench.Wrong } {
+    let n: u64 = short
+    if short == 15 {
+        let x: u64 = 255
+        while x == 255 { x = c.u8()?; n += x }
+    }
+    n
+}
+
+fn step(mut c: Cursor) -> Step fails { bench.Wrong } {
+    let start: u64 = c.pos()
+    let token: u64 = c.u8()?
+    let lits: u64 = longer(mut c, token >> 4)?
+    let head: u64 = c.pos() - start
+    let from: u64 = c.pos()
+    c.skip(lits)?
+    if c.done() { return Step { from, lits, copy: 0, back: 0, head } }
+    let then: u64 = c.pos()
+    let back: u64 = c.u16()?
+    let copy: u64 = longer(mut c, token & 15)? + 4
+    Step { from, lits, copy, back, head: head + c.pos() - then }
+}
+
+/// Unpacks a block that has to come to exactly `n` bytes.
+fn unlz4(z: [u8], n: u64) -> Vec<u8> fails { bench.Wrong } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    let c: Cursor = cursor(z)
+    let o: u64 = 0
+    while !c.done() {
+        let s: Step = step(mut c)?
+        if s.lits + s.copy > n - o || (s.copy > 0 && (s.back == 0 || s.back > o + s.lits)) { fail bench.Wrong { why: "The LZ4 in it is damaged" } }
+        out.copy_from_slice(o, z, s.from, s.lits)
+        o += s.lits
+        if s.back >= s.copy { out.copy_within(o, o - s.back, s.copy) } else { for i in o..o + s.copy { out[i] = out[i - s.back] } }
+        o += s.copy
+    }
+    sure(o == n, "The LZ4 in it is the wrong size")?
+    out
+}
+
+/// What every unpacked byte cost: how many bytes of the block are only there for it. A byte that's stored as it is costs
+/// one. What describes a step is shared by the bytes it copies, or by the stored ones if it's the last.
+fn costs(z: [u8], n: u64) -> Vec<f64> fails { bench.Wrong } {
+    let out: Vec<f64> = []
+    let c: Cursor = cursor(z)
+    while !c.done() {
+        let s: Step = step(mut c)?
+        let last: bool = s.copy == 0
+        let each: f64 = s.head.to_f64() / std.num.max(1, if last { s.lits } else { s.copy }).to_f64()
+        for _ in 0..s.lits { out.push(if last { 1.0 + each } else { 1.0 }) }
+        for _ in 0..s.copy { out.push(each) }
+    }
+    sure(out.len() == n, "The LZ4 in it is the wrong size")?
+    out
+}

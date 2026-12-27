@@ -1,0 +1,34 @@
+/// Puts the recordings in memory while something is timed, so no disk gets in the way.
+namespace bench.memory
+
+const PLACE: str = "/dev/shm/slab-bench"
+
+/// Copies `files` out of `from`, calls `each` with the folder that has the copies, and removes them again.
+pub fn with(from: str, files: Vec<str>, each: |str| -> () fails E) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bench.Wrong, E } {
+    for f in files {
+        if !bench.there("$from/$f") { fail bench.Wrong { why: "$from/$f isn't there. `bench fetch` and `bench prepare` make the recordings." } }
+    }
+    claim()?
+    defer { let _ = try bench.run(["rm", "-rf", PLACE]) }
+    let all: u64 = 0
+    for f in files {
+        bench.folder(std.path.parent("$PLACE/$f") ?? PLACE)?
+        all += bench.size("$from/$f")?
+        bench.run(["cp", "-L", "$from/$f", "$PLACE/$f"])?
+    }
+    bench.say("${files.len()} files, ${bench.count(all / 1000000)} MB, are in memory now.")
+    each(PLACE)?
+}
+
+/// Only one run at a time. What a run that was stopped left behind goes away.
+fn claim() needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let mark: str = "$PLACE/pid"
+    if bench.there(mark) {
+        let pid: u64 = bench.whole(bench.text(mark)?)?
+        if bench.there("/proc/$pid") { fail bench.Wrong { why: "Another run is going on, as program $pid. Two at once would slow each other down." } }
+        bench.run(["rm", "-rf", PLACE])?
+    }
+    bench.folder(PLACE)?
+    let own: str = bench.text("/proc/self/stat")?
+    bench.write(mark, std.bytes.of_str(own.split(" ")[0]))?
+}

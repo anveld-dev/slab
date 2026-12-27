@@ -1,0 +1,77 @@
+/// What there is to ask about in a recording, as Rerun's own code finds it.
+namespace bench.answers
+
+pub struct Clock { name: str, times: Vec<i64> }
+
+/// `still` if some of it was logged without any clock.
+pub struct Field { path: str, name: str, still: bool }
+
+pub struct Recording { app: str, name: str, clocks: Vec<Clock>, fields: Vec<Field> }
+
+/// Asks `rerun-native fields`. Several files are parts of one recording.
+pub fn recording(native: str, files: [str]) -> Recording needs { std.sys.Process } fails { bench.Wrong } {
+    let argv: Vec<str> = [native.clone(), "fields"]
+    for f in files { argv.push(f.clone()) }
+    read_fields(bench.run(argv)?.stdout)?
+}
+
+pub fn read_fields(said: str) -> Recording fails { bench.Wrong } {
+    let r: Recording = Recording { app: "", name: "", clocks: [], fields: [] }
+    for line in said.lines() {
+        let l: Vec<str> = line.split("\t")
+        match l[0] {
+            "recording" => { r.app = l[1].clone(); r.name = l[2].clone() },
+            "clock" => { r.clocks.push(Clock { name: l[1].clone(), times: [moment(t)? for t in l[2..l.len()]] }) },
+            "field" => { r.fields.push(Field { path: l[1].clone(), name: l[2].clone(), still: l.len() > 3 }) },
+            _ => { fail bench.Wrong { why: "Can't read what there is to ask: ${bench.tail(line, 80)}" } },
+        }
+    }
+    r
+}
+
+priv fn moment(s: str) -> i64 fails { bench.Wrong } { std.num.parse_i64(s) catch { _ => fail bench.Wrong { why: "\"$s\" should be a time" } } }
+
+/// Turns each file into one of Slab's in the folder, and says where they are.
+pub fn imported(slab: str, folder: str, files: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    bench.folder(folder)?
+    let out: Vec<str> = []
+    for i in 0..files.len() {
+        let to: str = "$folder/${bench.stem(files[i])}.$i.slab"
+        let _ = bench.run([slab.clone(), "import", files[i].clone(), to.clone()])?
+        out.push(to)
+    }
+    out
+}
+
+/// A program, what to do, two files, and the parts of a recording.
+pub fn asking(program: str, what: str, from: str, to: str, files: [str]) -> Vec<str> {
+    let argv: Vec<str> = [program.clone(), what.clone(), from.clone(), to.clone()]
+    for f in files { argv.push(f.clone()) }
+    argv
+}
+
+/// Writes a file that only has to last until the next program reads it, so it doesn't wait for the disk.
+pub fn jot(path: str, b: [u8]) needs { std.sys.Fs } fails { bench.Wrong } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, .Truncate)?
+        let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, b)
+        std.sys.Fs.close(move fd)?
+        done?
+    } catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't write $path: $kind" } }
+}
+
+/// How many programs run at the same time.
+const TOGETHER: u64 = 6
+
+/// Runs programs that don't depend on each other, a few at a time. Gives back what each wrote to standard error.
+pub fn run_all(all: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Process, std.tasks.Tasks } fails { bench.Wrong } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let some: Vec<Vec<str>> = all.slice(i, std.num.min(i + TOGETHER, all.len()))
+        let done: Vec<Result<std.sys.Output, bench.Wrong>> = std.tasks.par_map(some.view_of(), { argv: Vec<str> => try bench.run(argv) })
+        for r in move done { match move r { .Ok(o) => out.push(o.stderr), .Err(e) => { fail e } } }
+        i += TOGETHER
+    }
+    out
+}

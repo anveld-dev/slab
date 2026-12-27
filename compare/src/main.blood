@@ -1,0 +1,117 @@
+/// The `bench` program.
+namespace bench
+
+/// What each command is for, as `bench` prints it.
+const USAGE: str = """
+bench times Slab against Rerun (.rrd) and MCAP, makes the numbers and demos on the page, and checks that Slab is right.
+Run it in Slab's own folder. Everything it makes goes in compare/out, or in the folder after --home.
+
+The page, in this order. `bench all` does all but the last:
+  build [PROGRAM...]          Slab, and Rerun's and MCAP's own Rust and C++ code, always the same versions
+  fetch [NAME...]             downloads the recordings and videos
+  prepare [NAME...]           turns them into .slab, .rrd and MCAP files, and picks what to ask them
+  run [log|video|tables|files]... [--rounds N] [--only NAME]... [--more] [--busy]
+                              times everything in turns. --more adds rounds to the ones that are there
+  report                      puts the rounds together, says who won, and makes results.json
+  demos                       makes demo.json and columns.json: what's in the files, and what breaking them does
+  page                        checks every number on the page with the new files, in Chrome
+  publish                     the same check, and then puts the new files in site/data
+
+For a change to Slab. --against new=PATH adds another build of it:
+  race FILE.rrd PATH FIELD CLOCK [--rounds N]     size and reading, for any recording
+  record [LOG.bin...] [--rounds N] [--repeats N] [--against LABEL=SLAB]...
+  encode [NAME...] [--rounds N] [--against LABEL=SLAB]...
+  speed compare|pipes FILE.rrd [LATE.rrd] [--rounds N]
+
+Is it right? Nothing of Slab's own judges the answers:
+  check                       says which checks there are
+  check all | NAME            runs them on the prepared recordings
+  check NAME ...              the same with your own files
+  make NAME ...               makes a file for a check or a test
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { command(std.os.args())? } catch { Wrong { why } => { std.sys.Stdio.eprintln(why); 1 } }
+    }
+}
+
+fn command(args: Vec<str>) -> u8 needs { World } fails { Wrong } {
+    let h: Home = Home { root: "compare/out" }
+    let a: Vec<str> = args.clone()
+    if a.len() >= 2 && a[0] == "--home" { h.root = a[1].clone(); a = a.slice(2, a.len()) }
+    if a.is_empty() { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let rest: Vec<str> = a.slice(1, a.len())
+    match a[0].clone() {
+        "help" | "--help" | "-h" => { say(USAGE); 0 },
+        "all" => all(h, rest)?,
+        "build" => bench.build.command(h, rest)?,
+        "run" => bench.run.command(h, rest)?,
+        "report" => bench.summary.command(h, rest)?,
+        "page" => bench.page.command(h, rest)?,
+        "publish" => publish(h)?,
+        "race" => bench.race.command(h, rest)?,
+        "record" => bench.record.command(h, rest)?,
+        "encode" => bench.encode.command(h, rest)?,
+        "speed" => bench.speed.command(h, rest)?,
+        "check" => check(h, rest)?,
+        _ => others(h, a)?,
+    }
+}
+
+/// Everything the page needs, from nothing. `rest` goes to `run`.
+fn all(h: Home, rest: Vec<str>) -> u8 needs { World } fails { Wrong } {
+    for step in ["build", "fetch", "prepare", "run", "report", "demos", "page"] {
+        say("\n== bench $step")
+        let argv: Vec<str> = ["--home", h.root.clone(), "$step"]
+        if step == "run" { for x in rest { argv.push(x.clone()) } }
+        let code: u8 = command(argv)?
+        if code != 0 { std.sys.Stdio.eprintln("Stopped: `bench $step` found something wrong."); return code }
+    }
+    say("\nDone. `bench publish` puts it on the page.")
+    0
+}
+
+/// Puts the new files in the site, if every number on the page is right with them.
+fn publish(h: Home) -> u8 needs { World } fails { Wrong } {
+    let files: Vec<str> = bench.page.made(h)
+    if files.len() != 3 { fail Wrong { why: "Only ${files.len()} of the page's 3 files are in ${h.site()}. `bench report` and `bench demos` make them." } }
+    let code: u8 = bench.page.check(bench.page.preview(h)?, h.measured()?)?
+    if code != 0 { return code }
+    for name in files { run(["cp", "${h.site()}/$name", "site/data/$name"])? }
+    say("site/data has the new ${text_list(files)}.")
+    0
+}
+
+fn text_list(l: Vec<str>) -> str { std.text.join(l, ", ") }
+
+/// Puts in the programs and folders that these commands start with.
+fn filled(h: Home, a: Vec<str>) -> Vec<str> needs { World } fails { Wrong } {
+    let more: u64 = a.len() - 1
+    match a[0].clone() {
+        "fetch" => joined([a[0].clone(), h.data()], a, 1),
+        "prepare" => joined([a[0].clone(), h.need("slab")?, h.need("rerun-native")?, h.need("rerun")?, h.data()], a, 1),
+        "demos" if more == 0 => [a[0].clone(), h.need("slab")?, h.need("rerun-native")?, h.need("rerun")?, h.need("mcap-read")?, h.data(), "${h.work()}/demos", h.site()],
+        "make" if more > 0 && (a[1] == "awkward" || a[1] == "clips") => joined(["make-${a[1]}", h.need("rerun-native")?], a, 2),
+        "make" if more > 0 => joined([a[0].clone(), a[1].clone(), h.need("rerun-native")?], a, 2),
+        _ => a.clone(),
+    }
+}
+
+/// `first`, and then what's in `a` from `from` on.
+fn joined(first: Vec<str>, a: Vec<str>, from: u64) -> Vec<str> { let out: Vec<str> = first.clone(); for x in a.slice(from, a.len()) { out.push(x.clone()) }; out }
+
+/// The commands of the other files. Each says nothing if it isn't one of its own.
+fn others(h: Home, a: Vec<str>) -> u8 needs { World } fails { Wrong } {
+    let b: Vec<str> = filled(h, a)?
+    if bench.data.command(b)? is .Some(code) { return code }
+    if bench.demos.command(b)? is .Some(code) { return code }
+    if b[0].starts_with("make-") { return bench.checks.run(b)? }
+    std.sys.Stdio.eprintln("There's no ${std.text.join(a, " ")}.\n$USAGE")
+    2
+}
+
+fn check(h: Home, a: Vec<str>) -> u8 needs { World } fails { Wrong } {
+    if bench.checks.command(h, a)? is .Some(code) { return code }
+    bench.checks.run(a)?
+}

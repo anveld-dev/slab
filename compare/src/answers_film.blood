@@ -1,0 +1,37 @@
+/// Files `ffmpeg` can decode, made from the frames of a clip.
+namespace bench.answers.film
+
+const H264: u64 = 0x6176_6331
+
+const H265: u64 = 0x6865_7631
+
+const VP8: u64 = 0x7670_3038
+
+const VP9: u64 = 0x7670_3039
+
+/// H.264 and H.265 frames are a stream as they are. The others go in an IVF file, which says how long each is.
+pub fn file(codec: u64, frames: Vec<[u8]>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if codec == H264 || codec == H265 { for f in frames { out.push_bytes(f) }; return out }
+    out.push_bytes(std.bytes.of_str("DKIF"))
+    out.push_u32_le(32 << 16)
+    out.push_bytes(std.bytes.of_str(if codec == VP8 { "VP80" } else if codec == VP9 { "VP90" } else { "AV01" }))
+    // The size of the picture, which the frames say too, and then frames per second as a fraction.
+    for x in [(1080u32 << 16) | 1920, 30, 1, frames.len().to_u32(), 0] { out.push_u32_le(x) }
+    for i in 0..frames.len() { out.push_u32_le(frames[i].len().to_u32()); out.push_u64_le(i); out.push_bytes(frames[i]) }
+    out
+}
+
+/// Decodes a file, and says something about every picture. `showinfo` sees them as they come out of the decoder. What
+/// `ffmpeg` writes to a file isn't that: it fits every picture to the size and colours of the first one.
+pub fn decode(codec: u64, path: str) -> Vec<str> {
+    let kind: str = if codec == H264 { "h264" } else if codec == H265 { "hevc" } else { "ivf" }
+    ["ffmpeg", "-hide_banner", "-threads", "1", "-f", kind, "-i", path.clone(), "-vf", "showinfo", "-f", "null", "-"]
+}
+
+/// The size, the checksums and the brightness of the last picture.
+pub fn last_picture(said: str) -> Option<str> {
+    let last: Option<str> = .None
+    for l in said.lines() { if l.contains(" plane_checksum:") { if bench.between(l, " fmt:", "\n") is .Some(x) { last = .Some(x.trim().clone()) } } }
+    last
+}
