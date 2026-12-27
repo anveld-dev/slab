@@ -1,141 +1,297 @@
-# Slab: a better `.rrd`
+<div align="center">
 
-_A prototype in [Blood](https://blood-lang.org): about 29,900 lines, plus 11,000 of tests. The format can still change at any time, so don't keep anything important in it. Rerun figures are for version 0.47.0._
+<h1>
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png">
+    <img src="assets/banner.gif" width="960" alt="Slab">
+  </picture>
+</h1>
 
-**Slab** is a recording format for robots, made for Autopsy, which shows and checks recordings. Its files end in `.slab`, and the program that works with them is `slab`. Older notes call them `aufmt` and `.aut`. Files made before the new name can't be opened any more, so import those again.
+**A recording format for robots.**
 
-**The goal:** store everything `.rrd` can, answer the same questions, then beat it on size, speed and safety.
+Read one sensor without unpacking the rest of the recording.<br>
+Smaller and faster to read than Rerun's `.rrd`. Written in [Blood](https://blood-lang.org).
 
-**Where we are:** it holds everything in seven real `.rrd` files, value for value, and [gives the same answers](compare/README.md#same-data-same-answers) as Rerun's own query engine. It beats `.rrd` in 86 of our 89 newest comparisons and draws the other 3. Recordings can also go back out as `.rrd`, MCAP and Parquet.
+[Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#not-there-yet) · [Library](#use-it-as-a-library)
 
-**Where we fall short:**
+[![bandage](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml/badge.svg)](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml)
+![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
+[![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
 
-- **Private cloud storage.** Public files and signed links work over HTTPS. We can't log in with S3 keys, and [nobody has audited our TLS](tool/README.md#from-cloud-storage).
-- **Parquet was quicker** at one field, one value and video when we last timed it, on 24 December 2026.
-- **Tools.** Rerun has a viewer, SQL and libraries for other languages. We have [none of those yet](#still-missing).
+<br>
 
-## At a glance
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.svg">
+  <img src="assets/demo-light.svg" alt="slab in a terminal. It imports a 4.1 MB drone flight from .rrd as 1.5 MB, takes out one gyroscope field, cuts the flight in three, joins it again, and confirms that the result is the same.">
+</picture>
 
-| | `.rrd` | MCAP, Zstd | Slab |
-|---|---|---|---|
-| Size of all 7 recordings | 356 MB | 331 MB | **326 MB** |
-| One field, all 7 | 26.8 ms | 103 ms | **3.1 ms** |
-| Everything, all 7 | 147 ms | 190 ms | **83 ms** |
-| One value at a moment, typical | 125 µs | 178 µs | **10 µs** |
-| Video jump, typical | 311 µs | 251 µs | **123 µs** |
-| 21 tables | 5,250 ms | 566 ms | **104 ms** |
-| Recording row by row, rows a second | 0.57M | 1.73M | **3.58M** |
-| Recording in batches, rows a second | 2.13M | 2.77M | **12.4M** |
+</div>
 
-Lower is better, except for rows a second. The first four rows and the tables are over 7 recordings, and the jumps over 7 videos: totals for whole files, fields and tables, averages for the rest. `.rrd` gets the better of the original file and the one `rerun rrd optimize` makes. When recording, everyone hands their rows to the OS. Uncompressed MCAP is quicker at some of this, but its files are 1.2 to 8.5 times the size of Slab's.
+The 4.1 MB drone log above takes 1.5 MB right after import. Keep just one gyroscope axis
+and it's 131.2 KB. Split the full log in three and join it again, and `slab compare`
+confirms that all 101,164 rows match.
 
-These are the page's numbers, from 26 December 2026: [all of them](site/data/results.json), and [how we measured](site/bench/README.md#how-we-measured).
+> [!WARNING]
+> Slab is a prototype. The format can still change. Keep the original recording.
 
-## What it stores
+## Quickstart
 
-The data model is Rerun's:
+Build from source on Linux. You need [Blood](https://blood-lang.org) 0.0.23, Clang 16+ and lld
+(`sudo apt install clang lld` on Ubuntu).
 
-- **Chunks:** a run of rows for one path, with columns for its fields
-- **Several clocks per row**, or none, for data that's true the whole time
-- **Row IDs**, so ties have a clear winner
-- **Nested values:** lists, fixed-size vectors, structs and unions, up to 16 deep
-- **Video**, with its keyframes marked
-- **Several recordings per file**, plus saved screen layouts
-- **Rerun's own names** for each field, such as its type and what it's part of
+```sh
+git clone https://github.com/anveld-dev/slab.git && cd slab
+blood pkg fetch                                # once, for Blood's own `tls`
+blood build slab.tool.main --release -o slab   # writes ./slab
+```
 
-On top of that, it has **messages** (ROS 2, ROS 1 and Protobuf, as fields and still byte for byte).
+Try a recording from Rerun 0.24 or newer. Migrate [older files](tool/README.md#in-and-out) first.
 
-What we do differently on disk:
+```sh
+./slab import run.rrd run.slab     # or mcap-import, for an MCAP
+./slab info run.slab               # what's in it
+./slab check run.slab              # verify every byte
+./slab export run.slab back.rrd    # and back to Rerun
+```
 
-| | `.rrd` | Ours |
-|---|---|---|
-| Layout | An Arrow table per chunk | Each column on its own, so one field can be read alone |
-| Compression | LZ4 for the whole chunk, if it saves 10% | The best of several number encodings per column, plus LZ4 or Zstd |
-| Checksums | Index only | Every part, down to 16 KB pieces |
-| Index | At the end, if the file closed properly | Saved in parts while recording. A finished file has one for each channel at the front, so a question only reads the ones it needs, and a spare at the end. |
-| Smallest and largest values | Clocks only | Every number column |
+## Benchmarks
 
-## Getting data in and out
+We saved seven recordings in all three formats and checked every value. Reads used one thread
+with the files already in memory. Slab sizes are after `slab tidy`.
 
-| | In | Out |
-|---|---|---|
-| **`.rrd`** | Every value the same, in all 7 files. Rerun 0.24 or newer. | Every value the same again. `rerun rrd verify` passes. |
-| **MCAP** | Faster than Rerun's converter, with less memory | Every message, attachment and note comes back unchanged. Everything else goes in as JSON, and our import turns it back. |
-| **Parquet** | — | One file for each path. Arrow's C++ library and the `parquet` crate read every value right. |
+| | `.rrd` | MCAP (Zstd) | Slab |
+| --- | ---: | ---: | ---: |
+| Total size, 7 recordings | 356 MB | 331 MB | **326 MB** |
+| Read one field per recording, total | 26.8 ms | 103 ms | **3.1 ms** |
+| Read all 7 recordings, total | 147 ms | 190 ms | **83 ms** |
+| Look up a value, 7-recording average | 125 µs | 178 µs | **10 µs** |
+| Jump to a frame, 7-video average | 311 µs | 251 µs | **123 µs** |
+| Build 21 tables, total | 5,250 ms | 566 ms | **104 ms** |
+| Record row by row, rows/s | 0.57M | 1.73M | **3.58M** |
+| Record in batches, rows/s | 2.13M | 2.77M | **12.4M** |
 
-[What gets lost on the way, how much memory it takes, and what's refused](tool/README.md#in-and-out).
+**Tables.** Rerun builds a finished Arrow table. Slab and MCAP
+return values and row numbers. In an earlier test, building the full tables doubled Slab's time.
 
-## Tools
+Across 89 tests, Slab won 86 and tied 3 against `.rrd`. Against MCAP with Zstd, it won 77,
+tied 5 and lost 7.
 
-- **`split`, `filter`, `combine` and `compare`** work on recordings without unpacking more than they need. [Timings against Rerun's](tool/README.md#the-four-tools).
-- **Commands can be chained,** with `-` for [standard input or output](tool/README.md#pipes).
-- **[Unfinished recordings](tool/README.md#unfinished-recordings),** such as after a crash, work everywhere a finished one does.
-- **`info`, `ask`, `table` and `clips`** take an [`https://` address](tool/README.md#from-cloud-storage) too, and only download the parts they need.
+- **File size.** The three recordings without images took 2.8 to 3.9 times as much space
+  in `.rrd` as in Slab. The two dominated by H.264 video or JPEGs shrank by just 3 to 4%.
+- **Where MCAP wins.** Slab files were 5% larger for the humanoid and 13% larger for the simulated
+  arm. MCAP used less memory and took less time per call to log a single row. Uncompressed
+  MCAP often read faster, at 1.2 to 8.5 times the size of Slab.
 
-## Damage and crashes
+[Charts by recording](https://anveld-dev.github.io/slab/#benchmarks) · [Raw results](site/data/results.json) · [Run the benchmarks](site/bench/README.md)
 
-**Slab has never returned a wrong value** from a damaged file in any of our tests, and a full check noticed every flipped bit. Reading a damaged `.rrd` often gives wrong values without an error. Kills and simulated power cuts lost nothing that had been reported as saved. [What we tried](compare/README.md#damage-and-crashes).
+<details>
+<summary>How we measured and what's unfair</summary>
 
-## Still missing
+- We ran the tests on 26 December 2026 on a Ryzen 9 5900XT with Rerun 0.47.0.
+  Other jobs were running. We report each format's best of at least seven rounds.
+  A timing win must also hold in the middle round. Times within 10% count as ties.
+- We took the better `.rrd` result before or after `rerun rrd optimize`. Video jumps use
+  only the optimized file. For the two-arm video, MCAP uses its own clock.
+- Each lookup or jump time is the average of seven medians, each over 1,000 queries.
+  For whole files, MCAP stops at messages. Slab and Rerun also unpack the fields.
+- We recorded the drone log five times, one row at a time or in batches of 1,000.
+  The rates measure rows handed to the operating system.
+- We built Slab and picked the tests. [More on the trade-offs](site/bench/README.md#how-we-measured).
 
-Compared with `.rrd` and Rerun's tools:
+</details>
 
-- **Logging in to cloud storage** with keys. Signed links work.
-- **A viewer**
-- **Libraries for Python, C++ and Rust**, and SQL
-- **Watching a recording from another program**
-- **Tables and "latest value" on live data.** Those only work on files so far.
-- **Adding a channel while recording**
-- **Video stored as a file** (`AssetVideo`), and references to its frames. The data is kept, but we don't look inside.
-- **Several rows for one moment in a table.** Rerun has this in its source, but not in its Python library.
-- **Upgrading old screen layouts** to Rerun's newest version
+## How it works
 
-**JSON messages** are kept whole, so their fields can't be searched. If two files have clocks with the same name but different units, we mix them without a warning.
+Slab keeps Rerun's paths, fields, clocks and row IDs. A row can have a timestamp on several
+clocks, or none if it applies to the whole recording.
 
-**A block is always read whole,** so the biggest one decides how much memory a job needs. Opening an unfinished recording over the web takes a request for each part of its index, about 130 for 2 GB.
+| | `.rrd` | Slab |
+| --- | --- | --- |
+| **Layout** | A chunk's fields are packed together | Each field has its own column. Read a joint angle without unpacking camera images |
+| **Compression** | LZ4 for the whole chunk, if it saves enough | The best of several number encodings for each column, then LZ4, Zstd or neither |
+| **Checksums** | Index only | Everything, down to 16 KB pieces |
+| **Index** | At the end, once the file is closed | Saved in parts while recording. `slab tidy` puts it at the front and leaves a spare at the end |
+| **Smallest and largest values** | Clocks only | Every number column |
 
-**Not tested:** real power cuts, recordings that last hours, slower disks, and any computer besides this one.
+A file can hold several recordings, saved screen layouts, nested values up to 16 levels deep
+and video with keyframes marked. Slab stores ROS 1, ROS 2 and Protobuf messages as fields
+and can reproduce the original bytes.
 
-## What's where
+### Same answers as Rerun
 
-| Folder | What's in it |
-|---|---|
-| `src/` | The library, `slab`, with its tests. Autopsy builds on this |
-| `tool/` | The `slab` program, and [what it does](tool/README.md) |
-| `compare/` | [`bench`](compare/README.md), which checks Slab against Rerun, MCAP and Parquet, times them, and makes the page's numbers |
-| `site/` | [The page](site/README.md) that explains Slab next to `.rrd` and MCAP, with the newest timings |
+Slab preserved every stored value in the seven `.rrd` files. We compared 165,253 single-field
+queries and 215 random tables with Rerun's query engine. [Every answer matched](compare/README.md#same-data-same-answers).
+Rerun upgrades old screen layouts when it reads them. Slab keeps them as recorded.
 
-To build on it, add this to a `package.blood` and run `blood pkg lock`, which pins the newest commit:
+### Damaged files
+
+We took one recording in both formats and [flipped one bit at a time](https://anveld-dev.github.io/slab/#flip) every 750 bytes.
+The `.rrd` reader returned a wrong value without an error
+about three times in four. Slab never did in these tests.
+
+| Full check | Flips detected |
+| --- | ---: |
+| `rerun rrd verify` | 28 of 1,997 |
+| `slab check` | 1,285 of 1,285 |
+
+We also [killed the recorder 24 times and simulated 126 power cuts](compare/README.md#damage-and-crashes).
+Slab kept everything it had reported as saved. You can open an [unfinished recording](tool/README.md#unfinished-recordings)
+without repairing it first.
+
+## Commands
+
+Put `slab` on your `PATH` for these examples, or use `./slab` as above.
+
+### In and out
+
+| Format | Import | Export |
+| --- | --- | --- |
+| Rerun `.rrd` | `slab import` | `slab export` to open the recording in Rerun's viewer |
+| MCAP | `slab mcap-import` | `slab mcap-export` preserves messages, attachments and notes. Other data goes in as JSON |
+| Parquet | Not supported | `slab parquet` writes one file per path |
+
+Use `slab info` to see what's in a file and `slab check` to check every byte.
+Exports replace the old file only when the new one is complete.
+[What each format loses and which files Slab refuses](tool/README.md#in-and-out).
+
+### Cut, join and compare
+
+```sh
+slab split run.slab -o parts --every 10s             # or --parts 4, or --at 2m30s
+slab filter run.slab -o arm.slab --keep /right/arm   # by path, field, clock or time
+slab combine parts/*.slab -o whole.slab              # what's in more than one goes in once
+slab compare run.slab whole.slab                     # exits with 0 if they hold the same data
+```
+
+Each part starts with the last known values and includes video from the last keyframe.
+`combine` accounts for the overlap. `compare` exits with 0 for equal data, 1 for differences
+and 2 for an error. Use `--help` on any of [these four commands](tool/README.md#the-four-tools).
+
+### Pipes and cloud storage
+
+Use `-` for [standard input or output](tool/README.md#pipes).
+
+```sh
+slab import - - < run.rrd | slab filter - --keep /camera -o camera.slab
+```
+
+`info`, `ask`, `table` and `clips` fetch only the parts they need over HTTPS. Signed links work,
+but [Blood's TLS hasn't been audited](tool/README.md#from-cloud-storage). Don't use it for secrets.
+
+```sh
+slab info https://BUCKET.s3.amazonaws.com/run.slab
+```
+
+<details>
+<summary>Maintenance, queries and recording tests</summary>
+
+```sh
+slab tidy IN OUT [remark]               # merge small chunks, and redo keyframe marks
+slab repair IN OUT [remark]             # save what's left of a damaged or unfinished file
+slab ask QUESTIONS ANSWERS FILE...      # single values, or every value in a stretch of time
+slab table QUESTIONS ANSWERS FILE...    # many fields at once
+slab clips QUESTIONS ANSWERS FILE...    # video for a moment
+slab record LOG.bin OUT 60 1 64 100     # live test: seconds, speed, memory in MB, sync every ms
+```
+
+`ask`, `table` and `clips` are made for scripts. Their formats are described in
+[bench.blood](src/bench.blood), [answers_tables.blood](compare/src/answers_tables.blood) and
+[answers_clips.blood](compare/src/answers_clips.blood).
+
+</details>
+
+## Not there yet
+
+Slab has no viewer. Export to `.rrd` and open it in Rerun. There's no SQL support,
+and the library is only available in Blood.
+
+- **Live recording.** You can't add channels or watch from another process while recording.
+  Tables and latest-value queries work only on files.
+- **Cloud storage.** No S3 keys or proxies. An unfinished file needs one request per index part,
+  about 130 requests for 2 GB.
+- **Memory.** Slab reads whole blocks. The largest block sets a lower bound on memory use.
+- **Speed.** Parquet was faster for one field, one value and video in our last comparison
+  on 24 December 2026.
+
+<details>
+<summary>Query limits and untested cases</summary>
+
+- Slab combines clocks with the same name across files without checking their units.
+- A table can't return several rows for the same moment.
+- Slab keeps `AssetVideo` files and frame references but doesn't look inside them.
+  It also keeps JSON messages whole.
+- We haven't tested real power cuts, hours-long recordings, slower disks or other computers.
+
+</details>
+
+## Use it as a library
+
+Add Slab to your `package.blood`, then run `blood pkg lock` to pin the newest commit.
 
 ```blood
-deps: [Dep { name: "slab", source: .Git { url: "https://github.com/anveld-dev/slab.git", branch: "main" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }]
+deps: [Dep {
+    name: "slab"
+    source: .Git { url: "https://github.com/anveld-dev/slab.git", branch: "main" }
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    allow_ffi: true
+}]
+ffi: .Some { value: Ffi {} }
 grants: [Grant { via: ["slab", "tls"], caps: [.Fs] }]
 ```
 
-## Run it
+<details>
+<summary>Write a recording and read it back</summary>
+
+```blood
+namespace app
+
+pub fn main() fails { std.os.Errno, std.sys.IoError, slab.Damaged, slab.Unsupported, slab.Refused } {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        // An arm with one clock and one field, and two rows of it.
+        let arm: slab.Schema = slab.Schema.new("/arm")
+        arm.clock("time")
+        arm.field("angle", "deg", .F64)
+        let times: slab.Column = slab.Column.new(.I64)
+        let angles: slab.Column = slab.Column.new(.F64)
+        for (t, a) in [(0i64, 12.5f64), (1_000_000_000, 13.0)] { times.push_bits(t.to_u64()); angles.push_bits(a.to_bits()) }
+
+        // Every file needs a random ID.
+        let w: slab.Writer = slab.Writer.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), 64)
+        let channel: u32 = w.describe(arm)?
+        let _ = w.add(channel, [times, angles])?
+        w.close()?
+        std.sys.Fs.write("arm.slab", w.take())?
+
+        // Where was the arm at half a second?
+        let parts: Vec<slab.Part> = [slab.Part.load("arm.slab")?]
+        defer slab.close_all(move parts)
+        let angle: slab.Name = slab.Name { app: "", recording: "", path: "/arm", field: "angle", is_layout: false }
+        if slab.latest(parts, angle, "time", 500_000_000, true)? is .Some(found) {
+            std.sys.Stdio.eprintln("${std.f64.from_bits(found.value.bits(0))} deg")    // 12.5 deg
+        }
+    }
+}
+```
+
+</details>
+
+## Develop
 
 ```sh
-blood pkg fetch                                # once, for Blood's own `tls`
-blood test --release
-blood build slab.tool.main -o /tmp/slab
-/tmp/slab import FILE.rrd OUT                  # convert a Rerun recording
-/tmp/slab mcap-import FILE.mcap OUT            # or an MCAP
-/tmp/slab export FILE... OUT.rrd               # and back
-/tmp/slab mcap-export FILE... OUT.mcap
-/tmp/slab parquet FILE... FOLDER               # one Parquet file for each path
-/tmp/slab info OUT                             # what's in it
-/tmp/slab info https://HOST/FILE.slab          # the same, without downloading it all
-/tmp/slab check OUT                            # verify every byte
-/tmp/slab compare OUT OTHER                    # do they hold the same data?
-/tmp/slab import - - < FILE.rrd | /tmp/slab filter - --keep /camera -o OUT    # `-` is standard input or output
-/tmp/slab tidy OUT SMALLER [remark]            # merge small chunks, and redo keyframe marks
-/tmp/slab split OUT -o FOLDER --parts 4        # cut it up; --help after any of these four says how
-/tmp/slab filter OUT -o NEW --keep /arm        # only some paths, fields, clocks or times
-/tmp/slab combine FILE... -o NEW               # join files, with repeats going in once
-/tmp/slab table QUESTIONS ANSWERS OUT...       # many fields at once; compare/src/answers_tables.blood shows the format
-/tmp/slab clips QUESTIONS ANSWERS OUT...       # video for a moment; compare/src/answers_clips.blood shows the format
-/tmp/slab record LOG.bin OUT 60 1 64 100       # live test: seconds, speed, memory in MB, sync every ms
+blood test --release && bandage .
 ```
+
+Tests stop after 30 seconds each. On a busy computer a few need longer, and the output says how to rerun them.
+[AGENTS.md](AGENTS.md) has the rest of the rules, and [bandage](https://github.com/anveld-dev/bandage) finds dead code.
+
+### What's where
+
+| Folder | What's in it |
+| --- | --- |
+| `src/` | The library, with its tests |
+| `tool/` | The `slab` program, and [what it does](tool/README.md) |
+| `compare/` | [`bench`](compare/README.md), which checks Slab against Rerun, MCAP and Parquet, and times them |
+| `site/` | [The live page](site/README.md), with the newest timings |
 
 ## License
 
