@@ -1,0 +1,401 @@
+/// `bench page`: is every benchmark number on the page, and in its `results.json`, the one in the files with rounds?
+///
+/// It works them all out again, sharing nothing with `bench report` but the names of the recordings. Then it opens the page in
+/// Chrome, presses every tab and every box, and compares what's printed.
+namespace bench.page
+
+/// A box of the scoreboard: its class, what's printed in it, what the page says about it once pressed, and the numbers it then shows.
+@derive(std.Json)
+struct Box { how: str, by: str, says: str, values: Vec<str> }
+
+/// What the page shows. A chart is its title, its values and the line below it.
+@derive(std.Json)
+struct Shown {
+    score: Map<str, Vec<Box>>,
+    bars: Map<str, Vec<Vec<str>>>,
+    write: Vec<Vec<str>>,
+    text: Vec<str>,
+    fast: str,
+    beats: Map<str, str>,
+    loses: Vec<Vec<str>>,
+}
+
+const LOOK: str = r"
+const $ = (q, e = document) => e.querySelector(q), $$ = (q, e = document) => [...e.querySelectorAll(q)], T = e => e.textContent
+const charts = e => $$('.chart', e).map(c => [T($('h4', c)), ...$$('.bar', c).map(b => T($('b', b))), T($('p', c))])
+const out = { score: {}, bars: {}, write: charts($('#write')), text: $$('#loses .point, #write .disk').map(T), fast: T($('#write .point')), beats: {}, loses: $$('#loses tbody tr').map(r => $$('th, td', r).map(T)) }
+for (const t of $$('#score .tabs button')) {
+  t.click(); out.beats[T(t)] = T($('#score .point .now'))
+  out.score[T(t)] = $$('#score [role=gridcell]').map(b => { b.click(); return { how: b.className, by: b.firstChild.textContent, says: T($('#score .say b')), values: $$('#score strong').map(T) } })
+}
+for (const t of $$('#bars .tabs button')) { t.click(); out.bars[T(t)] = charts($('#bars')) }
+return out"
+
+struct Tally { seen: u64, bad: u64 }
+
+fn same(mut t: Tally, what: str, want: str, have: str) needs { std.sys.Stdio } {
+    t.seen += 1
+    if want == have { return }
+    t.bad += 1
+    bench.say("WRONG $what\n  should be $want\n  and is    $have")
+}
+
+fn list(v: Vec<str>) -> str { std.text.join(v, " | ") }
+
+/// `bench page [--site FOLDER] [ROUNDS.json...]`: checks a copy of the site with the new files, or the site in a folder as it is.
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--site"], [])?
+    let sites: Vec<str> = f.all("--site")
+    check(if sites.is_empty() { preview(h)? } else { sites[0].clone() }, if f.words.is_empty() { h.measured()? } else { f.words.clone() })?
+}
+
+/// A copy of the site with the files that `bench report` and `bench demos` made.
+pub fn preview(h: bench.Home) -> str needs { bench.World } fails { bench.Wrong } {
+    let copy: str = "${h.work()}/site"
+    bench.folder(h.work())?
+    bench.run(["rm", "-rf", copy.clone()])?
+    bench.run(["cp", "-r", "site", copy.clone()])?
+    for name in made(h) { bench.run(["cp", "${h.site()}/$name", "$copy/data/$name"])? }
+    copy
+}
+
+/// The page's files that are ready.
+pub fn made(h: bench.Home) -> Vec<str> needs { std.sys.Fs } { [n.clone() for n in ["results.json", "demo.json", "columns.json"] if bench.names(h.site()).contains(n)] }
+
+pub fn check(site: str, files: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    for path in files { bench.rounds.load(mut r, path)? }
+    let page: Shown = look(site)?
+    let t: Tally = Tally { seen: 0, bad: 0 }
+    scoreboard(mut t, r, page)?
+    bars(mut t, r, page)?
+    recording(mut t, r, page)?
+    losses(mut t, r, page)?
+    file(mut t, r, bench.text("$site/data/results.json")?)?
+    bench.say("${bench.count(t.seen)} checks, ${bench.count(t.bad)} wrong")
+    if t.bad > 0 { 1 } else { 0 }
+}
+
+/// Opens the page of the site in a folder, with the site's own way to start Chrome.
+fn look(site: str) -> Shown needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.run(["env", "SITE=$site", "node", "$site/check/chrome.mjs", "run", "1440x900", LOOK])?
+    std.json.decode(out.stdout) catch { bad => fail bench.Wrong { why: "The page answered something else: ${bad.format()}\n${bench.tail(out.stdout, 500)}" } }
+}
+
+// ---- The numbers, from the rounds ----
+
+const PLAIN: str = "MCAP, uncompressed"
+
+fn sides() -> Vec<str> { [".rrd", "MCAP", PLAIN] }
+
+/// Everything that counts as `side`. The best one is what the page shows.
+fn ways(side: str) -> Vec<str> {
+    match side.clone() {
+        "slab" => ["slab", "slab to the OS"],
+        ".rrd" => ["rrd as recorded", "rrd optimized", "rrd fields", "rrd list", "rrd columns"],
+        "MCAP" => ["mcap zstd", "mcap zstd, C++"],
+        "LZ4" => ["mcap lz4", "mcap lz4, C++"],
+        _ => ["mcap plain", "mcap plain, C++"],
+    }
+}
+
+fn more(key: str) -> bool { key.ends_with("rows/s") }
+
+/// The best (0), middle (1) or worst (2) round.
+fn at(r: bench.rounds.Rounds, key: str, who: str, k: u64) -> f64 fails { bench.Wrong } {
+    let v: Vec<f64> = r.times.get_cloned(key).unwrap_or(Map.new()).get_cloned(who) ?? []
+    if v.is_empty() { fail bench.Wrong { why: "The rounds have no \"$key\" for $who" } }
+    if k == 1 { bench.median(v) } else if (k == 0) == more(key) { bench.most(v) } else { bench.least(v) }
+}
+
+fn measured(r: bench.rounds.Rounds, key: str, them: Vec<str>) -> Vec<str> {
+    let there: Map<str, Vec<f64>> = r.times.get_cloned(key).unwrap_or(Map.new())
+    them.clone().filter { w => there.contains(w) }
+}
+
+/// The best of `them` in their best, middle or worst round.
+fn best(r: bench.rounds.Rounds, key: str, them: Vec<str>, k: u64) -> f64 fails { bench.Wrong } {
+    if key.starts_with("tables|") { return tables(r, key[7..key.len()].clone(), them, k)? }
+    let there: Vec<str> = measured(r, key, them)
+    if there.is_empty() { fail bench.Wrong { why: "The rounds have no \"$key\" for any of ${list(them)}" } }
+    let v: Vec<f64> = [at(r, key, w, k)? for w in there]
+    if more(key) { bench.most(v) } else { bench.least(v) }
+}
+
+/// The three tables added up. An `.rrd` gets the better of its files for each of the three.
+fn tables(r: bench.rounds.Rounds, recording: str, them: Vec<str>, k: u64) -> f64 fails { bench.Wrong } {
+    let sums: Vec<f64> = []
+    let rrd: f64 = 0.0
+    let any: bool = false
+    for w in measured(r, "table 0|$recording", them) {
+        if w.starts_with("rrd") { any = true; continue }
+        let x: f64 = 0.0
+        for i in 0..3 { x += at(r, "table $i|$recording", w, k)? }
+        sums.push(x)
+    }
+    if any {
+        for i in 0..3 {
+            let key: str = "table $i|$recording"
+            rrd += bench.least([at(r, key, w, k)? for w in measured(r, key, them) if w.starts_with("rrd")])
+        }
+        sums.push(rrd)
+    }
+    if sums.is_empty() { fail bench.Wrong { why: "The rounds have no tables of $recording for any of ${list(them)}" } }
+    std.num.parse_f64(std.text.fmt_f64_fixed(bench.least(sums), 3)) ?? 0.0
+}
+
+/// Slab and the other side. MCAP only searches by its own clock, so that's what it gets for jumps in `abc`.
+fn pair(r: bench.rounds.Rounds, key: str, side: str, k: u64) -> (f64, f64) fails { bench.Wrong } {
+    let ours: f64 = best(r, key, ways("slab"), k)?
+    let theirs: str = if key.starts_with("jump") && key.ends_with("|abc") && side != ".rrd" { key.replace("jump", "own clock") } else { key.clone() }
+    (ours, best(r, theirs, ways(side), k)?)
+}
+
+/// `win1`, `same` or `lose` for Slab, as the page's classes are called, and how many times better the better one is.
+fn verdict(r: bench.rounds.Rounds, key: str, side: str) -> (str, f64) fails { bench.Wrong } {
+    let (a, b): (f64, f64) = pair(r, key, side, 0)?
+    let by: f64 = std.f64.max(a, b) / std.f64.min(a, b)
+    if key.starts_with("size") { return (if a < b { "win1" } else if a > b { "lose" } else { "same" }, by) }
+    let (c, d): (f64, f64) = pair(r, key, side, 1)?
+    let wins: bool = if more(key) { a > b } else { a < b }
+    let still: bool = if more(key) { c > d } else { c < d }
+    (if by < 1.1 || wins != still { "same" } else if wins { "win1" } else { "lose" }, by)
+}
+
+// ---- As the page prints them ----
+
+/// With commas, and with halves going up as a browser does it: from the shortest decimal, not from the exact bits.
+pub fn print(x: f64, places: u64) -> str {
+    let s: str = "$x"
+    let dot: u64 = s.find(".") ?? s.len()
+    let whole: str = s[0..dot].clone()
+    let rest: str = if dot < s.len() { s[dot + 1..s.len()].clone() } else { "" }
+    while rest.len() <= places { rest.push("0") }
+    let n: u64 = std.num.parse_u64("$whole${rest[0..places]}") ?? 0
+    if rest.byte(places) >= '5' { n += 1 }
+    let digits: str = "$n"
+    while digits.len() <= places { digits = "0$digits" }
+    let cut: u64 = digits.len() - places
+    let front: str = bench.count(std.num.parse_u64(digits[0..cut]) ?? 0)
+    if places == 0 { front } else { "$front.${digits[cut..digits.len()]}" }
+}
+
+/// Three digits or so.
+fn short(x: f64) -> str { print(x, if x < 9.995 { 2 } else if x < 99.95 { 1 } else { 0 }) }
+
+fn times(by: f64) -> str {
+    let six: f64 = std.num.parse_f64(std.text.fmt_f64_fixed(by, 6)) ?? by
+    "${if by < 1.095 { bench.show(by, 2) } else if by < 9.95 { print(six, 1) } else { bench.show(by, 0) }}x"
+}
+
+fn value(key: str, x: f64) -> str {
+    let (m, _): (str, str) = split(key)
+    if m == "size" { return print(x / 1e6, if x < 99.995e6 { 2 } else { 1 }) }
+    if more(m) { return std.text.fmt_f64_fixed(x / 1e6, 2) }
+    if m.ends_with("memory") { return print(x, 0) }
+    short(if m.ends_with("cpu ns") || m.ends_with("call half") || m.ends_with("call 99") { x / 1e3 } else { x })
+}
+
+fn unit(m: str) -> str {
+    if m == "size" || m.ends_with("memory") || m.ends_with("file") { " MB" } else if more(m) { "M" } else if m.starts_with("value") || m.starts_with("jump") { " µs" } else { " ms" }
+}
+
+fn split(key: str) -> (str, str) {
+    let i: u64 = key.find("|") catch { NotFound { .. } => return (key.clone(), "") }
+    (key[0..i].clone(), key[i + 1..key.len()].clone())
+}
+
+/// Slab, `.rrd`, MCAP and uncompressed MCAP, each with its unit.
+fn four(r: bench.rounds.Rounds, key: str) -> Vec<str> fails { bench.Wrong } {
+    let (m, _): (str, str) = split(key)
+    let (ours, _): (f64, f64) = pair(r, key, ".rrd", 0)?
+    let out: Vec<str> = ["${value(key, ours)}${unit(m)}"]
+    for side in sides() {
+        let (_, theirs): (f64, f64) = pair(r, key, side, 0)?
+        out.push("${value(key, theirs)}${unit(m)}")
+    }
+    out
+}
+
+/// Millions of rows a second, as in `3.58M`.
+fn rate(r: bench.rounds.Rounds, who: str, how: str, k: u64) -> str fails { bench.Wrong } { "${value("$how rows/s", at(r, "$how rows/s", who, k)?)}M" }
+
+// ---- The parts of the page ----
+
+const TESTS: [str; 5] = ["size", "one field", "everything", "value half", "tables"]
+
+fn scoreboard(mut t: Tally, r: bench.rounds.Rounds, page: Shown) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let cases: Vec<bench.rounds.Case> = bench.rounds.cases()
+    same(mut t, "tabs of the scoreboard", "${sides().len()}", "${page.score.len()}")
+    for (side, boxes) in page.score.entries() {
+        same(mut t, "$side, boxes", "${TESTS.len() * cases.len()}", "${boxes.len()}")
+        let (i, wins): (u64, u64) = (0, 0)
+        for m in TESTS {
+            for c in cases {
+                if i >= boxes.len() { break }
+                let key: str = "$m|${c.folder}"
+                let (how, by): (str, f64) = verdict(r, key, side)?
+                let says: str = if how == "same" { "draw" } else { times(by) }
+                if how == "win1" { wins += 1 }
+                let b: Box = boxes[i].clone()
+                same(mut t, "$side, $key", "$how $says: ${list(four(r, key)?)}", "${b.how} ${b.by}: ${list(b.values)}")
+                if how != "same" { same(mut t, "$side, $key, in words", "true", "${b.says.contains(says) && b.says.contains(c.name)}") }
+                i += 1
+            }
+        }
+        same(mut t, "$side, wins", "Slab beats ${in_words(side)} in $wins of ${TESTS.len() * cases.len()} tests.", page.beats.get_cloned(side) ?? "")
+    }
+}
+
+/// The bars of each recording. Only `abc` has video in it.
+fn bars(mut t: Tally, r: bench.rounds.Rounds, page: Shown) needs { std.sys.Stdio } fails { bench.Wrong } {
+    for c in bench.rounds.cases() {
+        let charts: Vec<Vec<str>> = page.bars.get_cloned(c.name) ?? []
+        let l: Vec<str> = ["size", "one field", "everything", "tables", "value half", "value 99"]
+        if c.folder == "abc" { l.push("jump half"); l.push("jump 99") }
+        same(mut t, "${c.name}, charts", "${l.len()}", "${charts.len()}")
+        for i in 0..std.num.min(l.len(), charts.len()) { same(mut t, "${c.name}, ${l[i]}", list(four(r, "${l[i]}|${c.folder}")?), list(middle(charts[i], 1, 5))) }
+    }
+}
+
+/// From `a` up to `b`, or as much of it as there is.
+fn middle(v: Vec<str>, a: u64, b: u64) -> Vec<str> { v.slice(std.num.min(a, v.len()), std.num.min(b, v.len())) }
+
+const SAFE: str = "slab forced to disk"
+
+fn recording(mut t: Tally, r: bench.rounds.Rounds, page: Shown) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let i: u64 = 0
+    same(mut t, "charts of recording", "4", "${page.write.len()}")
+    for m in ["rows/s", "memory"] {
+        for how in ["row", "batch"] {
+            let bars: Vec<str> = four(r, "$how $m")?
+            let want: Vec<str> = if m == "rows/s" { [bars[0].clone(), rate(r, SAFE, how, 0)?, bars[1].clone(), bars[2].clone(), bars[3].clone()] } else { bars }
+            let chart: Vec<str> = page.write.get_cloned(i) ?? [""]
+            same(mut t, "recording, $how $m", list(want), list(middle(chart, 1, chart.len() - 1)))
+            i += 1
+        }
+    }
+    let said: str = std.text.join(page.text, " ")
+    let forced: str = "batches got ${rate(r, SAFE, "batch", 1)?} instead of ${rate(r, "slab to the OS", "batch", 1)?} in the middle round, and ${rate(r, SAFE, "batch", 2)?} in the worst"
+    same(mut t, "recording, forced to disk", forced, if said.contains(forced) { forced } else { said })
+    let grown: Vec<f64> = [at(r, "size|${c.folder}", "mcap plain", 0)? / at(r, "size|${c.folder}", "slab", 0)? for c in bench.rounds.cases()]
+    let bigger: str = "${std.text.fmt_f64_fixed(bench.least(grown), 1)} to ${std.text.fmt_f64_fixed(bench.most(grown), 1)} times the size"
+    same(mut t, "size of uncompressed MCAP", bigger, if said.contains(bigger) { bigger } else { said })
+    let (_, by): (str, f64) = verdict(r, "batch rows/s", fastest(r, "batch rows/s")?)?
+    let near: str = fastest(r, "row rows/s")?
+    let (how, near_by): (str, f64) = verdict(r, "row rows/s", near)?
+    let rows: str = "${if how == "same" { "a draw with" } else { "${times(near_by)} ${if how == "win1" { "faster" } else { "slower" }} than" }} ${in_words(near)}"
+    same(mut t, "recording, the point", "In batches, Slab records ${times(by)} faster than the next best. One row at a time, it’s $rows.", page.fast)
+}
+
+fn in_words(side: str) -> str { match side.clone() { "LZ4" => "MCAP with LZ4", ".rrd" => ".rrd", "MCAP" => "MCAP", _ => "uncompressed MCAP" } }
+
+/// The opponent with the most rows a second.
+fn fastest(r: bench.rounds.Rounds, key: str) -> str fails { bench.Wrong } {
+    let (who, most): (str, f64) = ("", 0.0)
+    for side in [".rrd", "MCAP", PLAIN, "LZ4"] {
+        let x: f64 = best(r, key, ways(side), 0)?
+        if x >= most { most = x; who = side.clone() }
+    }
+    who
+}
+
+/// The table of what Slab loses at: every main test it loses against anything has to be there, and nothing else.
+fn losses(mut t: Tally, r: bench.rounds.Rounds, page: Shown) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let want: Vec<str> = []
+    let recordings: Vec<str> = [c.folder.clone() for c in bench.rounds.cases()]
+    let videos: Vec<str> = [f.folder.clone() for f in bench.rounds.films()]
+    for (m, what) in [("value half", "Reading one value"), ("everything", "Reading everything"), ("one field", "Reading one field"), ("tables", "Three tables"), ("jump half", "Video jumps"), ("size", "File size")] {
+        let on: Vec<str> = if m == "jump half" { videos.clone() } else { recordings.clone() }
+        for side in sides() {
+            let lost: Vec<f64> = []
+            for n in on {
+                let (how, by): (str, f64) = verdict(r, "$m|$n", side)?
+                if how == "lose" { lost.push(by) }
+            }
+            if lost.is_empty() { continue }
+            let some: str = if lost.len() == on.len() { "all" } else { "${lost.len()} of" }
+            want.push("$what | $side | Up to ${times(bench.most(lost))}, on $some ${on.len()} ${if m == "jump half" { "videos" } else { "recordings" }}")
+        }
+    }
+    want.push(memory(mut t, r)?)
+    if single_rows(r)? is .Some(x) { want.push(x) }
+    for how in ["row", "batch"] { not_won(mut t, r, how)? }
+    same(mut t, "what Slab loses at", std.text.join(want, "\n"), std.text.join([list(row) for row in page.loses], "\n"))
+}
+
+fn memory(mut t: Tally, r: bench.rounds.Rounds) -> str needs { std.sys.Stdio } fails { bench.Wrong } {
+    let parts: Vec<str> = []
+    for how in ["row", "batch"] {
+        let (lost, _): (str, f64) = verdict(r, "$how memory", "MCAP")?
+        same(mut t, "$how, memory", "lose", lost)
+        let (ours, theirs): (f64, f64) = pair(r, "$how memory", "MCAP", 0)?
+        parts.push("${print(theirs, 0)} MB against ${print(ours, 0)}")
+    }
+    "Memory while recording | MCAP | ${parts[0]}, or ${parts[1]} in batches"
+}
+
+fn single_rows(r: bench.rounds.Rounds) -> Option<str> fails { bench.Wrong } {
+    let (how, _): (str, f64) = verdict(r, "row rows/s", PLAIN)?
+    if how == "win1" { return .None }
+    let (ours, theirs): (f64, f64) = pair(r, "row rows/s", PLAIN, 0)?
+    let said: str = if how == "same" { "A draw to disk. MCAP wins when writing to memory" } else { "${value("row rows/s", theirs)}M rows a second against ${value("row rows/s", ours)}M" }
+    .Some("Recording single rows | $PLAIN | $said")
+}
+
+/// The page only has words for one opponent that Slab doesn't beat at recording: uncompressed MCAP, with single rows.
+fn not_won(mut t: Tally, r: bench.rounds.Rounds, how: str) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let l: Vec<str> = []
+    for side in sides() {
+        let (ended, _): (str, f64) = verdict(r, "$how rows/s", side)?
+        if ended != "win1" && !(how == "row" && side == PLAIN) { l.push(side.clone()) }
+    }
+    same(mut t, "$how, not a win against", "", list(l))
+}
+
+// ---- results.json ----
+
+/// The parts of the file that hold numbers: `[measure][recording][format]` and `[measure][recording][opponent]`.
+@derive(std.Json)
+struct File { rounds: Vec<f64>, numbers: Map<str, Map<str, Map<str, std.json.Value>>>, against: Map<str, Map<str, Map<str, std.json.Value>>> }
+
+/// The page only shows some of the file. This is the rest: every round of every number, and who won.
+fn file(mut t: Tally, r: bench.rounds.Rounds, text: str) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let f: File = std.json.decode(text) catch { bad => fail bench.Wrong { why: "results.json: ${bad.format()}" } }
+    let found: Set<str> = Set.new()
+    for (m, each) in f.numbers.entries() {
+        for (n, who) in each.entries() {
+            let key: str = if n == "log" { m.clone() } else { "$m|$n" }
+            found.insert(key.clone())
+            for (w, v) in who.entries() { three(mut t, r, key, w, v)? }
+            if m != "tables" { same(mut t, "$key, who was measured", names(r.times.get_cloned(key).unwrap_or(Map.new()).keys()), names(who.keys())) }
+        }
+    }
+    same(mut t, "missing from results.json", "", list([k.clone() for k in r.times.keys() if !found.contains(k)]))
+    same(mut t, "at least seven rounds", "true", "${!f.rounds.is_empty() && f.rounds[0] >= 7.0}")
+    for (m, each) in f.against.entries() {
+        for (n, others) in each.entries() {
+            for (side, v) in others.entries() {
+                let name: str = match side.clone() { "rrd" => ".rrd", "mcap" => "MCAP", "plain" => PLAIN, _ => "LZ4" }
+                let (how, _): (str, f64) = verdict(r, if n == "log" { m.clone() } else { "$m|$n" }, name)?
+                same(mut t, "who won $m, $n, $side", if how == "win1" { "win" } else { how }, (v.at(0) ?? .Null).as_str() ?? "")
+            }
+        }
+    }
+}
+
+/// The best, middle and worst round in the file, against those of the rounds.
+fn three(mut t: Tally, r: bench.rounds.Rounds, key: str, who: str, v: std.json.Value) needs { std.sys.Stdio } fails { bench.Wrong } {
+    for k in 0..3 {
+        let want: f64 = if key.starts_with("tables|") { best(r, key, [who.clone()], k)? } else { at(r, key, who, k)? }
+        let have: f64 = (if v.is_array() { v.at(k) ?? .Null } else { v.clone() }).as_f64() ?? std.f64.NAN
+        let near: bool = std.f64.abs(want - have) <= std.f64.max(0.002, std.f64.abs(want) * 1e-6)
+        same(mut t, "$key, $who, ${["best", "middle", "worst"][k]} round", "$want", if near { "$want" } else { "$have" })
+    }
+}
+
+fn names(v: Vec<str>) -> str {
+    let s: Vec<str> = v.clone()
+    s.sort()
+    list(s)
+}

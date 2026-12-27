@@ -1,8 +1,8 @@
 # Checking Slab against the others
 
-These scripts check Slab against Rerun, MCAP and Parquet, and time them. This page has what they found, then [how to run them](#the-scripts).
+`bench` checks Slab against Rerun, MCAP and Parquet, and times them. This page has what it found, then [how to run it](#running-it).
 
-The newest timings aren't here. They're on [the page](../site/README.md), which has [scripts of its own](../site/bench/README.md).
+The newest timings aren't here. They're on [the page](../site/README.md), and [`bench` makes them too](../site/bench/README.md).
 
 ## Same data, same answers
 
@@ -16,14 +16,15 @@ These are from the build of 25 December 2026. Not all of them have been repeated
 | 2,000 video clips in made-up files with all five codecs | All right |
 | 53 rare or broken `.rrd` files | Either both sides gave the same values, or both refused |
 | 78,750 messages from 5 real MCAP files | Every byte the same |
-| 1,000 random shapes of table out to Parquet, 20.8 million cells | All the same in pyarrow and DataFusion |
+| 1,000 random shapes of table out to Parquet, 19.9 million cells | All the same in Arrow's C++ library and the `parquet` crate |
 
 Compared with what Rerun's *reader* returns, 3 of the 7 files have 7, 36 and 7 differences. All are in saved screen layouts, which Rerun upgrades to its newest version when it opens an old file.
 
 **Where Rerun is odd:**
 
 - When a path is cleared along with everything below it, Rerun's engine is inconsistent about what the lower paths show afterwards. Ours keeps them cleared until a new value arrives.
-- One damaged H.265 frame crashed Rerun's keyframe detector, and Python with it.
+- One damaged H.265 frame crashed Rerun's keyframe detector, and the program with it.
+- In H.265, its detector stops at a unit type it doesn't know, and uses units that have the bit set that must be zero. Slab skips both, as FFmpeg does. Only damaged frames have them, and `clips` takes them out before it compares.
 - When nothing in a table uses the chosen clock, Rerun returns empty times or no rows. We left those tables out.
 
 ## Damage and crashes
@@ -72,41 +73,62 @@ There are about 270, and they take a few minutes. To check them, we broke the co
 | Unfinished recordings | 45 | 5 | 1, which changes nothing |
 | `compare` and pipes | 56 | 11 | 0 |
 
-"Now" counts the scripts here as well as the tests. Closing the gaps turned up two real bugs, both fixed: `check` didn't notice damaged names in the index, and decimals counted in tens or thousands came out mislabelled.
+"Now" counts the checks here as well as the tests. Closing the gaps turned up two real bugs, both fixed: `check` didn't notice damaged names in the index, and decimals counted in tens or thousands came out mislabelled.
 
 **This computer has faulty memory.** It flips a single bit now and then, which we've caught in plain C programs too. So if one check fails and then passes on the same files, the hardware is the likely cause. `verify` now says whether memory, the file or the check itself was at fault.
 
-## The scripts
+## Running it
 
-Each one starts with a note on how to run it. The main ones:
+It's all one program, `bench`, written in Blood. It doesn't use Slab's library. Programs and libraries that aren't ours say what's in a file.
 
-| Script | Checks |
+```sh
+blood build bench.main -o /tmp/bench       # in Slab's own folder
+/tmp/bench build                           # Slab, and Rerun's and MCAP's own code
+/tmp/bench fetch                           # the recordings, about 1 GB
+/tmp/bench prepare
+/tmp/bench check                           # says which checks there are
+/tmp/bench check referee                   # runs one of them on those recordings
+/tmp/bench check all                       # runs all but the longest
+```
+
+To choose the files yourself, put them after the name. `bench check NAME -` says how. It exits with 1 if anything is wrong, and then leaves its files in `compare/out/work`.
+
+| `bench check` | What it checks |
 |---|---|
-| `same.py` | Every value against Rerun's reader |
-| `referee.py` | Answers against Rerun's query engine |
-| `tables.py` | Tables against Rerun's query engine |
-| `clips.py` | Keyframes and video clips |
-| `odd.py` | Rare and broken `.rrd` files, there and back |
-| `awkward.py` | Makes the awkward recordings for the two query checks |
-| `messages.py` | MCAP files there and back, broken ones too |
-| `pipes.py` | Every command with `-`: broken input, full disks, and being killed |
-| `mutants.py` | Breaks `compare` and the pipes on purpose, to see if the tests notice |
-| `speed.py` | `compare` and pipes against `rerun rrd`, for time and memory |
-| `mcap_back.py` | `.rrd` files to MCAP and back |
-| `rest_back.py` | Odd readings that Python made up: to MCAP and back, and to Parquet |
-| `killed.py` | What's left when an export is killed, or the disk is full |
-| `tools.py`, `tools_killed.py` | Splitting, filtering and combining, against Rerun's own tools, and when they're killed |
-| `rrd_back.py` | `.rrd` files there and back |
-| `rrd_killed.py` | What's left when an `.rrd` import or export is killed |
-| `parquet_back.py`, `parquet_shapes.py` | Parquet files, read by two libraries that aren't ours |
-| `race.py` | Size and speed against Rerun's Rust code, which you build first in `native/` |
-| `encode.py` | How fast recordings are packed, against Rerun's Rust code |
-| `record.py` | How fast a flight log is recorded, against Rerun's Rust and C++ libraries |
-| `damage.py`, `cut.py` | Damaged and cut-off files |
-| `crash.py` | Kills and simulated power cuts |
+| `same` | Every value against Rerun's reader |
+| `referee` | Answers against Rerun's query engine |
+| `tables` | Tables against Rerun's query engine |
+| `clips` | Keyframes and video clips. `ffmpeg` decodes some of them |
+| `rrd-back` | `.rrd` files there and back |
+| `mcap-back` | `.rrd` files to MCAP and back |
+| `messages` | MCAP files there and back, broken ones too |
+| `odd` | Rare and broken `.rrd` files, there and back |
+| `tools` | Splitting, filtering and combining, against Rerun's own tools |
+| `parquet`, `shapes` | Parquet files from recordings and from random tables, read by two libraries that aren't ours |
+| `readings` | Made-up odd readings: to MCAP and back, and to Parquet |
+| `damage`, `cut` | Damaged and cut-off files |
+| `crash` | Kills and simulated power cuts while recording |
+| `killed`, `rrd-killed`, `tools-killed` | What's left when an export, an `.rrd` import or a tool is killed, or the disk is full |
+| `pipes` | Every command with `-`: broken input, full disks, and being killed |
+| `mutants` | Breaks `compare` and the pipes on purpose, to see if the tests notice. Not part of `all` |
 
-`native/` holds the Rust program that times Rerun's own code, and Parquet and MCAP. The notes at the top of `main.rs` list its commands. `cpp/` holds two small programs that record with Rerun's and MCAP's C++ libraries. `CMakeLists.txt` says how to build the first, and the top of `mcap.cpp` the second. `mcap/` writes the rows of our live test with MCAP's Rust library.
+**To time a change to Slab,** use these. For `encode` and `record`, `--against old=/tmp/slab-old` puts an older build next to the new one:
 
-They need `rerun-sdk[catalog]`, `pyarrow`, `numpy`, and `av` for video. `messages.py`, `mcap_back.py` and `rest_back.py` need `mcap`, and the Parquet ones need `datafusion`. `race.py` also needs Rust. Rerun's command line turns on anonymous analytics the first time it runs. `rerun analytics disable` turns it off.
+| Command | What it times |
+|---|---|
+| `bench race` | Size and reading, for any `.rrd`, against `.rrd` and MCAP |
+| `bench encode` | How fast recordings are packed, against Rerun's Rust code |
+| `bench record` | How fast a flight log is recorded, against Rerun's Rust and C++ libraries |
+| `bench speed` | `slab compare` and pipes against `rerun rrd`, for time and memory |
 
-**Data:** [Nominal's quadrotor log](https://huggingface.co/datasets/nominal-io/px4-ulog-quadrotor), [PX4's sample log](https://github.com/PX4/pyulog/tree/main/test), Rerun's public example recordings, and public MCAP samples.
+`bench run` and the rest make [the page's numbers](../site/bench/README.md). `bench make` makes files to test with: a big recording, one with a late change, awkward ones, and long MCAPs. `bench` alone lists everything.
+
+**What's in the folders:**
+
+- `src/` is `bench`.
+- `native/` is the Rust program that times Rerun's own code and MCAP, and tells the checks what's in a file. The notes at the top of `main.rs` list its commands.
+- `cpp/` has small programs that use C++ libraries: Rerun's and MCAP's for recording, MCAP's for reading, and Arrow's for Parquet.
+
+**You need** what [the page's numbers](../site/bench/README.md) need. The checks also use `bwrap`, `script`, `taskset` and `prlimit`, which most Linux systems have. Without `cmake`, only one library reads the Parquet files. Rerun's command line turns on anonymous analytics the first time it runs. `rerun analytics disable` turns it off.
+
+**Data:** `bench fetch` downloads [Nominal's quadrotor log](https://huggingface.co/datasets/nominal-io/px4-ulog-quadrotor), [PX4's sample log](https://github.com/PX4/pyulog/tree/main/test) and the page's other recordings. The results above also used more of Rerun's example recordings and public MCAP samples.

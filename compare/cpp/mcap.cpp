@@ -1,4 +1,4 @@
-// MCAP's official C++ library, writing a flight log to a file. The same as `record` in `native/src/others_live.rs`:
+// MCAP's official C++ library, writing a flight log to a file. `bench run` uses it:
 //     mcap LOG.bin OUT.mcap z|l|n ROWS_AT_ONCE REPEATS        Zstd, LZ4 or neither
 // The library is only headers, `cpp/mcap/include` in https://github.com/foxglove/mcap at releases/cpp/v2.2.0:
 //     g++ -std=c++17 -O3 -DNDEBUG -I MCAP/cpp/mcap/include compare/cpp/mcap.cpp -lzstd -llz4 -lpthread -o mcap
@@ -22,7 +22,7 @@ struct Source { std::string path; size_t rows; std::vector<Column> cols; };
 
 static size_t width(uint8_t kind) { switch (kind) { case 0: case 1: case 6: return 8; case 2: case 3: case 7: return 4; case 4: case 8: return 2; default: return 1; } }
 
-/// Reads what `compare/export.py` wrote. The first column is the clock, in nanoseconds.
+/// Reads a flight log as `bench prepare` writes it. The first column is the clock, in nanoseconds.
 static std::vector<Source> parse(const char* path) {
   std::vector<char> b(std::filesystem::file_size(path));
   std::ifstream(path, std::ios::binary).read(b.data(), b.size());

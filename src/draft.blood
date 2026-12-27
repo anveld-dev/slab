@@ -97,10 +97,13 @@ fn Draft.seal(d: Draft, o: Opened, path: str, safe: bool) -> u64 needs { std.os.
 pub fn Draft.place(d: Draft, path: str, safe: bool) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
     if d.loose && !is_out(path) {
         let name: str = part_name(path)?
+        // While it has that name, being killed would leave it behind. So the slow part comes first.
+        if safe { std.os.sync(d.fd)? }
         if (try give_name(d.fd, name)).is_ok() {
             errdefer std.os.unlink(name) catch { _ => () }
-            if safe { std.os.sync(d.fd)? }
             std.os.rename(name, path)?
+            // It got its name after that.
+            if safe { std.os.sync(d.fd)? }
             if safe { std.os.sync_dir(folder_of(path))? }
             return
         }

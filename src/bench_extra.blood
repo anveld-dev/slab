@@ -3,7 +3,8 @@ namespace slab.bench.extra
 
 pub fn knows(a: Vec<str>) -> bool { a.len() >= 3 && (a[0] == "mcap-import" || a[0] == "mcap-export" || a[0] == "export" || a[0] == "parquet") }
 
-pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.Overflow, slab.Damaged, slab.Unsupported, slab.Refused } {
+/// Runs a command if it's one of these, and gives back the exit code.
+pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.Overflow, slab.Damaged, slab.Unsupported, slab.Refused } {
     if a[0] == "mcap-import" {
         let t: u64 = std.perf.now_ns()
         slab.give_back_early()
@@ -12,10 +13,7 @@ pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.
         let ns: u64 = std.perf.now_ns() - t
         std.sys.Stdio.eprintln("${r.messages} messages, ${r.fixes} fixed with ${r.fix_bytes} bytes, ${r.kept} kept whole, $size bytes, ${ns / 1000000} ms\n${r.lines}")
         if r.rows > 0 { std.sys.Stdio.eprintln("${r.rows} rows of things that aren't messages.") }
-        if r.bad > 0 { std.sys.Stdio.eprintln("${r.bad} damaged pieces were left out.") }
-        if r.doubtful { std.sys.Stdio.eprintln("The file doesn't match its own check value, so something in it is wrong.") }
-        if !r.ended { std.sys.Stdio.eprintln("The file was probably cut short, and the last ${r.cut} bytes couldn't be used. Everything before them is here.") }
-        return true
+        return .Some(how_it_went(r, a[1], a[2])?)
     }
     if a[0] == "export" {
         slab.give_back_early()
@@ -24,7 +22,7 @@ pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.
         for i in 1..a.len() - 1 { parts.push(slab.Part.load(a[i])?) }
         let e: slab.rrd.Exported = slab.rrd.export(parts, a[a.len() - 1])?
         std.sys.Stdio.eprintln("${e.chunks} chunks, ${e.rows} rows, ${e.left_out} chunks left out, ${e.size} bytes")
-        return true
+        return .Some(0)
     }
     if a[0] == "parquet" {
         slab.give_back_early()
@@ -36,7 +34,7 @@ pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.
         if r.layouts > 0 { std.sys.Stdio.eprintln("${r.layouts} channels are Rerun's screen layouts, so they were left out.") }
         if r.definitions > 0 { std.sys.Stdio.eprintln("Message definitions were left out: the fields are columns now.") }
         if r.unknown > 0 { std.sys.Stdio.eprintln("${r.unknown} channels are of a kind this version doesn't know, so they were left out.") }
-        return true
+        return .Some(0)
     }
     if a[0] == "mcap-export" {
         slab.give_back_early()
@@ -49,8 +47,26 @@ pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.
         if r.repeats > 0 { std.sys.Stdio.eprintln("${r.repeats} messages or rows were in more than one of the files, and went in once.") }
         if r.unused > 0 { std.sys.Stdio.eprintln("${r.unused} message definitions that nothing uses were left out.") }
         if r.mixed > 1 { std.sys.Stdio.eprintln("The messages are from ${r.mixed} recordings, and the MCAP doesn't say which are whose.") }
+        if r.unsaid { std.sys.Stdio.eprintln("One of the recordings is incomplete, and the MCAP can't say so: that goes with channels, and this one has only attachments or metadata.") }
         for i in 0..parts.len() { if !parts[i].o.clean { std.sys.Stdio.eprintln("${a[i + 1]} was never finished, so this is what there is of it.") } }
-        return true
+        return .Some(0)
     }
-    false
+    .None
+}
+
+/// Says what's wrong with the MCAP that was imported, if anything. Being cut short is normal after a crash. But if some of
+/// it is damaged, that's an error, even though what's good was saved.
+fn how_it_went(r: slab.mcap.Imported, from: str, to: str) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.os.Errno } {
+    if r.bad > 0 { std.sys.Stdio.eprintln("${slab.bench.tools.count(r.bad, "damaged piece was", "damaged pieces were")} left out.") }
+    if r.doubtful { std.sys.Stdio.eprintln("The MCAP doesn't match its own check value, so some of this may be wrong or missing.") }
+    let short: bool = r.cut_short(from)?
+    if !r.ended {
+        let rest: str = if r.cut > 0 { " Its last ${slab.bench.tools.count(r.cut, "byte", "bytes")} couldn't be used." } else { "" }
+        std.sys.Stdio.eprintln("${if short { "The MCAP stops before its data does. It was probably cut short, or it's damaged there." } else { "The MCAP is damaged, and there's no telling how it goes on after that." }}$rest")
+    }
+    let hurt: bool = r.bad > 0 || r.doubtful || (!r.ended && !short)
+    if hurt || !r.ended {
+        std.sys.Stdio.eprintln("What could be saved is in ${slab.named(to)}, and is marked incomplete.")
+    } else if from != to && !r.complete(from)? { std.sys.Stdio.eprintln("All of the data is here, but what comes after it in the MCAP, such as its index, is missing or damaged.") }
+    if hurt { 1 } else { 0 }
 }

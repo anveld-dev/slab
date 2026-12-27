@@ -1,0 +1,70 @@
+/// Reading the files `slab dump`, `ask`, `table` and `clips` write, and picking things at random.
+namespace bench.answers
+
+/// Where some bytes are in a file that's in memory.
+@derive(Copy, Eq)
+pub struct Span { from: u64, to: u64 }
+
+pub fn Span.of(s: Span, b: [u8]) -> [u8] { b[s.from..s.to] }
+
+/// Moves past `n` bytes and says where they were.
+pub fn take(b: [u8], mut at: u64, n: u64) -> Span fails { bench.Wrong } {
+    if n > b.len() - at { fail bench.Wrong { why: "an answer is cut off at byte $at of ${b.len()}" } }
+    let s: Span = Span { from: at, to: at + n }
+    at += n
+    s
+}
+
+pub fn take_u32(b: [u8], mut at: u64) -> u64 fails { bench.Wrong } { let s: Span = take(b, mut at, 4)?; std.bytes.load_u32_le(b, s.from).to_u64() }
+
+pub fn take_u64(b: [u8], mut at: u64) -> u64 fails { bench.Wrong } { let s: Span = take(b, mut at, 8)?; std.bytes.load_u64_le(b, s.from) }
+
+pub fn take_text(b: [u8], mut at: u64) -> str fails { bench.Wrong } {
+    let n: u64 = take_u32(b, mut at)?
+    let s: Span = take(b, mut at, n)?
+    std.text.from_utf8_slice(s.of(b)) catch { std.Malformed { .. } => fail bench.Wrong { why: "a name that isn't text at byte ${s.from}" } }
+}
+
+/// The first few bytes in hex, for showing what differs.
+pub fn hex(b: [u8]) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    for x in b[0..std.num.min(b.len(), 24)] { let v: u64 = x.to_u64(); out.push(digits[v / 16..v / 16 + 1]); out.push(digits[v % 16..v % 16 + 1]) }
+    if b.len() > 24 { out.push("...") }
+    out
+}
+
+/// The first place where two runs of bytes differ, or the end of the shorter one.
+pub fn apart(a: [u8], b: [u8]) -> u64 {
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return i } }
+    n
+}
+
+/// What to call a file: `/data/libero/a.rrd` is `libero/a.rrd`, as every recording's file has the same name.
+pub fn called(path: str) -> str {
+    let l: Vec<str> = [x.clone() for x in path.split("/") if x != ""]
+    if l.len() < 2 { return path.clone() }
+    "${l[l.len() - 2]}/${l[l.len() - 1]}"
+}
+
+/// One of these.
+pub fn any<T: std.Clone>(mut r: std.rand.Rng, xs: [T]) -> T { xs[r.below(xs.len())].clone() }
+
+/// `n` different ones of these, in any order. All of them if there aren't that many.
+pub fn some<T: std.Clone>(mut r: std.rand.Rng, xs: [T], n: u64) -> Vec<T> {
+    let order: Vec<u64> = [i for i in 0..xs.len()]
+    r.shuffle(mut order)
+    [xs[i].clone() for i in order[0..std.num.min(n, xs.len())]]
+}
+
+/// A time with something added to it. It stays in range.
+pub fn later(t: i64, by: i64) -> i64 { t.checked_add(by) catch { std.Overflow { .. } => if by > 0 { std.i64.MAX } else { std.i64.MIN } } }
+
+/// In order, each once.
+pub fn each_once(move v: Vec<i64>) -> Vec<i64> {
+    v.sort()
+    let out: Vec<i64> = []
+    for x in v { if out.is_empty() || out[out.len() - 1] != x { out.push(x) } }
+    out
+}

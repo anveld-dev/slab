@@ -307,15 +307,15 @@ fn place(e: &[u8; 16]) -> u32 { u32::from_le_bytes(e[8..12].try_into().unwrap())
 fn message(b: &[u8], at: usize) -> &[u8] { let n = u64::from_le_bytes(b[at + 1..at + 9].try_into().unwrap()) as usize; &b[at + HEAD..at + 9 + n] }
 fn pick<const W: usize>(g: &mut Grow, rows: &[&[u8]], at: usize) { g.n += rows.len(); g.data.extend(rows.iter().flat_map(|r| <[u8; W]>::try_from(&r[at..at + W]).unwrap())); }
 
-impl Side for File {
-    fn prepare(&mut self) { for c in &mut self.chans { c.chunks = (0..self.sum.chunk_indexes.len()).filter(|k| self.sum.chunk_indexes[*k].message_index_offsets.contains_key(&c.id)).map(|k| k as u32).collect(); } }
+impl File {
+    pub fn prepare(&mut self) { for c in &mut self.chans { c.chunks = (0..self.sum.chunk_indexes.len()).filter(|k| self.sum.chunk_indexes[*k].message_index_offsets.contains_key(&c.id)).map(|k| k as u32).collect(); } }
 
-    fn field(&self, path: &str, field: &str) -> Vec<ArrayRef> {
+    pub fn field(&self, path: &str, field: &str) -> Vec<ArrayRef> {
         let Some((c, f)) = self.find(path, field) else { return vec![] };
         self.gather(&[(c, f, self.places(c).1)]).remove(0).1
     }
 
-    fn everything(&self) -> usize {
+    pub fn everything(&self) -> usize {
         let mut buf = self.buf.borrow_mut();
         let mut n = 0;
         for c in &self.sum.chunk_indexes {
@@ -326,7 +326,7 @@ impl Side for File {
         n
     }
 
-    fn moment(&self, path: &str, field: &str, clock: &str, at: i64) -> Option<(i64, Vec<ArrayRef>)> {
+    pub fn moment(&self, path: &str, field: &str, clock: &str, at: i64) -> Option<(i64, Vec<ArrayRef>)> {
         let (c, f) = self.find(path, field)?;
         assert!(c.still || c.clock == clock);
         let (chunk, n, t) = self.last(c, if c.still { i64::MAX } else { at })?;
@@ -341,7 +341,7 @@ impl Side for File {
         Some((t, out.into_iter().map(|x| x.unwrap()).collect()))
     }
 
-    fn clip(&self, path: &str, clock: &str, at: i64) -> Vec<ArrayRef> {
+    pub fn clip(&self, path: &str, clock: &str, at: i64) -> Vec<ArrayRef> {
         let (Some((m, _)), Some((c, f))) = (self.find(path, crate::MARK), self.find(path, crate::FRAME)) else { return vec![] };
         let mut want = vec![];
         if m.clock == clock && c.clock == clock {
@@ -365,7 +365,7 @@ impl Side for File {
         self.gather(&[(c, f, want)]).remove(0).1
     }
 
-    fn table(&self, q: &Ask) -> Answer {
+    pub fn table(&self, q: &Ask) -> Answer {
         let c: Vec<&Chan> = self.chans.iter().filter(|c| !c.layout && q.paths.contains(&c.path) && (c.still || c.clock == q.clock || c.others.contains(&q.clock))).collect();
         assert!(c.iter().all(|c| c.still || c.clock == q.clock));
         let at: Vec<(Vec<i64>, Vec<(u32, u32)>)> = c.iter().map(|c| self.places(c)).collect();
@@ -375,7 +375,7 @@ impl Side for File {
         Answer { times, pieces: c.iter().zip(maps).zip(got).map(|((c, rows), g)| Piece { path: c.path.clone(), rows, fields: fields(c, g.1) }).collect() }
     }
 
-    fn all(&self) -> Vec<Table> {
+    pub fn all(&self) -> Vec<Table> {
         self.chans.iter().map(|c| {
             let (t, p) = self.places(c);
             let rows = p.len();

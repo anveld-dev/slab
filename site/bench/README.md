@@ -1,49 +1,51 @@
 # How to repeat the numbers on the page
 
-Every script starts with a note on how to run it. This is the order.
+One program makes everything: `bench`, in [`compare/`](../../compare/README.md). It's written in Blood and uses none of Slab's own code. It runs the finished programs: Slab, Rerun's Rust and C++ libraries, and MCAP's.
 
-## What you need
+```sh
+blood build bench.main -o /tmp/bench       # in Slab's own folder
+/tmp/bench all                             # builds, downloads, prepares, times, and checks the page
+/tmp/bench publish                         # puts the new numbers in site/data
+```
 
-- **`SLAB`**: `blood build slab.tool.main -o slab`. The page used the Slab of 26 December 2026.
-- **`RERUN_NATIVE`**: `cargo build --release` in `compare/native`. It has Rerun 0.47.0's own crates and the `mcap` crate 0.26.0.
-- **`MCAP_CPP`**: `compare/cpp/mcap.cpp`, which records with MCAP's C++ library 2.2.0. The top of the file says how to build it.
-- **Python** with `rerun-sdk` 0.47.0, `mcap`, `numpy`, `pandas`, `pyarrow`, `lz4`, `zstandard`, `xxhash` and `crc32c`.
-- **Linux** with `strace`. The checks on the page also need Node and Google Chrome.
+Those are the steps of `all`, and each can run alone:
+
+| Command | What it does |
+|---|---|
+| `bench build` | Builds Slab and our Rust and C++ code, and downloads Rerun's command line and the C++ libraries |
+| `bench fetch` | Downloads the seven recordings and six test videos |
+| `bench prepare` | Turns each into the files below, and picks what to ask them |
+| `bench run` | Times everything: 7 rounds of `log`, `video`, `tables` and `files`. A round takes 4 or 5 minutes |
+| `bench report` | Puts the rounds together, says who won, and makes `results.json` |
+| `bench demos` | Makes `demo.json` and `columns.json` for [the demos](#the-demos) |
+| `bench page` | Opens a copy of the page in Chrome with the new files, and compares every number on it with the rounds |
+
+**Use a quiet computer.** `bench run` looks for a second first, and stops if other programs keep more than one core busy (`--busy` goes on anyway). The report says how busy it was, and which numbers were unsteady. `bench run log --more --rounds 7` adds rounds to one part.
+
+Everything goes in `compare/out`, or in another folder with `bench --home FOLDER`. While timing, the recordings are copied to memory (`/dev/shm`), about 3 GB. Only what gets recorded goes to a disk.
+
+**You need** Linux, Blood, Rust, a C++ compiler, `git`, `curl` and `strace`. The page's check needs Node and Google Chrome. `cmake` is for two extra programs: Rerun's C++ recorder and Arrow's C++ Parquet reader. Without it they're left out.
 
 ## The recordings
 
-`RECORDINGS` is a folder with a folder for each of them. The names are at the top of `time.py`, and the page's credits say where they come from.
+In `compare/out/data` there's a folder for each. The page's credits say where they come from.
 
-| File | What it is | How it's made |
-|---|---|---|
-| `a.rrd` | As recorded | `compare/mkrrd.py` for the two flight logs. The others come as an `.rrd` |
-| `b.rrd` | Optimized | `rerun rrd optimize a.rrd -o b.rrd` |
-| `i.slab`, `s.slab` | As recorded, and tidied | `slab import a.rrd i.slab`, then `slab tidy i.slab s.slab` |
-| `z.mcap`, `l.mcap`, `n.mcap` | Zstd, LZ4, uncompressed | `RERUN_NATIVE others make a.rrd CLOCK z.mcap l.mcap n.mcap`. The first letter picks which |
-| `mo.txt` | 1,000 single values to ask for | A line has an app, a recording, a path, a field, a clock and a time, with tabs between |
-| `t0.txt`, `t1.txt`, `t2.txt` | Three tables: every moment, gaps filled, and up to 1,000 moments | `prepare` in `compare/race.py` makes ones like these |
+| File | What it is |
+|---|---|
+| `a.rrd` | As recorded. For the two flight logs, `bench` writes it from the `.ulg` file with Rerun's own library |
+| `b.rrd` | After `rerun rrd optimize` |
+| `i.slab`, `s.slab` | As imported, and after `slab tidy` |
+| `z.mcap`, `l.mcap`, `n.mcap` | With Zstd, with LZ4, and uncompressed |
+| `mo.txt` | 1,000 single values to ask for: random fields, each at a random time after its first value |
+| `t0.txt`, `t1.txt`, `t2.txt` | Three tables: every moment, gaps filled, and up to 1,000 moments from when half the fields have a value |
 
 **`b.rrd` has the default settings of `optimize`.** We also tried the `live` profile, a split ratio of 1, that with chunks of 128 KB, and chunks of 16 MB. A split ratio of 1 made single values up to 6.8x faster to read and tables up to 2.4x, but the flight logs grew to over four times their size and one field took four times as long. Slab stayed ahead in every size, field, whole file, single value and table. That was two rounds, one for tables, on a busy computer, so it isn't in `results.json`.
 
-`v/NAME` has the videos, with `b.rrd`, `s.slab`, the MCAP files and `q.txt`: 1,000 jumps, with an app, a recording, a path, a clock and a time on each line. `quad.bin` is the flight log that gets recorded, from `compare/export.py`.
+`v/NAME` has the videos, with `q.txt`: 1,000 jumps to random frames. `quad.bin` is the flight log that gets recorded.
 
-**The question files aren't in the repository,** and neither is the script that picked them at random. With your own, the numbers will be a little different.
+**The published numbers used other questions.** The script that picked them is lost. `bench prepare` picks its own, the same ones every time, so your numbers will be a little different.
 
-`RERUN_NATIVE others check` compares every value in an MCAP with its `.rrd`, and `compare/same.py` does it for Slab.
-
-## The benchmarks
-
-Put it all in memory first (`/dev/shm`), except the folder for the `log` part: that one should be on a disk.
-
-```sh
-for k in 1 2 3 4 5 6 7; do for w in log video tables files; do
-  python3 time.py SLAB RERUN_NATIVE MCAP_CPP RECORDINGS WORK t_${w}_$k.json $w 1
-done; done
-python3 sum.py t_*.json ../data/results.json      # best, middle and worst round, and who won. Prints every draw
-python3 onpage.py t_*.json                        # checks the page and results.json against the rounds
-```
-
-The page used 14 rounds of `log`, because the disk was busy, and 7 of the others. A round takes 4 or 5 minutes. Don't run anything else at the same time if you can help it.
+`rerun-native others check` compares every value in an MCAP with its `.rrd`, and `bench check same` does it for Slab.
 
 ## How we measured
 
@@ -68,16 +70,21 @@ What's unfair:
 - **To `.rrd` and Slab:** for MCAP, "everything" stops at whole messages. The other times include unpacking fields. We also omit Rerun's row IDs from MCAP and pack messages as tightly as we can. ROS or Protobuf messages would be bigger.
 - **All of it:** we built Slab and chose the tests.
 
+**This is about the published numbers.** They're from before `bench`, which leaves out MCAP's Rust recorder. C++ recorded more rows a second in every test and used less memory. Rust only won at the slowest 1% of batch calls, which the page doesn't show. After measuring again, update this section too.
+
 **Every number is in [`data/results.json`](../data/results.json):** the best, middle and worst round of each, and under `against`, who won and by how much. Sizes are in bytes. `slab` is the size after `slab tidy`, and `slab as recorded` the one before.
 
 ## The demos
 
-| Script | What it finds | On the page |
-|---|---|---|
-| `reads.py` (questions in `questions.py`), then `layout.py` | Which bytes a question reads, and what's where in the file | ask for one thing |
-| `columns.py` | What one column costs in each file | pack a column |
-| `flips.py`, then `verify.py` | What the readers say after one flipped bit, and whether `rerun rrd verify` notices | break one bit |
-| `growmcap.py`, then `unfinished.py` | How much of an unfinished file has to be read | pull the plug |
-| `demo.py` | Puts all but `columns.py` together, as `data/demo.json` | |
+`bench demos` runs all of these. Each also runs alone.
 
-`rrd.py`, `slabfile.py` and `walk.py` take the files apart for the others. They don't use any of our Blood code, so they also check that the files are what we say they are.
+| Command | What it finds | On the page |
+|---|---|---|
+| `demo-reads`, then `demo-layout` | Which bytes a question reads, and what's where in the file | ask for one thing |
+| `demo-columns` | What one column costs in each file | pack a column |
+| `demo-flips` | What the readers say after one flipped bit, and whether `rerun rrd verify` notices | break one bit |
+| `demo-unfinished` | How much of an unfinished file has to be read | pull the plug |
+
+They take the files apart by themselves, without any of Slab's own code. So they also check that the files are what we say they are.
+
+The published `demo.json` and `columns.json` are from before `bench`, and used Rerun's and MCAP's Python readers for the last two. `bench` uses their Rust and C++ readers.

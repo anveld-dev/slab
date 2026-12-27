@@ -1,5 +1,5 @@
-/// Writing Parquet. Other people's readers check the files themselves: see compare/parquet_back.py and
-/// compare/parquet_shapes.py. These check the parts they're made of.
+/// Writing Parquet. Other people's readers check the files themselves: `bench check parquet` and
+/// `bench check shapes`, in compare/. These check the parts they're made of.
 namespace slab
 
 /// Reads what Parquet's writer packed: small numbers of `w` bits, lowest first.

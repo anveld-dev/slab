@@ -97,7 +97,7 @@ pub fn Recording.for_copy(r: Recording, incomplete: bool) -> Recording {
 
 /// These warnings survive any further splitting or joining.
 fn original_loss(value: str) -> str {
-    if value == INCOMPLETE_PARENT { return "The source Slab recording was incomplete or damaged. This copy covers only what could be recovered." }
+    if value == INCOMPLETE_PARENT { return "What this was made from was unfinished or damaged, or couldn't be verified. This has only what could be recovered." }
     match value {
         "csv" => "The CSV source is marked incomplete. Some readings are missing or ambiguous. See /csv/report.",
         "otel" => "The OpenTelemetry source is marked incomplete. Some spans, events or attributes are missing. See /otel/report.",

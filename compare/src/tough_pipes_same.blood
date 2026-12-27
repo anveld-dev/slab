@@ -1,0 +1,110 @@
+/// The same from a pipe as from a file. New files get a random ID, so they're compared by what's in them.
+namespace bench.tough.pipes
+
+/// Every command that reads a recording, with one on standard input. `how` is which of the two files that is.
+priv fn from_pipe(b: Bed, i: u64, how: str, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let r: view Rec = b.recs[i]
+    let given: [u8] = if how == "live" { r.live } else { r.tidy }
+    tools(b, r, how, given, mut j)?
+    comparing(b, i, how, given, mut j)?
+    parts(b, r, how, given, mut j)?
+    other_formats(b, r, how, given, mut j)?
+    looking(b, r, how, given, mut j)?
+    a_stretch(b, r, how, given, mut j)?
+}
+
+/// Whether a result on standard output holds the same as a file.
+priv fn holds(b: Bed, name: str, out: [u8], file: str, more: Vec<str>) -> std.sys.Output needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } { b.same(b.put(name, out)?, file, more)? }
+
+priv fn tools(b: Bed, r: Rec, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let w: str = "${r.name} $how"
+    let f: str = b.path("${r.name}.slab")
+    let s: bench.tough.Said = b.run(["filter", "-", "--drop-clock", "log_tick", "--missing-ok", "-o", "-"], given)?
+    j.ok("$w filter", s.good() && s.err.starts_with("Wrote standard output: ") && std.bytes.starts_with(s.out, b"\x89SLAB\r\n\x1a"), s.words())
+    let same: std.sys.Output = holds(b, "${r.name}.$how.f", s.out, f, ["--ignore-clock", "log_tick"])?
+    j.ok("$w filter is right", bench.ok(same), same.stdout)
+    let whole: bench.tough.Said = b.run(["check", b.path("${r.name}.$how.f")], [])?
+    j.ok("$w filter is whole", whole.good(), whole.words())
+    let c: bench.tough.Said = b.run(["combine", "-", b.path("${r.name}.tidy.slab"), "-o", "-"], given)?
+    j.ok("$w combine", c.good(), c.words())
+    let both: std.sys.Output = holds(b, "${r.name}.$how.c", c.out, f, [])?
+    j.ok("$w combine is right", bench.ok(both), both.stdout)
+    let t: bench.tough.Said = b.run(["tidy", "-", "-"], given)?
+    let neat: std.sys.Output = holds(b, "${r.name}.$how.t", t.out, f, [])?
+    j.ok("$w tidy", t.good() && bench.ok(neat), "${t.words()} ${neat.stdout}")
+}
+
+priv fn comparing(b: Bed, i: u64, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let r: view Rec = b.recs[i]
+    let w: str = "${r.name} $how"
+    let f: str = b.path("${r.name}.slab")
+    let s: bench.tough.Said = b.run(["compare", "-", f.clone()], given)?
+    j.ok("$w compare", s.good() && std.bytes.starts_with(s.out, b"The same: "), s.words())
+    let back: bench.tough.Said = b.run(["compare", b.path("${r.name}.tidy.slab"), "-"], given)?
+    j.ok("$w compare the other way", back.good(), back.words())
+    let another: view Rec = b.recs[(i + b.recs.len() - 1) % b.recs.len()]
+    let differ: bench.tough.Said = b.run(["compare", f.clone(), "-", "--show", "1"], another.tidy)?
+    let text: str = std.sys.decode_utf8_lossy(differ.out)
+    j.ok("$w compare with another", differ.code() == 1 && text.contains("B is standard input"), text)
+}
+
+priv fn parts(b: Bed, r: Rec, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let w: str = "${r.name} $how"
+    let d: str = b.path("${r.name}.$how.parts")
+    let s: bench.tough.Said = b.run(["split", "-", "-o", d.clone(), "--parts", "3", "--clock", r.clock.clone(), "--replace"], given)?
+    j.ok("$w split", s.good() && bench.names(d) == ["recording_1.slab", "recording_2.slab", "recording_3.slab"], s.words())
+    let c: bench.tough.Said = b.run(["combine", "$d/recording_1.slab", "$d/recording_2.slab", "$d/recording_3.slab", "-o", "-"], [])?
+    let same: std.sys.Output = holds(b, "${r.name}.$how.b", c.out, b.path("${r.name}.slab"), [])?
+    j.ok("$w back together", c.good() && bench.ok(same), "${c.words()} ${same.stdout}")
+    // Cutting takes scratch space.
+    let again: bench.tough.Said = b.run(["split", "-", "-o", "${d}2", "--parts", "2", "--clock", r.clock.clone(), "--replace"], given)?
+    j.ok("$w split again", again.good(), again.words())
+}
+
+priv fn other_formats(b: Bed, r: Rec, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let w: str = "${r.name} $how"
+    let s: bench.tough.Said = b.run(["export", "-", "-"], given)?
+    j.ok("$w export", s.good() && std.bytes.starts_with(s.out, b"RRF2"), s.words())
+    let back: str = b.path("${r.name}.$how.e2")
+    let made: bench.tough.Said = b.run(["import", b.put("${r.name}.$how.e", s.out)?, back.clone()], [])?
+    j.ok("$w export is right", made.good() && bench.ok(b.same(back, b.path("${r.name}.slab"), [])?), made.words())
+    let m: bench.tough.Said = b.run(["mcap-export", "-", "-"], given)?
+    j.ok("$w mcap-export", m.good() && m.out == r.mcap, m.words())
+}
+
+priv fn looking(b: Bed, r: Rec, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let w: str = "${r.name} $how"
+    let c: bench.tough.Said = b.run(["check", "-"], given)?
+    j.ok("$w check", c.good() && c.err.contains("perfect=true"), c.words())
+    let i: bench.tough.Said = b.run(["info", "-"], given)?
+    j.ok("$w info", i.good() && i.err.contains("rows in"), i.words())
+    // Half read already: what's left isn't a recording.
+    let half: bench.tough.Said = bench.tough.talk(["bash", "-c", r#"exec < "$1"; head -c 5 > /dev/null; exec "$2" check -"#, "-", b.path("${r.name}.slab"), b.slab.clone()], b.env, [])?
+    j.ok("$w from the middle of a file", !half.good(), half.words())
+}
+
+/// A file on standard input is used as it is, and a pipe has to be put aside first. The answer is the same.
+priv fn a_stretch(b: Bed, r: Rec, how: str, given: [u8], mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let w: str = "${r.name} $how"
+    let file: str = b.path(if how == "live" { "${r.name}.slab" } else { "${r.name}.tidy.slab" })
+    let args: Vec<str> = ["filter", "-", "--to", "+1s", "--clock", r.clock.clone(), "-o", "-"]
+    let argv: Vec<str> = ["bash", "-c", r#"exec < "$1"; shift; exec "$@""#, "-", file]
+    for x in b.argv(args) { argv.push(x.clone()) }
+    let a: bench.tough.Said = bench.tough.talk(argv, b.env, [])?
+    j.ok("$w from < FILE, a stretch of time", a.good(), a.words())
+    let c: bench.tough.Said = b.run(args, given)?
+    let same: std.sys.Output = b.same(b.put("${r.name}.$how.s1", a.out)?, b.put("${r.name}.$how.s2", c.out)?, [])?
+    j.ok("$w and from a pipe", c.good() && bench.ok(same), "${c.words()} ${same.stdout}")
+}
+
+/// What isn't a recording yet, on standard input.
+priv fn imports(b: Bed, r: Rec, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let s: bench.tough.Said = b.run(["import", "-", "-"], r.rrd)?
+    let same: std.sys.Output = holds(b, "${r.name}.i", s.out, b.path("${r.name}.slab"), [])?
+    j.ok("${r.name} import", s.good() && bench.ok(same), "${s.words()} ${same.stdout}")
+    let m: bench.tough.Said = b.run(["mcap-import", "-", "-"], r.mcap)?
+    j.ok("${r.name} mcap-import", m.good(), m.words())
+    let from_file: bench.tough.Said = b.run(["mcap-import", b.path("${r.name}.mcap"), b.path("${r.name}.m1")], [])?
+    let alike: std.sys.Output = holds(b, "${r.name}.m2", m.out, b.path("${r.name}.m1"), ["--ignore-name"])?
+    j.ok("${r.name} mcap-import is right", from_file.good() && bench.ok(alike), alike.stdout)
+}

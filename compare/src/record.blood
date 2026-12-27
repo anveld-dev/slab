@@ -1,0 +1,68 @@
+/// `bench record`: recording a flight log to a file, in turns with Rerun's own Rust and C++ libraries.
+///
+/// The log is written REPEATS times over, an hour apart, or a third or a tenth of that for Rerun's slow ways. Rerun can
+/// log a row as a list of numbers or with a field for each, and the first is quicker. Slab also puts everything safely
+/// on the disk every 100 ms, and its times include that. Rerun leaves it to the system.
+namespace bench.record
+
+/// One way to record: what to run, and the file it makes.
+struct Way { name: str, argv: Vec<str>, out: str }
+
+struct Went { rate: f64, work: f64, bytes: f64 }
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--rounds", "--repeats", "--against"], ["--busy"])?
+    let logs: Vec<str> = if f.words.is_empty() { ["${h.data()}/quad.bin"] } else { f.words.clone() }
+    bench.quiet.check(f.has("--busy"))?
+    bench.folder(h.work())?
+    for log in logs {
+        let ways: Vec<Way> = ways(h, log, f.number("--repeats", 20)?, f.builds()?)?
+        let went: Vec<Vec<Went>> = [[] for _ in ways]
+        for _ in 0..f.number("--rounds", 5)? {
+            for i in bench.shuffled(ways.len()) { went[i].push(once(ways[i])?) }
+        }
+        bench.say("${bench.left(bench.stem(log), 26)}${bench.right("middle", 12)}${bench.right("best", 9)}  million rows a second")
+        for i in 0..ways.len() { print(ways[i].name, went[i]) }
+    }
+    0
+}
+
+fn ways(h: bench.Home, log: str, repeats: u64, others: Vec<(str, str)>) -> Vec<Way> needs { std.sys.Fs } fails { bench.Wrong } {
+    let out: Vec<Way> = []
+    for (name, how, less) in [("row, as a list", "list", 3u64), ("row, by field", "fields", 10u64), ("batches", "columns", 1u64)] {
+        let times: str = "${std.num.max(1, repeats / less)}"
+        let (rust, cpp): (str, str) = ("${h.work()}/rust.rrd", "${h.work()}/cpp.rrd")
+        out.push(Way { name: "Rerun Rust, $name", argv: [h.need("rerun-native")?, "record", log.clone(), rust.clone(), "$how", times.clone(), "0"], out: rust })
+        out.push(Way { name: "Rerun C++, $name", argv: [h.need("rerun-cpp")?, log.clone(), cpp.clone(), "$how", times], out: cpp })
+    }
+    let builds: Vec<(str, str)> = [("Slab", h.need("slab")?)]
+    for (label, path) in others { builds.push((label.clone(), path.clone())) }
+    for (label, path) in builds {
+        for what in ["row", "batch"] {
+            let file: str = "${h.work()}/record.slab"
+            out.push(Way { name: "$label, $what", argv: [path.clone(), "log", log.clone(), file.clone(), "$what", "$repeats"], out: file })
+        }
+    }
+    out
+}
+
+/// Rerun's Rust library uses mimalloc, which asks Linux for huge pages. Finding them can take longer than all the rest when
+/// memory is in pieces: up to 8 times slower here. It made no difference to reading or packing.
+fn once(w: Way) -> Went needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let argv: Vec<str> = ["env", "MIMALLOC_ALLOW_THP=0"]
+    for x in w.argv { argv.push(x.clone()) }
+    let out: std.sys.Output = bench.run(argv)?
+    let said: str = "${out.stdout}${out.stderr}"
+    let size: f64 = bench.size(w.out)?.to_f64()
+    if said.contains("rows_s=") {
+        return Went { rate: bench.told(said, "rows_s")?.to_f64() / 1e6, work: bench.told(said, "cpu_ns_row")?.to_f64(), bytes: size / bench.told(said, "rows")?.to_f64() }
+    }
+    Went { rate: bench.before(said, " rows/s")? / 1e6, work: bench.before(said, " ns of processor")?, bytes: size / bench.before(said, " rows\t")? }
+}
+
+fn print(name: str, went: Vec<Went>) needs { std.sys.Stdio } {
+    let rates: Vec<f64> = [w.rate for w in went]
+    let work: f64 = bench.median([w.work for w in went])
+    let bytes: f64 = if went.is_empty() { 0.0 } else { went[0].bytes }
+    bench.say("  ${bench.left(name, 28)}${bench.right(bench.show(bench.median(rates), 2), 8)}${bench.right(bench.show(bench.most(rates), 2), 9)}${bench.right(bench.show(work, 0), 8)} ns of processor a row${bench.right(bench.show(bytes, 1), 7)} bytes a row")
+}

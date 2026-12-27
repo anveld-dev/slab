@@ -224,6 +224,17 @@ test "a file is read whole, and sealing one straight to disk gives the same byte
         std.sys.Fs.make_dir_all(folder)?
         let stuck: bool = try { let _ = save_sealed(folder, f, false)?; false } catch { std.os.Errno { .. } => true, _ => false }
         assert stuck
+        // So does putting a draft somewhere as it is.
+        let x: Draft = Draft.new(to)?
+        defer Draft.close(move x)
+        x.put(f, 5)?
+        x.size += f.len()
+        for safe in [true, false] {
+            let stuck: bool = try { x.place(folder, safe)?; false } catch { std.os.Errno { .. } => true, _ => false }
+            assert stuck && std.sys.Fs.list(folder)?.is_empty() && std.sys.Fs.list(d.path())?.len() == 3
+        }
+        x.place(to, true)?
+        assert whole_file(to)? == f
         assert std.sys.Fs.list(d.path())?.len() == 3
     }
 }
@@ -271,7 +282,7 @@ fn both_ways(d: std.r#test.TempDir, f: Vec<u8>, rounds: [u64]) -> str needs { st
     let (from, to): (str, str) = (d.join("in")?, d.join("out")?)
     std.os.save_atomic(from, f)?
     let w: Writer = Writer.new(5, 8)
-    let want: str = try { story(slab.mcap.import_by(f, "x", 1 << 30, mut w)?) } catch { Damaged { .. } => "no", Refused { why } => { fail Refused { why } } }
+    let want: str = try { story(slab.mcap.import_by(f, from, 1 << 30, mut w)?) } catch { Damaged { .. } => "no", Refused { why } => { fail Refused { why } } }
     if want == "no" {
         for n in rounds {
             let no: bool = try { let _ = slab.mcap.import_file_by(from, to, 5, n, 0)?; false } catch { Damaged { .. } => true, _ => false }
@@ -343,6 +354,111 @@ test "a cut or damaged file imported from disk in rounds loses the same as one i
         // The check value covers every byte before it.
         assert lost >= 58
         assert std.sys.Fs.list(d.path())?.len() == 2
+    }
+}
+
+/// How many times each recording says that something is missing.
+fn marks(rs: Vec<Recording>) -> Vec<u64> { [[0u8 for n in r.notes if n.0 == LOSS_NOTE && n.1 == INCOMPLETE_PARENT].len() for r in rs] }
+
+/// Where the first chunk is, and where the data ends.
+fn landmarks(f: Vec<u8>) -> ((u64, u64), u64) {
+    let (at, chunk): (u64, (u64, u64)) = (8, (0, 0))
+    loop {
+        let to: u64 = at + 9 + std.bytes.load_u64_le(f, at + 1)
+        if f[at] == 15 { return (chunk, at) }
+        if f[at] == 6 && chunk.1 == 0 { chunk = (at + 9, to) }
+        at = to
+    }
+}
+
+/// The same file, but what's at the end of the data is this long. It should be 4.
+fn with_end(f: Vec<u8>, end: u64, n: u64) -> Vec<u8> {
+    let x: Vec<u8> = f[0..end].to_vec()
+    x.push(15); x.push_u64_le(n); x.push_bytes(Vec.zeroed_u8(n)); x.push_bytes(f[end + 13..f.len()])
+    x
+}
+
+/// An MCAP in chunks with check values and a proper end, and ways to break it: what it's called, the file, and whether
+/// something of it is damaged, whether it stops too soon, and whether what comes after the data is all there.
+fn hurt_ones(mut seed: u64) -> Vec<(str, Vec<u8>, bool, bool, bool)> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let f: Vec<u8> = chunky(24, mut seed)?
+    let ((from, to), end) = landmarks(f)
+    f.truncate(end)
+    f.push_bytes(slab.mcap.ending(std.hash.crc32(f)))
+    let bad: Vec<u8> = f.clone()
+    bad[(from + to) / 2] ^= 1
+    let wrong: Vec<u8> = f.clone()
+    wrong[end + 9] ^= 1
+    [
+        ("healthy", f.clone(), false, false, true),
+        ("a damaged chunk", bad.clone(), true, false, true),
+        ("a wrong check value", wrong, true, false, true),
+        ("cut between records", f[0..end].to_vec(), false, true, false),
+        ("cut in a record", f[0..end - 5].to_vec(), false, true, false),
+        ("damaged and cut", bad[0..end - 5].to_vec(), true, true, false),
+        ("an end with nothing in it", with_end(f, end, 0), true, false, false),
+        ("an end that's too short", with_end(f, end, 3), true, false, false),
+        ("an end that's too long", with_end(f, end, 5), true, false, false),
+        ("no footer", f[0..end + 13].to_vec(), false, false, false),
+        ("no last bytes", f[0..f.len() - 3].to_vec(), false, false, false),
+    ]
+}
+
+test "a recording from an MCAP says so if something of it is missing or in doubt, and only then" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (from, to): (str, str) = (d.join("in")?, d.join("out")?)
+        let seed: u64 = 23
+        for (name, f, bad, cut, whole) in hurt_ones(mut seed)? {
+            std.sys.Fs.write(from, f)?
+            let want: Vec<u64> = [if bad || cut { 1 } else { 0 }]
+            // All at once, and in rounds of several sizes, in memory and from disk.
+            for n in [1u64 << 30, 1, 5_000, 70_000] {
+                let w: Writer = Writer.new(5, 8)
+                let t: slab.mcap.Imported = slab.mcap.import_by(f, "x", n, mut w)?
+                w.close()?
+                let (far, _) = slab.mcap.import_file_by(from, to, 5, n, 0)?
+                for x in [t, far] {
+                    assert "$name, $n: ${x.bad > 0 || x.doubtful} ${!x.ended} ${x.complete(from)?}" == "$name, $n: $bad $cut ${whole && !bad}"
+                }
+                assert marks(open(w.take())?.recordings) == want
+                let p: Part = Part.load(to)?
+                defer Part.close(move p)
+                assert marks(p.o.recordings) == want && (p.o.recordings[0].loss() != "") == (bad || cut)
+            }
+        }
+    }
+}
+
+test "damage in one import isn't held against what a file already had, or against layouts" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 8
+        let p: Vec<Part> = []
+        defer close_all(move p)
+        p.push(Part.new(of_all_kinds(mut seed)?[0].clone())?)
+        let ours: Vec<u8> = exported(p)?
+        let (_, end) = landmarks(ours)
+        let w: Writer = Writer.new(5, 8)
+        let r = slab.mcap.import(one_channel("a", "raw", [], ["one", "two"]), "first", mut w)?
+        assert r.ended && r.bad == 0
+        let before: Vec<Recording> = w.recordings.clone()
+        // This one has a recording with notes of its own, and a layout.
+        let r = slab.mcap.import(ours[0..end], "second", mut w)?
+        assert !r.ended
+        let r = slab.mcap.import(one_channel("b", "raw", [], ["three"]), "third", mut w)?
+        assert r.ended
+        w.close()?
+        let o: Opened = open(w.take())?
+        assert o.recordings[0] == before[0] && o.recordings[o.recordings.len() - 1].name == "third"
+        let (runs, layouts): (u64, u64) = (0, 0)
+        for x in o.recordings {
+            let mine: bool = x.name == "run" && !x.is_layout
+            assert marks([x.clone()]) == [if mine { 1u64 } else { 0 }]
+            if mine { runs += 1; assert x.notes.contains(("where", "lab")) }
+            if x.is_layout { layouts += 1 }
+        }
+        assert runs == 1 && layouts == 1
     }
 }
 
@@ -718,6 +834,26 @@ test "JSON that isn't ours stays a message, and rows that don't fit are counted 
         for (name, encoding) in [("slab.Row", "cbor"), ("other", "cbor")] {
             let f: Vec<u8> = one_channel(name, encoding, [("slab:schema", right.clone())], rows)
             assert told_by({ let w: Writer = Writer.new(5, 8); let _ = slab.mcap.import(f, "x", mut w)?; w.close()?; w.take() })? == f
+        }
+    }
+}
+
+test "labels from an export of before they were taken out come back whole" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let s: Schema = Schema.new("steps")
+        s.role = 2; s.ids = true
+        s.field("id:hi", "", .U64); s.field("id:lo", "", .U64); s.field("label", "", .Text)
+        let notes: Vec<(str, str)> = [("slab:schema", encoded(s.packed()))]
+        let (old, new): (str, str) = ("{\"edited\":3000000000,\"edit\":1,\"label\":\"Load\"}", "{\"id:hi\":3000000000,\"id:lo\":1,\"label\":\"Load\"}")
+        let r: Option<slab.mcap.Imported> = .None
+        // Each kind of file has names of its own for the two halves of an ID.
+        for (name, row, good) in [("slab.Label", old.clone(), true), ("slab.Row", new.clone(), true), ("slab.Label", new.clone(), false), ("slab.Row", old.clone(), false)] {
+            let p: Part = mcap_part(one_channel(name, "json", notes, [row.clone()]), mut r)?
+            defer Part.close(move p)
+            assert r is .Some(t) && t.ended && t.bad == (if good { 0 } else { 1 }) && t.rows == (if good { 1 } else { 0 })
+            assert p.o.schemas == [s.clone()] && marks(p.o.recordings) == [if good { 0u64 } else { 1 }]
+            if !good { continue }
+            assert same_values(all_rows(p, 0)?, [col(.U64, [3_000_000_000]), col(.U64, [1]), { let c: Column = Column.new(.Text); c.push_blob(std.bytes.of_str("Load")); c }])
         }
     }
 }

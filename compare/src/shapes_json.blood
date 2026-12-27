@@ -1,0 +1,216 @@
+/// JSON, as far as the check of readings needs it. Numbers stay the text they were, so that nothing about them gets lost.
+namespace bench.shapes
+
+pub enum Json { Null, Yes(bool), Number(str), Text(str), List(Vec<Json>), Object(Vec<(str, Json)>) }
+
+// ---- Writing ----
+
+/// As text with a space after every comma and colon. With `ascii`, everything else is escaped.
+pub fn Json.write(j: Json, ascii: bool) -> str { let out: str = ""; put(mut out, j, ascii); out }
+
+fn put(mut out: str, j: Json, ascii: bool) {
+    match j {
+        .Null => { out.push("null") },
+        .Yes(x) => { out.push(if x { "true" } else { "false" }) },
+        .Number(s) => { out.push(s) },
+        .Text(s) => { quote(mut out, s, ascii) },
+        .List(l) => {
+            out.push("[")
+            for i in 0..l.len() { if i > 0 { out.push(", ") }; put(mut out, l[i], ascii) }
+            out.push("]")
+        },
+        .Object(l) => {
+            out.push("{")
+            for i in 0..l.len() { if i > 0 { out.push(", ") }; quote(mut out, l[i].0, ascii); out.push(": "); put(mut out, l[i].1, ascii) }
+            out.push("}")
+        },
+    }
+}
+
+fn quote(mut out: str, s: str, ascii: bool) {
+    out.push("\"")
+    let at: u64 = 0
+    while at < s.len() {
+        let d: std.text.Decoded = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        if c == 34 { out.push("\\\"") } else if c == 92 { out.push("\\\\") } else if c == 10 { out.push("\\n") } else if c == 9 { out.push("\\t") }
+        else if c < 32 || (ascii && c >= 127) { escape(mut out, c) } else { out.push(s[at..at + d.len]) }
+        at += d.len
+    }
+    out.push("\"")
+}
+
+/// Characters past the first 65,536 take two escapes.
+fn escape(mut out: str, c: u32) {
+    if c >= 0x10000 { escape(mut out, 0xD800 + ((c - 0x10000) >> 10)); escape(mut out, 0xDC00 + ((c - 0x10000) & 0x3FF)); return }
+    out.push("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+}
+
+// ---- Reading ----
+
+/// Text that isn't JSON, and where.
+@derive(Copy, Eq, Show)
+pub struct Odd { at: u64 }
+
+struct Reader { b: Vec<u8>, at: u64 }
+
+/// One value with nothing after it.
+pub fn Json.parse(b: [u8]) -> Json fails { Odd } {
+    let r: Reader = Reader { b: b.to_vec(), at: 0 }
+    let j: Json = r.value(0)?
+    r.space()
+    if r.at < r.b.len() { fail Odd { at: r.at } }
+    j
+}
+
+fn Reader.peek(r: Reader) -> u8 { if r.at < r.b.len() { r.b[r.at] } else { 0 } }
+
+fn Reader.space(mut r: Reader) { while r.at < r.b.len() && (r.b[r.at] == ' ' || r.b[r.at] == '\n' || r.b[r.at] == '\t' || r.b[r.at] == '\r') { r.at += 1 } }
+
+/// Goes past `s`, which has to be next.
+fn Reader.word(mut r: Reader, s: str) fails { Odd } {
+    for i in 0..s.len() { if r.peek() != s.byte(i) { fail Odd { at: r.at } }; r.at += 1 }
+}
+
+fn Reader.value(mut r: Reader, deep: u64) -> Json fails { Odd } {
+    if deep > 100 { fail Odd { at: r.at } }
+    r.space()
+    let c: u8 = r.peek()
+    if c == 'n' { r.word("null")?; return .Null }
+    if c == 't' { r.word("true")?; return .Yes(true) }
+    if c == 'f' { r.word("false")?; return .Yes(false) }
+    if c == '"' { return .Text(r.text()?) }
+    if c == '[' {
+        let l: Vec<Json> = []
+        while r.more('[', ']', l.len())? { l.push(r.value(deep + 1)?) }
+        return .List(move l)
+    }
+    if c == '{' {
+        let l: Vec<(str, Json)> = []
+        while r.more('{', '}', l.len())? {
+            r.space()
+            let k: str = r.text()?
+            r.space(); r.word(":")?
+            l.push((move k, r.value(deep + 1)?))
+        }
+        return .Object(move l)
+    }
+    .Number(r.number()?)
+}
+
+/// Goes past what comes before the next value in a list or object that has `n` so far. False at its end.
+fn Reader.more(mut r: Reader, open: u8, close: u8, n: u64) -> bool fails { Odd } {
+    r.space()
+    if n == 0 { r.at += 1; r.space(); if r.peek() == close { r.at += 1; return false }; return true }
+    let c: u8 = r.peek()
+    if c != close && c != ',' { fail Odd { at: r.at } }
+    r.at += 1
+    c == ','
+}
+
+fn Reader.digits(mut r: Reader) fails { Odd } {
+    let from: u64 = r.at
+    while r.peek() >= '0' && r.peek() <= '9' { r.at += 1 }
+    if r.at == from { fail Odd { at: from } }
+}
+
+fn Reader.number(mut r: Reader) -> str fails { Odd } {
+    let from: u64 = r.at
+    if r.peek() == '-' { r.at += 1 }
+    if r.peek() == '0' { r.at += 1 } else { r.digits()? }
+    if r.peek() == '.' { r.at += 1; r.digits()? }
+    if r.peek() == 'e' || r.peek() == 'E' {
+        r.at += 1
+        if r.peek() == '-' || r.peek() == '+' { r.at += 1 }
+        r.digits()?
+    }
+    std.text.from_utf8_slice(r.b.view_of()[from..r.at]) catch { std.Malformed { .. } => fail Odd { at: from } }
+}
+
+fn Reader.text(mut r: Reader) -> str fails { Odd } {
+    let from: u64 = r.at
+    r.word("\"")?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while r.peek() != '"' {
+        let c: u8 = r.peek()
+        // A 0 is also what's after the end.
+        if c < 32 { fail Odd { at: r.at } }
+        r.at += 1
+        if c != '\\' { out.push_byte(c); continue }
+        let e: u8 = r.peek()
+        r.at += 1
+        if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else if e == 'n' { out.push_byte(10) } else if e == 't' { out.push_byte(9) } else if e == 'r' { out.push_byte(13) } else if e == 'b' { out.push_byte(8) } else if e == 'f' { out.push_byte(12) }
+        else if e == 'u' { r.escaped(mut out)? } else { fail Odd { at: r.at } }
+    }
+    r.at += 1
+    out.to_str() catch { std.Malformed { .. } => fail Odd { at: from } }
+}
+
+fn Reader.hex(mut r: Reader) -> u32 fails { Odd } {
+    let v: u32 = 0
+    for _ in 0..4 {
+        let c: u8 = r.peek()
+        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail Odd { at: r.at } }
+        v = v * 16 + x.to_u32()
+        r.at += 1
+    }
+    v
+}
+
+fn Reader.escaped(mut r: Reader, mut out: std.bytes.Bytes) fails { Odd } {
+    let c: u32 = r.hex()?
+    if c >= 0xDC00 && c < 0xE000 { fail Odd { at: r.at } }
+    if c >= 0xD800 && c < 0xDC00 {
+        r.word("\\u")?
+        let low: u32 = r.hex()?
+        if low < 0xDC00 || low >= 0xE000 { fail Odd { at: r.at } }
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+    }
+    if c < 0x80 { out.push_byte(c.to_u8()) }
+    else if c < 0x800 { out.push_byte((0xC0 | (c >> 6)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else if c < 0x10000 { out.push_byte((0xE0 | (c >> 12)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+    else { out.push_byte((0xF0 | (c >> 18)).to_u8()); out.push_byte((0x80 | ((c >> 12) & 63)).to_u8()); out.push_byte((0x80 | ((c >> 6) & 63)).to_u8()); out.push_byte((0x80 | (c & 63)).to_u8()) }
+}
+
+// ---- Comparing ----
+
+/// Whether two values are the same. The order of an object's fields doesn't matter. A whole number isn't the same as one with a point in it, and
+/// 0.0 isn't the same as -0.0. Numbers with a point can be written in any way that reads back as the same 64 bits.
+pub fn same(a: Json, b: Json) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Yes(x) => b is .Yes(y) && x == y,
+        .Number(x) => if b is .Number(y) { same_number(x, y) } else { false },
+        .Text(x) => if b is .Text(y) { x == y } else { false },
+        .List(x) => if b is .List(y) { same_all(x, y) } else { false },
+        .Object(x) => if b is .Object(y) { same_fields(x, y) } else { false },
+    }
+}
+
+fn same_all(x: Vec<Json>, y: Vec<Json>) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if !same(x[i], y[i]) { return false } }
+    true
+}
+
+/// `x` never has the same name twice, so with as many fields, `y` can't either.
+fn same_fields(x: Vec<(str, Json)>, y: Vec<(str, Json)>) -> bool {
+    if x.len() != y.len() { return false }
+    for f in x {
+        let found: bool = false
+        for g in y { if f.0 == g.0 { if !same(f.1, g.1) { return false }; found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn has_point(s: str) -> bool { s.contains(".") || s.contains("e") || s.contains("E") }
+
+fn same_number(x: str, y: str) -> bool {
+    if has_point(x) != has_point(y) { return false }
+    if !has_point(x) { return x == y }
+    let .Ok(a) = try std.num.parse_f64(x) else { return false }
+    let .Ok(b) = try std.num.parse_f64(y) else { return false }
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}

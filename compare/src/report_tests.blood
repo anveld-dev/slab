@@ -1,0 +1,63 @@
+/// The rules for who wins.
+namespace bench.report_tests
+
+/// One test of one recording: Slab's rounds against those of the optimized `.rrd`.
+fn ended(measure: str, ours: Vec<f64>, theirs: Vec<f64>) -> str fails { bench.Wrong } {
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    for x in ours { bench.rounds.put(mut r, "$measure|abc", "slab", x) }
+    for x in theirs { bench.rounds.put(mut r, "$measure|abc", "rrd optimized", x) }
+    let all: bench.report.Results = bench.report.sum(r)?
+    let sides: Map<str, bench.report.Verdict> = all.against.get_cloned(measure).unwrap_or(Map.new()).get_cloned("abc").unwrap_or(Map.new())
+    let .Some(v) = sides.get_cloned("rrd") else { return "nothing" }
+    "${bench.report.word(v.how)} ${bench.summary.times(v.times)} ${v.why}"
+}
+
+test "less time wins, and only if the middle rounds agree" {
+    assert ended("one field", [2.0, 1.0, 3.0], [4.0, 5.0, 6.0])? == "win 4.0x "
+    assert ended("one field", [4.0, 5.0, 6.0], [2.0, 1.0, 3.0])? == "lose 4.0x "
+    assert ended("one field", [1.0, 9.0, 9.0], [2.0, 3.0, 4.0])? == "same 2.0x turns"
+}
+
+test "times within 10% are a draw" {
+    assert ended("one field", [1.0, 1.0], [1.09, 5.0])? == "same 1.09x close"
+    assert ended("one field", [1.0, 1.0], [1.11, 5.0])? == "win 1.1x "
+}
+
+test "more rows a second is better" {
+    assert ended("row rows/s", [100.0, 400.0, 200.0], [50.0, 40.0, 60.0])? == "win 6.7x "
+}
+
+test "sizes are exact, and can't change between rounds" {
+    assert ended("size", [100.0, 100.0], [101.0, 101.0])? == "win 1.01x "
+    assert ended("size", [100.0], [100.0])? == "same 1.00x equal"
+    let got: str = try { ended("size", [100.0, 101.0], [100.0, 100.0])? } catch { bench.Wrong { why } => why }
+    assert got.contains("changed between rounds")
+}
+
+test "an .rrd gets its better file for each of the three tables" {
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    for i in 0..3 {
+        bench.rounds.put(mut r, "table $i|abc", "slab", 1.0)
+        bench.rounds.put(mut r, "table $i|abc", "rrd as recorded", if i == 0 { 2.0 } else { 9.0 })
+        bench.rounds.put(mut r, "table $i|abc", "rrd optimized", if i == 0 { 9.0 } else { 3.0 })
+    }
+    let json: str = bench.report.json(bench.report.sum(r)?)
+    assert json.contains("\"tables\":{\"abc\":{\"rrd\":[\"win\",2.666667,3,8,\"rrd optimized\"]}}")
+}
+
+test "MCAP's jumps are timed by the only clock it can search by" {
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    bench.rounds.put(mut r, "jump half|abc", "slab", 10.0)
+    bench.rounds.put(mut r, "jump half|abc", "mcap zstd", 900.0)
+    bench.rounds.put(mut r, "own clock half|abc", "mcap zstd", 20.0)
+    let json: str = bench.report.json(bench.report.sum(r)?)
+    assert json.contains("\"against\":{\"jump half\":{\"abc\":{\"mcap\":[\"win\",2,10,20,\"mcap zstd\"]}}}")
+}
+
+test "a size that was looked at once doesn't make it one round" {
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    bench.rounds.put(mut r, "size|abc", "slab", 10.0)
+    for x in [1.0f64, 2.0, 3.0] { bench.rounds.put(mut r, "one field|abc", "slab", x) }
+    let all: bench.report.Results = bench.report.sum(r)?
+    assert (all.fewest, all.most) == (3, 3)
+}

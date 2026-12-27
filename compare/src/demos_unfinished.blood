@@ -1,0 +1,110 @@
+/// How much of an unfinished file has to be read before a program knows what's in it?
+///
+/// A recorder only ever adds to its file, so cutting it anywhere is what `kill -9` would have left there. Everything is
+/// counted with strace: Slab with `slab info`, Rerun with a program that opens the file the way its `RrdReader` does, and
+/// MCAP with its official C++ library.
+namespace bench.demos
+
+/// How often the page's Slab file is cut, and the other two, which are read from front to back anyway.
+const CUTS: u64 = 48
+const FEW: u64 = 4
+/// How often the same drive is logged.
+const DRIVES: u64 = 4
+
+/// A cut of `size` bytes, and how many bytes of it a program read, in how many calls.
+struct Cut { kind: str, size: u64, read: u64, calls: u64, said: str }
+
+struct Growing { slab: str, rrd: str, mcap: str }
+
+fn cuts(slab: str, native: str, mcap: str, g: Growing, work: str) -> Vec<Cut> needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    let jobs: Vec<(str, str, u64)> = []
+    let n: u64 = bench.size(g.slab)?
+    for k in 1..CUTS { jobs.push(("slab", g.slab.clone(), n * k / CUTS + 1234)) }
+    for (kind, path) in [("rrd", g.rrd.clone()), ("mcap", g.mcap.clone())] {
+        let n: u64 = bench.size(path)?
+        for i in 1..FEW { jobs.push((kind.clone(), path.clone(), n * i / FEW + 1234)) }
+    }
+    let out: Vec<Cut> = every(std.tasks.par_map_dynamic(jobs, 1) { j => try cut(slab, native, mcap, j.0, j.1, j.2, work) })?
+    for c in out { bench.say("${bench.left(c.kind, 5)} ${bench.right(bench.count(c.size), 13)} bytes, ${bench.right(bench.count(c.read), 13)} read in ${bench.right(bench.count(c.calls), 6)} calls: ${c.said}") }
+    out
+}
+
+fn cut(slab: str, native: str, mcap: str, kind: str, path: str, size: u64, work: str) -> Cut needs { Hands } fails { bench.Wrong } {
+    let name: str = "$work/cut_${kind}_$size"
+    copy_start(path, name, size)?
+    let argv: Vec<str> = match kind { "slab" => [slab.clone(), "info", name.clone()], "rrd" => [native.clone(), "open", name.clone()], _ => [mcap.clone(), name.clone()] }
+    let c: Cut = counted(argv, name)?
+    remove(name)
+    // If a program could go by an index, the file isn't really unfinished.
+    if kind == "rrd" { sure(c.said.contains("front to back"), "The cut .rrd still has its index")? }
+    if kind == "mcap" { sure(c.said.contains("scanned"), "The cut MCAP still has its summary")? }
+    // Slab lists every channel, from the start of a line, and its fields under it.
+    if kind == "slab" {
+        let n: u64 = 0
+        for l in c.said.lines() { if l.starts_with("/") { n += 1 } }
+        sure(n > 0, "Slab found nothing in $path cut after $size bytes")?
+        c.said = "$n channels"
+    }
+    c.said = letters(c.said.trim().replace("\n", " ").replace("\t", ", "), 90)
+    Cut { kind: kind.clone(), size, ..c }
+}
+
+fn copy_start(from: str, to: str, size: u64) needs { std.sys.Fs } fails { bench.Wrong } {
+    try {
+        let i: std.os.Fd = std.sys.Fs.open(from, .Read)?
+        defer std.sys.Fs.close_quiet(move i)
+        let o: std.os.Fd = std.sys.Fs.open(to, .Truncate)?
+        defer std.sys.Fs.close_quiet(move o)
+        let at: u64 = 0
+        while at < size {
+            let n: u64 = std.num.min(size - at, 1 << 24)
+            std.sys.Fs.write_all(o, std.sys.Fs.read_exact_at(i, at, n)?)?
+            at += n
+        }
+    } catch { std.sys.IoError { path, kind } => fail bench.Wrong { why: "Can't copy $from to $to: $kind $path" } }
+}
+
+/// Runs a program and adds up what it read of a file, wherever in it that was.
+fn counted(argv: Vec<str>, file: str) -> Cut needs { Hands } fails { bench.Wrong } {
+    let log: str = "$file.trace"
+    let all: Vec<str> = ["strace", "-f", "-y", "-e", "trace=pread64,read,preadv,readv,mmap", "-o", log.clone()]
+    for x in argv { all.push(x.clone()) }
+    let said: std.sys.Output = bench.run(all)?
+    let (read, calls) = (0u64, 0u64)
+    for l in of_file(std.text.from_utf8_lossy(bench.read(log)?), real(file)?) {
+        sure(!l.contains("mmap("), "${argv[0]} mapped the file, and that can't be counted")?
+        read += came_back(l) ?? 0
+        calls += 1
+    }
+    remove(log)
+    sure(calls > 0, "${argv[0]} never read $file")?
+    Cut { kind: "", size: 0, read, calls, said: "${said.stdout}${said.stderr}" }
+}
+
+/// Makes the three files: the same drive logged again and again, by Rerun, then by MCAP and Slab from what Rerun has.
+fn grow(slab: str, native: str, drive: str, times: u64, clock: str, work: str) -> Growing needs { Hands } fails { bench.Wrong } {
+    bench.folder(work)?
+    let (rrd, mine, mcap) = ("$work/growing.rrd", "$work/growing.slab", "$work/z.mcap")
+    let _ = bench.run([native.clone(), "again", drive.clone(), "$times", rrd.clone()])?
+    let _ = bench.run([native.clone(), "others", "make", rrd.clone(), clock.clone(), mcap.clone()])?
+    let _ = bench.run([slab.clone(), "import", rrd.clone(), mine.clone()])?
+    Growing { slab: move mine, rrd: move rrd, mcap: move mcap }
+}
+
+/// `demo-unfinished SLAB RERUN_NATIVE MCAP_READ GROWING.slab GROWING.rrd GROWING.mcap WORK OUT.json`
+fn demo_unfinished(a: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_cuts(mut w, cuts(a[1], a[2], a[3], Growing { slab: a[4].clone(), rrd: a[5].clone(), mcap: a[6].clone() }, a[7])?)
+    bench.write(a[8], w.finish())?
+}
+
+/// Size and bytes read of every cut, by format.
+fn write_cuts(mut w: std.json.Writer, all: Vec<Cut>) {
+    w.begin_object()
+    for kind in ["slab", "rrd", "mcap"] {
+        w.key(kind)
+        pairs(mut w, [(c.size, c.read) for c in all if c.kind == kind])
+    }
+    w.end_object()
+}

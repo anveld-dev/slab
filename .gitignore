@@ -1,4 +1,4 @@
 .blood/
 *.bin
 *.out
-__pycache__/
+compare/out/

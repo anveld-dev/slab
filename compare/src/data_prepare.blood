@@ -1,0 +1,210 @@
+/// `bench prepare`: turns the recordings into every format, and picks what to ask them.
+namespace bench.data
+
+/// The programs that make the files.
+pub struct Makers { slab: str, native: str, rerun: str }
+
+/// The MCAP files. The first letter says how they're compressed: with Zstd, with LZ4, or not.
+fn mcaps() -> Vec<str> { ["z.mcap", "l.mcap", "n.mcap"] }
+
+const TABLES: [str; 3] = ["t0.txt", "t1.txt", "t2.txt"]
+
+/// Prepares the recordings and videos that `fetch` got. No names is all of them.
+pub fn prepare(m: Makers, folder: str, names: Vec<str>, again: bool) needs { bench.World } fails { bench.Wrong } {
+    known(names)?
+    for c in bench.rounds.cases() {
+        if !names.is_empty() && !names.contains(c.folder) { continue }
+        let dir: str = "$folder/${c.folder}"
+        if bench.there("$dir/log.ulg") { from_log(m, folder, c, again)? }
+        need("$dir/a.rrd")?
+        fits(read_contents(m, dir)?, c)?
+        recording(m.slab, m.native, m.rerun, dir, "", again)?
+    }
+    for f in bench.rounds.films() {
+        if !names.is_empty() && !names.contains(f.folder) { continue }
+        let dir: str = "$folder/v/${f.folder}"
+        // One of the recordings has video in it.
+        if bench.there("$folder/${f.folder}/a.rrd") { share("$folder/${f.folder}", dir)?; continue }
+        need("$dir/film.mp4")?
+        if again || stale("$dir/a.rrd", "$dir/film.mp4") {
+            put(dir, "a.rrd", { to: str => [m.native.clone(), "data", "film", "$dir/film.mp4", to.clone(), f.folder.clone()] })?
+        }
+        recording(m.slab, m.native, m.rerun, dir, "", again)?
+    }
+}
+
+fn need(path: str) needs { std.sys.Fs } fails { bench.Wrong } { if !bench.there(path) { fail bench.Wrong { why: "$path isn't there. `bench fetch` gets it." } } }
+
+/// A flight log becomes a `LOG.bin` next to the recordings, like `quad.bin`, and an `.rrd` made from that.
+fn from_log(m: Makers, folder: str, c: bench.rounds.Case, again: bool) needs { bench.World } fails { bench.Wrong } {
+    let ulg: str = "$folder/${c.folder}/log.ulg"
+    let log: str = "$folder/${c.folder.replace("_raw", "")}.bin"
+    if again || stale(log, ulg) { bench.write(log, log_bin(bench.read(ulg)?)?)? }
+    let dir: str = "$folder/${c.folder}"
+    if again || stale("$dir/a.rrd", log) { put(dir, "a.rrd", { to: str => [m.native.clone(), "data", "flight", log.clone(), to.clone(), c.recording.clone()] })? }
+}
+
+/// Fails if the recording isn't the one that gets timed.
+fn fits(what: Contents, c: bench.rounds.Case) fails { bench.Wrong } {
+    for f in what.fields { if what.app == c.app && what.id == c.recording && f.path == c.path && f.name == c.field && f.first(c.clock).is_some() { return } }
+    fail bench.Wrong { why: "${c.folder}/a.rrd is ${what.app} ${what.id}, and doesn't have ${c.path} ${c.field} on ${c.clock}" }
+}
+
+/// Makes everything that gets timed from `folder/a.rrd`, whatever recording that is:
+///
+///     b.rrd                       a.rrd after `rerun rrd optimize`
+///     i.slab, s.slab              a.rrd after `slab import`, and that after `slab tidy`
+///     z.mcap, l.mcap, n.mcap      with Zstd, with LZ4 and uncompressed. `clock` is the one they can search by
+///     mo.txt                      1,000 single values to ask for, on `clock`
+///     t0.txt, t1.txt, t2.txt      three tables, on `clock`
+///     q.txt                       1,000 video jumps, if there's video
+///
+/// An empty `clock` is the one with the most rows. That's what the page's numbers are about.
+///
+/// What's there and newer than what it's made from stays, unless `again`. Every format has to give as many answers to the
+/// questions, or they aren't kept.
+pub fn recording(slab: str, rerun_native: str, rerun: str, folder: str, clock: str, again: bool) needs { bench.World } fails { bench.Wrong } {
+    let m: Makers = Makers { slab: slab.clone(), native: rerun_native.clone(), rerun: rerun.clone() }
+    let from: str = "$folder/a.rrd"
+    let missing: Vec<str> = missing_from(folder, from, again)
+    let what: Contents = read_contents(m, folder)?
+    if missing.is_empty() && (what.films.is_empty() || !stale("$folder/q.txt", from)) { bench.say("$folder: there already"); return }
+    let main: str = if clock == "" { what.busiest()? } else { clock.clone() }
+    if missing.contains("b.rrd") { put(folder, "b.rrd", { to: str => [m.rerun.clone(), "rrd", "optimize", from.clone(), "-o", to.clone()] })? }
+    if missing.contains("i.slab") { put(folder, "i.slab", { to: str => [m.slab.clone(), "import", from.clone(), to.clone()] })? }
+    if missing.contains("s.slab") || missing.contains("i.slab") { put(folder, "s.slab", { to: str => [m.slab.clone(), "tidy", "$folder/i.slab", to.clone()] })? }
+    // `optimize` marks which frames a video can start from, and a jump in an MCAP needs the marks.
+    let source: str = if what.marked() { from.clone() } else { "$folder/b.rrd" }
+    for f in mcaps() { if missing.contains(f) { put(folder, f, { to: str => [m.native.clone(), "others", "make", source.clone(), main.clone(), to.clone()] })? } }
+    ask(m, folder, what, main)?
+}
+
+/// Which files to make.
+fn missing_from(folder: str, from: str, again: bool) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = ["b.rrd", "i.slab", "s.slab", "mo.txt"]
+    for f in mcaps() { all.push(f.clone()) }
+    for f in TABLES { all.push(f.clone()) }
+    [f.clone() for f in all if again || stale("$folder/$f", from)]
+}
+
+fn read_contents(m: Makers, folder: str) -> Contents needs { std.sys.Process } fails { bench.Wrong } { contents(bench.run([m.native.clone(), "data", "what", "$folder/a.rrd"])?.stdout)? }
+
+/// Whether every video says which of its frames it can start from.
+fn Contents.marked(c: Contents) -> bool {
+    for f in c.films { if !c.fields.any({ x: Field => x.path == f.path && x.name == "VideoStream:is_keyframe" && !x.empty }) { return false } }
+    true
+}
+
+/// Runs a program that makes a file, which only gets its name once it's done.
+fn put(folder: str, name: str, how: str -> Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    let making: str = "$folder/making"
+    bench.folder(making)?
+    let _ = bench.run(how("$making/$name"))?
+    rename("$making/$name", "$folder/$name")?
+    remove(making)
+    bench.say("$folder/$name: ${bench.show(bench.size("$folder/$name")?.to_f64() / 1e6, 2)} MB")
+}
+
+/// The same files under another name, without copying them.
+fn share(from: str, to: str) needs { bench.World } fails { bench.Wrong } {
+    bench.folder(to)?
+    let argv: Vec<str> = ["ln", "-f", "$from/b.rrd", "$from/s.slab", "$from/q.txt"]
+    for f in mcaps() { argv.push("$from/$f") }
+    argv.push(to.clone())
+    let _ = bench.run(argv)?
+}
+
+/// Whether `path` is missing, or older than what it's made from.
+fn stale(path: str, from: str) -> bool needs { std.sys.Fs } {
+    let a: std.sys.Stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return true }
+    let b: std.sys.Stat = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => return true }
+    a.modified < b.modified
+}
+
+// ---- Questions ----
+
+/// What Slab writes its answers to.
+const ANSWERS: [str; 3] = ["i.slab.values", "s.slab.values", "s.slab.clips"]
+
+/// Picks the questions, and keeps them if every format has as many answers.
+fn ask(m: Makers, folder: str, what: Contents, clock: str) needs { bench.World } fails { bench.Wrong } {
+    let making: str = "$folder/making"
+    bench.folder(making)?
+    let files: Vec<str> = ["mo.txt"]
+    bench.write("$making/mo.txt", std.bytes.of_str(values(what, clock)?))?
+    let three: Vec<str> = tables(what, clock)?
+    for i in 0..TABLES.len() { bench.write("$making/${TABLES[i]}", std.bytes.of_str(three[i]))?; files.push(TABLES[i].clone()) }
+    if !what.films.is_empty() { bench.write("$making/q.txt", std.bytes.of_str(jumps(what)?))?; files.push("q.txt") }
+    let l: Vec<Asked> = asked(m, folder, !what.films.is_empty())
+    let said: Vec<Result<str, bench.Wrong>> = std.tasks.par_map_dynamic(l.view_of(), 1) { a: Asked => try answered(a) }
+    // With video these can be gigabytes.
+    for f in ANSWERS { remove("$making/$f") }
+    let first: Map<str, str> = Map.new()
+    let wrong: Vec<str> = []
+    for i in 0..l.len() {
+        let n: str = match said[i] { .Ok(n) => n.clone(), .Err(e) => fail bench.Wrong { why: e.why.clone() } }
+        if first.get_view(l[i].what) is .Some(x) { if x != n { wrong.push("${l[i].who} has $n ${l[i].what} and not $x") } } else { first.insert(l[i].what.clone(), n) }
+    }
+    if !wrong.is_empty() { fail bench.Wrong { why: "The formats don't agree about $folder/a.rrd, so its questions stay in $making:\n${std.text.join(wrong, "\n")}" } }
+    for f in files { rename("$making/$f", "$folder/$f")? }
+    remove(making)
+    first.for_each { k, n => bench.say("$folder: every format has $n $k") }
+}
+
+/// A program to run, and where in what it says the number of answers is.
+struct Asked { who: str, what: str, argv: Vec<str>, how: How }
+
+@derive(Copy, Eq)
+enum How { Fourth, Second, Before { told: bool } }
+
+const SINGLE: str = "single values"
+const ROWS: str = "rows in the three tables"
+const FRAMES: str = "video frames"
+
+fn asked(m: Makers, folder: str, video: bool) -> Vec<Asked> {
+    let making: str = "$folder/making"
+    let (values, jumps): (str, str) = ("$making/mo.txt", "$making/q.txt")
+    let out: Vec<Asked> = []
+    for f in ["a.rrd", "b.rrd"] {
+        out.push(Asked { who: f.clone(), what: SINGLE, argv: [m.native.clone(), "ask", "$folder/$f", values.clone()], how: .Fourth })
+        out.push(Asked { who: f.clone(), what: ROWS, argv: about_tables(making, [m.native.clone(), "others", "cells", "$folder/$f"]), how: .Second })
+    }
+    for f in ["i.slab", "s.slab"] {
+        out.push(Asked { who: f.clone(), what: SINGLE, argv: [m.slab.clone(), "ask", values.clone(), "$making/$f.values", "$folder/$f"], how: .Before { told: true } })
+        out.push(Asked { who: f.clone(), what: ROWS, argv: about_tables(making, [m.slab.clone(), "tables", "$folder/$f"]), how: .Second })
+    }
+    for f in mcaps() {
+        out.push(Asked { who: f.clone(), what: SINGLE, argv: [m.native.clone(), "others", "ask", "$folder/$f", values.clone()], how: .Fourth })
+        out.push(Asked { who: f.clone(), what: ROWS, argv: about_tables(making, [m.native.clone(), "others", "table", "$folder/$f"]), how: .Second })
+        if video { out.push(Asked { who: f.clone(), what: FRAMES, argv: [m.native.clone(), "others", "clips", "$folder/$f", jumps.clone()], how: .Fourth }) }
+    }
+    if video {
+        out.push(Asked { who: "b.rrd", what: FRAMES, argv: [m.native.clone(), "clips", "$folder/b.rrd", jumps.clone()], how: .Fourth })
+        out.push(Asked { who: "s.slab", what: FRAMES, argv: [m.slab.clone(), "clips", jumps.clone(), "$making/s.slab.clips", "$folder/s.slab"], how: .Before { told: false } })
+    }
+    out
+}
+
+fn about_tables(making: str, argv: Vec<str>) -> Vec<str> { let a: Vec<str> = argv.clone(); for t in TABLES { a.push("$making/$t") }; a }
+
+/// How many answers a program says it found.
+fn answered(a: Asked) -> str needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.run(a.argv)?
+    answers_in(a.how, out.stdout, out.stderr) ?? fail bench.Wrong { why: "Can't find how many answers there are in: ${bench.tail(out.stdout, 300)}${bench.tail(out.stderr, 300)}" }
+}
+
+fn answers_in(how: How, stdout: str, stderr: str) -> Option<str> {
+    match how {
+        .Fourth => { let l: Vec<str> = stdout.lines(); if l.is_empty() { .None } else { l[0].split("\t").get_cloned(3) } },
+        .Second => {
+            let out: Vec<str> = []
+            for l in stdout.lines() { if l.split("\t").get_cloned(1) is .Some(n) { out.push(n) } }
+            if out.len() == TABLES.len { .Some(std.text.join(out, ", ")) } else { .None }
+        },
+        .Before { told } => {
+            let i: u64 = stderr.find(if told { " answered" } else { " frames" }) catch { NotFound { .. } => return .None }
+            let l: Vec<u64> = bench.numbers_in(stderr[0..i])
+            if l.is_empty() { .None } else { .Some("${l[l.len() - 1]}") }
+        },
+    }
+}

@@ -1,0 +1,200 @@
+/// The videos in what `slab dump` and `rerun-native values` write, and the plain search for a clip.
+namespace bench.answers.clips
+
+/// A row ID: its time and its count.
+@derive(Copy, Eq, Ord)
+pub struct Id { time: u64, count: u64 }
+
+/// A frame and its times, by the clocks' names in order. `frame` is none for an empty row.
+pub struct Row { id: Id, times: Vec<(str, i64)>, frame: Option<bench.answers.Span> }
+
+pub fn Row.shown(r: Row, b: [u8]) -> [u8] { if r.frame is .Some(s) { s.of(b) } else { b[0..0] } }
+
+/// A mark on a row, which says it is or isn't a keyframe.
+pub struct Mark { row: Row, yes: bool }
+
+/// The first row of a chunk, and its time by the chunk's first clock.
+@derive(Copy, Eq)
+pub struct Group { time: i64, first: Id }
+
+/// Rows and marks in the order they were logged, and chunks in order of time.
+pub struct Video { rows: Vec<Row>, marks: Vec<Mark>, groups: Vec<Group> }
+
+pub fn Video.empty() -> Video { Video { rows: [], marks: [], groups: [] } }
+
+pub fn Video.marked(v: Video, id: Id) -> bool {
+    let i: u64 = std.slice.partition_point(v.marks.view_of(), { m => m.row.id < id })
+    i < v.marks.len() && v.marks[i].row.id == id
+}
+
+/// When the marks are, each time once.
+pub fn Video.marked_times(v: Video, clock: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for m in v.marks { if m.row.on(clock) is .Some(t) { out.push(t) } }
+    bench.answers.each_once(move out)
+}
+
+/// The row's time by a clock.
+pub fn Row.on(r: Row, clock: str) -> Option<i64> {
+    for (name, t) in r.times { if name == clock { return .Some(t) } }
+    .None
+}
+
+/// Every path with video in it.
+pub fn videos(b: [u8]) -> Map<str, Video> fails { bench.Wrong } {
+    let out: Map<str, Video> = Map.new()
+    for c in bench.answers.same.parse(b)? {
+        let (frames, marks) = (c.values("VideoStream:sample"), c.values("VideoStream:is_keyframe"))
+        if c.clocks == 0 || (frames.is_none() && marks.is_none()) { continue }
+        let v: Video = out.lookup(c.path) ?? Video.empty()
+        let rows: Vec<Row> = rows(c, b)?
+        if marks is .Some(s) {
+            let l: Lists = Lists.read(s, b)?
+            for i in 0..rows.len() { if l.first(i) is .Some(k) { v.marks.push(Mark { row: rows[i].clone(), yes: b[l.inside.from + l.many + k] == 1 }) } }
+        }
+        if frames is .Some(s) {
+            if !rows.is_empty() { v.groups.push(Group { time: number(b, c.columns[0].values, 0), first: rows[0].id }) }
+            let l: Lists = Lists.read(s, b)?
+            let ends: Vec<u64> = l.ends(b)
+            for i in 0..rows.len() { if l.first(i) is .Some(k) { rows[i].frame = .Some(bench.answers.Span { from: ends[k], to: ends[k + 1] }) } }
+            v.rows.append_move(move rows)
+        }
+        out.insert(c.path.clone(), move v)
+    }
+    let names: Vec<str> = [k.clone() for k in out.keys_view()]
+    for k in names {
+        let v: Video = out.lookup(k) ?? Video.empty()
+        v.rows.sort_by { (x: Row, y: Row) -> Ordering => x.id.cmp(y.id) }
+        v.marks.sort_by { (x: Mark, y: Mark) -> Ordering => x.row.id.cmp(y.row.id) }
+        v.groups.sort_by { (x: Group, y: Group) -> Ordering => if x.time != y.time { x.time.cmp(y.time) } else { x.first.cmp(y.first) } }
+        // Marks alone aren't a video.
+        out.remove(k)
+        if !v.rows.is_empty() { out.insert(k.clone(), move v) }
+    }
+    out
+}
+
+/// The IDs and times of a chunk's rows, without the frames.
+fn rows(c: bench.answers.same.Chunk, b: [u8]) -> Vec<Row> fails { bench.Wrong } {
+    let (Option.Some(times), Option.Some(counts)) = (c.values("row time"), c.values("row count")) else { fail bench.Wrong { why: "a chunk of ${c.path} has no row IDs" } }
+    let clocks: Vec<u64> = [i for i in 0..c.clocks]
+    clocks.sort_by { (i: u64, j: u64) -> Ordering => c.columns[i].names[0].cmp(c.columns[j].names[0]) }
+    let out: Vec<Row> = []
+    for i in 0..std.bytes.load_u64_le(b, times.from) {
+        let id: Id = Id { time: std.bytes.load_u64_le(b, spot(b, times, i)), count: std.bytes.load_u64_le(b, spot(b, counts, i)) }
+        out.push(Row { id, times: [(c.columns[k].names[0].clone(), number(b, c.columns[k].values, i)) for k in clocks], frame: .None })
+    }
+    out
+}
+
+/// Where a row of a column of 64-bit numbers is. First comes how many there are, then a byte for each that says if
+/// it's there, and then the numbers.
+fn spot(b: [u8], s: bench.answers.Span, row: u64) -> u64 { s.from + 8 + std.bytes.load_u64_le(b, s.from) + row * 8 }
+
+fn number(b: [u8], s: bench.answers.Span, row: u64) -> i64 { std.bytes.load_i64_le(b, spot(b, s, row)) }
+
+/// A column of lists: how long each is, and the values of them all, one after another. `inside` starts after the
+/// number of values.
+struct Lists { starts: Vec<u64>, many: u64, inside: bench.answers.Span }
+
+fn Lists.read(s: bench.answers.Span, b: [u8]) -> Lists fails { bench.Wrong } {
+    let at: u64 = s.from
+    let n: u64 = bench.answers.take_u64(b, mut at)?
+    let _ = bench.answers.take(b, mut at, n)?
+    let starts: Vec<u64> = [0]
+    for _ in 0..n { starts.push(starts[starts.len() - 1] + bench.answers.take_u32(b, mut at)?) }
+    let many: u64 = bench.answers.take_u64(b, mut at)?
+    if many != starts[n] || at + many > s.to { fail bench.Wrong { why: "a column of lists at byte ${s.from} doesn't add up" } }
+    Lists { starts, many, inside: bench.answers.Span { from: at, to: s.to } }
+}
+
+/// Where the first value of a row is among them all. A frame or a mark is a list with one value.
+fn Lists.first(l: Lists, row: u64) -> Option<u64> { if l.starts[row + 1] > l.starts[row] { .Some(l.starts[row]) } else { .None } }
+
+/// Where each value's bytes start, and where the last one ends, if the values are themselves runs of bytes. Those are
+/// always the last thing in the column.
+fn Lists.ends(l: Lists, b: [u8]) -> Vec<u64> {
+    let sizes: Vec<u64> = [std.bytes.load_u32_le(b, l.inside.from + l.many + i * 4).to_u64() for i in 0..l.many]
+    let total: u64 = 0
+    for n in sizes { total += n }
+    let out: Vec<u64> = [l.inside.to - total]
+    for i in 0..l.many { out.push(out[i] + sizes[i]) }
+    out
+}
+
+// ---- Clips ----
+
+/// Marks that aren't on a keyframe, keyframes without one, and marks that say no. Rows nobody is sure of don't count.
+pub fn misplaced(rows: Vec<Row>, keys: Vec<bool>, unsure: Vec<bool>, marks: Vec<Mark>) -> Vec<str> {
+    let out: Vec<str> = []
+    let j: u64 = 0
+    for i in 0..rows.len() {
+        while j < marks.len() && marks[j].row.id < rows[i].id { out.push("a mark on no frame"); j += 1 }
+        let here: bool = j < marks.len() && marks[j].row.id == rows[i].id
+        if !unsure[i] {
+            if here != keys[i] { out.push("frame $i, ${if here { "marked by us only" } else { "a keyframe without our mark" }}") }
+            else if here && !marks[j].yes { out.push("frame $i, marked as not a keyframe") }
+            else if here && marks[j].row.times != rows[i].times { out.push("frame $i, marked at another time") }
+        }
+        while j < marks.len() && marks[j].row.id == rows[i].id { j += 1 }
+    }
+    for _ in j..marks.len() { out.push("a mark on no frame") }
+    out
+}
+
+/// Chunks that don't start with a keyframe. The first one can't help it, nor can a video without any.
+pub fn ungrouped(rows: Vec<Row>, keys: Vec<bool>, groups: Vec<Group>) -> Vec<u64> {
+    let ids: Vec<Id> = [rows[i].id for i in 0..rows.len() if keys[i]]
+    if ids.is_empty() { return [] }
+    [i for i in 1..groups.len() if !ids.contains(groups[i].first)]
+}
+
+/// The frames of a path in the order one clock plays them: which rows, when, and which are keyframes.
+pub struct Line { rows: Vec<u64>, times: Vec<i64>, keys: Vec<bool> }
+
+pub fn Line.new(rows: Vec<Row>, keys: Vec<bool>, clock: str) -> Line {
+    let all: Vec<(i64, u64)> = []
+    for i in 0..rows.len() { if rows[i].on(clock) is .Some(t) { all.push((t, i)) } }
+    all.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    Line { rows: [x.1 for x in all], times: [x.0 for x in all], keys: [keys[x.1] for x in all] }
+}
+
+/// What it takes to show the picture at a moment: from the last keyframe up to the last frame that isn't later.
+pub fn Line.clip(l: Line, at: i64) -> Option<(u64, u64)> {
+    let last: Option<u64> = .None
+    let to: u64 = 0
+    for i in 0..l.times.len() { if l.times[i] <= at { to = i + 1; if l.keys[i] { last = .Some(i) } } }
+    if last is .Some(from) { .Some((from, to)) } else { .None }
+}
+
+/// A clip as `slab clips` wrote it.
+pub struct Clip { codec: u64, times: Vec<i64>, frames: Vec<bench.answers.Span> }
+
+/// The next answer: its length and then the clip. Nothing if the length is 0.
+pub fn next_clip(b: [u8], mut at: u64) -> Option<Clip> fails { bench.Wrong } {
+    let size: u64 = bench.answers.take_u64(b, mut at)?
+    if size == 0 { return .None }
+    let s: bench.answers.Span = bench.answers.take(b, mut at, size)?
+    let i: u64 = s.from
+    let codec: u64 = bench.answers.take_u64(b, mut i)?
+    let n: u64 = std.bytes.load_u64_le(b, i)
+    let times: bench.answers.Span = bench.answers.take(b, mut i, 8 + n * 9)?
+    let l: Lists = Lists.read(bench.answers.Span { from: i, to: s.to }, b)?
+    let ends: Vec<u64> = l.ends(b)
+    if l.starts.len() != n + 1 { fail bench.Wrong { why: "a clip with $n times and ${l.starts.len() - 1} frames" } }
+    let frames: Vec<bench.answers.Span> = [if l.first(k) is .Some(x) { bench.answers.Span { from: ends[x], to: ends[x + 1] } } else { bench.answers.Span { from: i, to: i } } for k in 0..n]
+    .Some(Clip { codec, times: [number(b, times, k) for k in 0..n], frames })
+}
+
+/// `Longer` starts at an earlier keyframe than it had to.
+@derive(Copy, Eq, std.Show)
+pub enum Fit { Same, Longer, Different }
+
+/// Compares a clip with the frames it should have, from `from` up to `to`.
+pub fn Line.fit(l: Line, rows: Vec<Row>, truth: [u8], c: Clip, ours: [u8], from: u64, to: u64) -> Fit {
+    let n: u64 = c.times.len()
+    if n > to || n < to - from { return .Different }
+    let start: u64 = to - n
+    for i in 0..n { if c.times[i] != l.times[start + i] || c.frames[i].of(ours) != rows[l.rows[start + i]].shown(truth) { return .Different } }
+    if start == from { .Same } else if l.keys[start] { .Longer } else { .Different }
+}

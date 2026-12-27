@@ -1,0 +1,207 @@
+/// Reads PX4's flight logs (`.ulg`), and writes them as a `LOG.bin`, which every program here can record.
+/// The format is at https://docs.px4.io/main/en/dev_log/ulog_file_format
+namespace bench.data
+
+/// A number in a message. `kind` is its type's number in a `LOG.bin`.
+struct Number { name: str, kind: u8, size: u64 }
+
+/// A field as the log describes it. `kind` is a type of number or another format, and `count` is 0 unless it's an array.
+struct Part { kind: str, count: u64, name: str }
+
+/// What one sensor or program logged. `rows` has the messages one after the other, `size` bytes each. In the log they
+/// can have padding at the end, up to `most` bytes.
+struct Topic { name: str, copy: u8, numbers: Vec<Number>, size: u64, most: u64, rows: std.bytes.Bytes }
+
+/// `at` has each topic's place in `topics` by its number in the log, plus 1.
+struct Log { formats: Map<str, Vec<Part>>, topics: Vec<Topic>, at: Vec<u64>, stops: Vec<u64> }
+
+const HEAD: u64 = 16
+const MAGIC: [u8; 7] = [0x55, 0x4C, 0x6F, 0x67, 0x01, 0x12, 0x35]
+const PADDING: str = "_padding"
+
+/// A flight log as a `LOG.bin`:
+///
+///     "LOG2", then how many topics
+///     for each: how many columns and rows, its path, then a type and a name for each column, then the columns
+///
+/// The first column is the time in nanoseconds. Counts are 4 bytes, and a text has its length in 2 bytes before it.
+/// Topics are in order of name. Those without messages are left out.
+pub fn log_bin(ulg: [u8]) -> std.bytes.Bytes fails { bench.Wrong } {
+    let log: Log = read_ulog(ulg)?
+    // Of two with the same name, the last one comes first, as in PX4's own reader.
+    let order: Vec<u64> = [log.topics.len() - 1 - i for i in 0..log.topics.len() if !log.topics[log.topics.len() - 1 - i].rows.is_empty()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => by_name(log.topics[a], log.topics[b]) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ulg.len())
+    out.push_str("LOG2")
+    out.push_u32_le(order.len().to_u32())
+    for i in order { put_topic(mut out, log.topics[i])? }
+    out
+}
+
+fn by_name(a: Topic, b: Topic) -> Ordering {
+    match a.name.cmp(b.name) { .Equal => a.copy.cmp(b.copy), o => o }
+}
+
+fn put_topic(mut out: std.bytes.Bytes, t: Topic) fails { bench.Wrong } {
+    let rows: u64 = t.rows.len() / t.size
+    let (clock, clock_at) = clock_of(t)?
+    out.push_u32_le(t.numbers.len().to_u32())
+    out.push_u32_le(rows.to_u32())
+    put_text(mut out, "${t.name}/${t.copy}")
+    out.push_byte(0)
+    put_text(mut out, "time")
+    for i in 0..t.numbers.len() { if i != clock { out.push_byte(t.numbers[i].kind); put_text(mut out, t.numbers[i].name) } }
+    let b: [u8] = t.rows.view_of()
+    for r in 0..rows { out.push_u64_le(std.bytes.load_u64_le(b, r * t.size + clock_at).wrapping_mul(1000)) }
+    let at: u64 = 0
+    for i in 0..t.numbers.len() {
+        let size: u64 = t.numbers[i].size
+        if i != clock { for r in 0..rows { out.push_bytes(b[r * t.size + at..r * t.size + at + size]) } }
+        at += size
+    }
+}
+
+/// Which number is the time, and where it is in a message.
+fn clock_of(t: Topic) -> (u64, u64) fails { bench.Wrong } {
+    let at: u64 = 0
+    for i in 0..t.numbers.len() {
+        if t.numbers[i].name == "timestamp" && t.numbers[i].size == 8 { return (i, at) }
+        at += t.numbers[i].size
+    }
+    fail bench.Wrong { why: "${t.name} has no time" }
+}
+
+fn put_text(mut out: std.bytes.Bytes, s: str) { out.push_u16_le(s.len().to_u16()); out.push_str(s) }
+
+// ---- Reading ----
+
+/// Stops at damage. A log that ends in the middle of a message is fine, because that's how they end when the power goes.
+fn read_ulog(b: [u8]) -> Log fails { bench.Wrong } {
+    if b.len() < HEAD || !b[0..MAGIC.len()].eq(MAGIC) { fail bench.Wrong { why: "This isn't a .ulg flight log" } }
+    let log: Log = Log { formats: Map.new(), topics: [], at: Vec.filled(65_536, 0), stops: [] }
+    read_until(mut log, b, HEAD, b.len())?
+    // Another part can follow after a crash. The place where it starts can be in the middle of a message.
+    for stop in log.stops.clone() {
+        if stop > b.len() { fail bench.Wrong { why: "Damaged: part of the log starts after its end" } }
+        read_until(mut log, b, stop, b.len())?
+    }
+    log
+}
+
+/// Reads messages up to `end`, or up to where the next part starts.
+fn read_until(mut log: Log, b: [u8], from: u64, end: u64) fails { bench.Wrong } {
+    let at: u64 = from
+    while at + 3 <= end {
+        let next: u64 = at + 3 + std.bytes.load_u16_le(b, at).to_u64()
+        let stop: u64 = next_stop(log, from, end)
+        if next > stop { break }
+        if next == at + 3 || b[at + 2] == 0 { fail bench.Wrong { why: "Damaged at byte $at" } }
+        take(mut log, b[at + 2], b[at + 3..next]) catch { bench.Wrong { why } => fail bench.Wrong { why: "At byte $at: $why" } }
+        at = next
+    }
+}
+
+fn next_stop(log: Log, from: u64, end: u64) -> u64 {
+    for s in log.stops { if s > from { return s } }
+    end
+}
+
+/// Settings, text and dropouts aren't needed here.
+fn take(mut log: Log, kind: u8, b: [u8]) fails { bench.Wrong } {
+    match kind {
+        'B' => take_flags(mut log, b)?,
+        'F' => take_format(mut log, b)?,
+        'A' => take_topic(mut log, b)?,
+        'D' => take_row(mut log, b)?,
+        _ => {},
+    }
+}
+
+fn take_flags(mut log: Log, b: [u8]) fails { bench.Wrong } {
+    if b.len() < 40 { fail bench.Wrong { why: "Damaged flags" } }
+    // The first bit says that more parts follow. We don't know what any other bit would mean.
+    if std.bytes.load_u64_le(b, 8) > 1 { fail bench.Wrong { why: "This log needs a newer reader" } }
+    for i in 0..3 {
+        let stop: u64 = std.bytes.load_u64_le(b, 16 + i * 8)
+        if stop > 0 && b[8] == 1 { log.stops.push(stop) }
+    }
+}
+
+/// `name:type field;type[3] field;`
+fn take_format(mut log: Log, b: [u8]) fails { bench.Wrong } {
+    let s: str = words(b)?
+    let colon: u64 = s.find(":") catch { NotFound { .. } => fail bench.Wrong { why: "Damaged format" } }
+    let parts: Vec<Part> = []
+    let rest: str = s[colon + 1..s.len()].clone()
+    let fields: Vec<str> = rest.split(";")
+    for f in fields { if !f.is_empty() { parts.push(part_of(f)?) } }
+    log.formats.insert(s[0..colon].clone(), move parts)
+}
+
+fn part_of(s: str) -> Part fails { bench.Wrong } {
+    let l: Vec<str> = s.split(" ")
+    if l.len() < 2 { fail bench.Wrong { why: "Damaged field: $s" } }
+    let open: u64 = l[0].find("[") catch { NotFound { .. } => return Part { kind: l[0].clone(), count: 0, name: l[1].clone() } }
+    Part { kind: l[0][0..open].clone(), count: bench.whole(bench.between(l[0], "[", "]") ?? "")?, name: l[1].clone() }
+}
+
+/// From here on, messages with this number are this topic's.
+fn take_topic(mut log: Log, b: [u8]) fails { bench.Wrong } {
+    if b.len() < 3 { fail bench.Wrong { why: "Damaged topic" } }
+    let name: str = words(b[3..b.len()])?
+    let numbers: Vec<Number> = []
+    flatten(mut numbers, log.formats, name, "", 0)?
+    let most: u64 = bytes_in(numbers)
+    while !numbers.is_empty() && numbers[numbers.len() - 1].name.starts_with(PADDING) { let _ = try numbers.pop() }
+    let id: u64 = std.bytes.load_u16_le(b, 1).to_u64()
+    let t: Topic = Topic { name, copy: b[0], size: bytes_in(numbers), most, numbers, rows: std.bytes.Bytes.new() }
+    if t.size == 0 { fail bench.Wrong { why: "${t.name} has no fields" } }
+    if log.at[id] > 0 { log.topics[log.at[id] - 1] = move t; return }
+    log.topics.push(move t)
+    log.at[id] = log.topics.len()
+}
+
+fn bytes_in(l: Vec<Number>) -> u64 { let n: u64 = 0; for x in l { n += x.size }; n }
+
+/// Every number in a format, also those in formats inside it: `gps[0].lat`.
+fn flatten(mut out: Vec<Number>, formats: Map<str, Vec<Part>>, name: str, before: str, depth: u64) fails { bench.Wrong } {
+    if depth > 16 || out.len() > 65_535 { fail bench.Wrong { why: "$name goes too deep" } }
+    let .Some(parts) = formats.get_view(name) else { fail bench.Wrong { why: "Nothing says what's in $name" } }
+    for k in 0..parts.len() {
+        let p: Part = Part { kind: parts[k].kind.clone(), count: parts[k].count, name: parts[k].name.clone() }
+        for i in 0..std.num.max(p.count, 1) {
+            let full: str = if p.count > 0 { "$before${p.name}[$i]" } else { "$before${p.name}" }
+            match number(p.kind) {
+                .Some((kind, size)) => out.push(Number { name: full, kind, size }),
+                .None => flatten(mut out, formats, p.kind, "$full.", depth + 1)?,
+            }
+        }
+    }
+}
+
+/// A type's number in a `LOG.bin`, and its size.
+fn number(kind: str) -> Option<(u8, u64)> {
+    match kind {
+        "int64_t" => .Some((0, 8)),
+        "double" => .Some((1, 8)),
+        "float" => .Some((2, 4)),
+        "int32_t" => .Some((3, 4)),
+        "int16_t" => .Some((4, 2)),
+        "int8_t" | "bool" | "char" => .Some((5, 1)),
+        "uint64_t" => .Some((6, 8)),
+        "uint32_t" => .Some((7, 4)),
+        "uint16_t" => .Some((8, 2)),
+        "uint8_t" => .Some((9, 1)),
+        _ => .None,
+    }
+}
+
+fn take_row(mut log: Log, b: [u8]) fails { bench.Wrong } {
+    let n: u64 = if b.len() < 2 { 0 } else { log.at[std.bytes.load_u16_le(b, 0).to_u64()] }
+    if n == 0 { fail bench.Wrong { why: "A message that belongs to nothing" } }
+    let size: u64 = log.topics[n - 1].size
+    if b.len() - 2 < size || b.len() - 2 > log.topics[n - 1].most { fail bench.Wrong { why: "A message of ${log.topics[n - 1].name} has the wrong size" } }
+    log.topics[n - 1].rows.push_bytes(b[2..2 + size])
+}
+
+fn words(b: [u8]) -> str fails { bench.Wrong } { std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail bench.Wrong { why: "Damaged name" } } }

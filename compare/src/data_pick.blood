@@ -1,0 +1,161 @@
+/// Picks what to ask a recording. Everything is picked at random with a fixed seed, so it's the same every time.
+namespace bench.data
+
+const SEED: u64 = 7
+/// How many single values and video jumps to ask for, and how many moments are in the third table.
+const ASKS: u64 = 1000
+/// Rerun's own notes about a recording are at paths that start with this.
+const NOTES: str = "/__"
+
+/// A clock with its first and last time anywhere in the recording, and how many rows are on it.
+struct Clock { name: str, first: i64, last: i64, rows: u64 }
+
+/// A field and the clocks it was logged on, each with the time of its first value. `empty` if there's never a value in it.
+struct Field { path: str, name: str, clocks: Vec<Since>, empty: bool }
+
+struct Since { clock: str, first: i64 }
+
+/// The time of its first value on a clock, if it has any there.
+fn Field.first(f: Field, clock: str) -> Option<i64> {
+    for s in f.clocks { if s.clock == clock { return .Some(s.first) } }
+    .None
+}
+
+/// A video's frames on one clock, in order.
+struct Film { path: str, clock: str, times: Vec<i64> }
+
+/// What's in a recording, according to Rerun's own reader.
+struct Contents { app: str, id: str, clocks: Vec<Clock>, fields: Vec<Field>, films: Vec<Film> }
+
+/// Reads what `rerun-native data what` prints.
+fn contents(said: str) -> Contents fails { bench.Wrong } {
+    let c: Contents = Contents { app: "", id: "", clocks: [], fields: [], films: [] }
+    for l in said.lines() {
+        let w: Vec<str> = l.split("\t")
+        if w.len() < 3 { fail bench.Wrong { why: "Can't read \"${bench.tail(l, 80)}\"" } }
+        match w[0] {
+            "recording" => { c.app = w[1].clone(); c.id = w[2].clone() },
+            "clock" if w.len() == 5 => c.clocks.push(Clock { name: w[1].clone(), first: whole(w[2])?, last: whole(w[3])?, rows: bench.whole(w[4])? }),
+            "field" | "empty" => c.fields.push(Field { path: w[1].clone(), name: w[2].clone(), clocks: since(w.slice(3, w.len()))?, empty: w[0] == "empty" }),
+            "video" => c.films.push(Film { path: w[1].clone(), clock: w[2].clone(), times: [whole(t)? for t in w.slice(3, w.len())] }),
+            other => fail bench.Wrong { why: "Don't know \"$other\"" },
+        }
+    }
+    c
+}
+
+fn since(w: Vec<str>) -> Vec<Since> fails { bench.Wrong } {
+    if w.len() % 2 != 0 { fail bench.Wrong { why: "A field's clock has no time" } }
+    [Since { clock: w[2 * i].clone(), first: whole(w[2 * i + 1])? } for i in 0..w.len() / 2]
+}
+
+fn whole(s: str) -> i64 fails { bench.Wrong } { std.num.parse_i64(s) catch { _ => fail bench.Wrong { why: "\"$s\" should be a whole number" } } }
+
+fn Contents.clock(c: Contents, name: str) -> Clock fails { bench.Wrong } {
+    for x in c.clocks { if x.name == name { return x.clone() } }
+    fail bench.Wrong { why: "${c.id} has no clock called $name" }
+}
+
+/// The clock with the most rows. The first one by name if several have as many.
+fn Contents.busiest(c: Contents) -> str fails { bench.Wrong } {
+    let best: u64 = 0
+    for i in 0..c.clocks.len() { if c.clocks[i].rows > c.clocks[best].rows { best = i } }
+    if c.clocks.is_empty() { fail bench.Wrong { why: "${c.id} has no clocks" } }
+    c.clocks[best].name.clone()
+}
+
+/// Single values: any field that has values on this clock, all just as likely, at any time from that field's own first
+/// value to the end of the recording. So every question has an answer. From the start of the recording it wouldn't be so:
+/// one stray early time, as in the PX4 log, and most questions would be about when there was nothing yet.
+///
+/// A line has an app, a recording, a path, a field, a clock and a time.
+fn values(c: Contents, clock: str) -> str fails { bench.Wrong } {
+    let end: i64 = c.clock(clock)?.last
+    let some: Vec<(str, i64)> = []
+    for f in c.fields { if !f.empty && !f.path.starts_with(NOTES) { if f.first(clock) is .Some(first) { some.push(("${f.path}\t${f.name}", first)) } } }
+    if some.is_empty() { fail bench.Wrong { why: "Nothing in ${c.id} is on the clock $clock" } }
+    let t: Twister = Twister.seeded(SEED)
+    let out: str = ""
+    for _ in 0..ASKS {
+        let (field, first): (str, i64) = some[t.below(some.len())].clone()
+        let at: i64 = first + t.below((end - first).to_u64() + 1).to_i64()
+        out.push("${c.app}\t${c.id}\t$field\t$clock\t$at\n")
+    }
+    out
+}
+
+/// Three tables: 5 paths at every moment something was logged, 5 more with the gaps
+/// filled in, and 12 at up to 1,000 moments. A table has every field of its paths.
+///
+/// The moments start when half of the table's fields have a value, and not with the recording. In the PX4
+/// log 620 of the 1,000 rows would have nothing in most columns.
+///
+/// The first line has an app, a recording, a clock, how to fill gaps, and which rows. The second has the times, and
+/// after an empty one there's a line for each path and field.
+fn tables(c: Contents, clock: str) -> Vec<str> fails { bench.Wrong } {
+    let k: Clock = c.clock(clock)?
+    let paths: Vec<str> = []
+    for f in c.fields { if !f.path.starts_with(NOTES) && !paths.contains(f.path) { paths.push(f.path.clone()) } }
+    paths.sort()
+    let t: Twister = Twister.seeded(SEED)
+    let n: u64 = paths.len()
+    let gaps: Vec<Field> = c.at(paths, t.sample(n, std.num.min(5, n)))
+    let filled: Vec<Field> = c.at(paths, t.sample(n, std.num.min(5, n)))
+    let moments: Vec<Field> = c.at(paths, t.sample(n, std.num.min(12, n)))
+    let every: str = "${std.i64.MIN}\t${std.i64.MAX}"
+    [table(c, clock, gaps, "gaps", every), table(c, clock, filled, "fill", every),
+     table(c, clock, moments, "fill", spread(half_begun(moments, clock) ?? k.first, k.last))]
+}
+
+/// Every field of the picked paths, in order of the names.
+fn Contents.at(c: Contents, paths: Vec<str>, picked: Vec<u64>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in picked {
+        let l: Vec<Field> = [f.clone() for f in c.fields if f.path == paths[i]]
+        l.sort_by { a, b => a.name.cmp(b.name) }
+        for f in l { out.push(f.clone()) }
+    }
+    out
+}
+
+/// When half of the fields on this clock have a value.
+fn half_begun(l: Vec<Field>, clock: str) -> Option<i64> {
+    let firsts: Vec<i64> = []
+    for f in l { if f.first(clock) is .Some(t) { firsts.push(t) } }
+    firsts.sort()
+    if firsts.is_empty() { .None } else { .Some(firsts[(firsts.len() - 1) / 2]) }
+}
+
+fn table(c: Contents, clock: str, l: Vec<Field>, fill: str, times: str) -> str {
+    let out: str = "${c.app}\t${c.id}\t$clock\t$fill\tall\n$times\n\n"
+    for f in l { out.push("${f.path}\t${f.name}\n") }
+    out
+}
+
+/// Up to 1,000 times, evenly spread. Worked out in floating point like NumPy's `linspace`.
+fn spread(first: i64, last: i64) -> str {
+    let (a, b) = (first.to_f64(), last.to_f64())
+    let step: f64 = (b - a) / (ASKS - 1).to_f64()
+    let out: str = "at"
+    let before: Option<i64> = .None
+    for i in 0..ASKS {
+        let t: i64 = (if i == ASKS - 1 { b } else { i.to_f64() * step + a }).to_i64()
+        if before != .Some(t) { out.push("\t$t") }
+        before = .Some(t)
+    }
+    out
+}
+
+/// Video jumps: every video on every clock gets as many, each to a random frame's time.
+///
+/// A line has an app, a recording, a path, a clock and a time.
+fn jumps(c: Contents) -> str fails { bench.Wrong } {
+    if c.films.is_empty() { fail bench.Wrong { why: "${c.id} has no video" } }
+    let t: Twister = Twister.seeded(SEED)
+    let l: Vec<str> = []
+    for f in c.films {
+        for _ in 0..ASKS / c.films.len() + 1 { l.push("${c.app}\t${c.id}\t${f.path}\t${f.clock}\t${f.times[t.below(f.times.len())]}\n") }
+    }
+    t.shuffle(mut l)
+    std.text.join(l.slice(0, ASKS), "")
+}

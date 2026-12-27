@@ -1,0 +1,86 @@
+/// Is an earlier export ever harmed by one that's killed halfway, or that runs out of room?
+///
+/// FILE is exported first, as an MCAP and as Parquet. Then OTHER_FILE is exported to the same place again and again,
+/// and killed at a random moment. What's there has to be one or the other, whole. Then it's tried with too little room.
+namespace bench.tough.killed
+
+pub const USAGE: str = "killed SLAB WORKDIR FILE.slab OTHER_FILE.slab TIMES"
+
+/// No file can get bigger than this, or than half of the biggest one that's needed, so writing always fails partway.
+priv const LITTLE_ROOM: u64 = 2_048_000
+
+struct Setup { slab: str, work: str, a: str, b: str, times: u64 }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough } fails { bench.Wrong } {
+    let s: Setup = Setup { slab: a[1].clone(), work: a[2].clone(), a: a[3].clone(), b: a[4].clone(), times: bench.whole(a[5])? }
+    bench.folder(s.work)?
+    // Anything else in there would be taken for something left behind, and removed.
+    if !bench.names(s.work).is_empty() { fail bench.Wrong { why: "${s.work} should be empty" } }
+    let r: std.rand.Rng = bench.tough.chance(1, 0)
+    let wrong: u64 = export_over(s, "mcap-export", "x.mcap", mut r)? + export_over(s, "parquet", "x", mut r)?
+    bench.say("$wrong wrong")
+    if wrong > 0 { 1 } else { 0 }
+}
+
+/// What every file in a folder holds, or the one file at `path`: its name and a hash. Empty if nothing is there.
+pub fn sums(path: str) -> Vec<str> needs { std.sys.Fs } fails { bench.Wrong } {
+    if !bench.tough.is_folder(path) {
+        if !(std.sys.Fs.exists(path) ?? false) { return [] }
+        return [sum(path)?]
+    }
+    let out: Vec<str> = []
+    for n in bench.names(path) {
+        for x in sums("$path/$n")? { out.push("$n $x") }
+        // So that an empty folder isn't the same as none.
+        if bench.tough.is_folder("$path/$n") { out.push("$n/") }
+    }
+    out
+}
+
+/// The size of the biggest file at or under a path.
+priv fn biggest(path: str) -> u64 needs { std.sys.Fs } fails { bench.Wrong } {
+    if !bench.tough.is_folder(path) { return bench.size(path)? }
+    let most: u64 = 0
+    for n in bench.names(path) { most = std.num.max(most, biggest("$path/$n")?) }
+    most
+}
+
+priv fn sum(path: str) -> str needs { std.sys.Fs } fails { bench.Wrong } { std.enc.hex_32(std.hash.blake3(bench.read(path)?)) }
+
+priv fn export_over(s: Setup, how: str, name: str, mut r: std.rand.Rng) -> u64 needs { bench.tough.Rough } fails { bench.Wrong } {
+    let at: str = "${s.work}/$name"
+    let new_one: Vec<str> = [s.slab.clone(), how.clone(), s.b.clone(), at.clone()]
+    let old_one: Vec<str> = [s.slab.clone(), how.clone(), s.a.clone(), at.clone()]
+    let long: f64 = bench.tough.timed(new_one)?
+    let new_sums: Vec<str> = sums(at)?
+    let room: u64 = std.num.min(LITTLE_ROOM, biggest(at)? / 2)
+    long = std.f64.max(long, bench.tough.timed(old_one)?)
+    let old_sums: Vec<str> = sums(at)?
+    if new_sums == old_sums { fail bench.Wrong { why: "Both files give the same export, so this can't tell them apart" } }
+    let seen: bench.tough.Tally = bench.tough.Tally.new()
+    let parts: u64 = 0
+    for _ in 0..s.times {
+        bench.tough.kill_after(new_one, r.unit() * long * 1.1)?
+        let now: Vec<str> = sums(at)?
+        let k: str = if now == old_sums { "old" } else if now == new_sums { "new" } else { "BROKEN" }
+        seen.add(k)
+        parts += unfinished(s.work, name)?
+        if k != "old" { bench.tough.gone(at)?; let _ = bench.run(old_one)? }
+    }
+    let x: std.sys.Output = bench.ran(bench.tough.cramped(new_one, room))?
+    let fine: bool = !bench.ok(x) && sums(at)? == old_sums && bench.names(s.work) == [name.clone()]
+    let end: str = if fine { "said so, and the old one is still there" } else { "WRONG" }
+    bench.say("$how: killed ${s.times} times, ${seen.words()}, $parts left something with another name; with no room: $end (${bench.tail(x.stderr.trim(), 80)})")
+    bench.tough.gone(at)?
+    seen.of("BROKEN") + (if fine { 0 } else { 1 })
+}
+
+/// Counts and removes unfinished exports. Those have a name that says so, and nothing else may be there.
+priv fn unfinished(work: str, name: str) -> u64 needs { std.sys.Fs } fails { bench.Wrong } {
+    let l: Vec<str> = bench.tough.others(work, name)
+    for x in l {
+        if !x.starts_with("$name.") || !x.contains(".part") { fail bench.Wrong { why: "$x was left in $work, and nothing says it's unfinished" } }
+        bench.tough.gone("$work/$x")?
+    }
+    l.len()
+}

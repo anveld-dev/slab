@@ -1,0 +1,209 @@
+/// What the benchmark and the checks have in common: running programs, reading files, and printing numbers.
+namespace bench
+
+/// Something that shouldn't happen, in words. It ends the command.
+@derive(std.Show, std.Eq)
+pub struct Wrong { why: str }
+
+/// What nearly everything here needs. `main` provides it.
+pub bundle World = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+// ---- Programs ----
+
+/// Runs a program and gives back how it ended and what it said.
+pub fn ran(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Wrong } {
+    let c: std.sys.Command = std.sys.command(argv[0])
+    for a in argv[1..argv.len()] { c.args.push(a.clone()) }
+    std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "Can't run ${argv[0]}: $kind" } }
+}
+
+/// The same for a program that has to work.
+pub fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Wrong } {
+    let out: std.sys.Output = ran(argv)?
+    if out.status != .Code(0) { fail Wrong { why: "${std.text.join(argv, " ")}\nended with ${ended(out.status)}: ${tail(out.stderr, 800)}${tail(out.stdout, 200)}" } }
+    out
+}
+
+pub fn ok(out: std.sys.Output) -> bool { out.status == .Code(0) }
+
+/// Exit code 0 to 255, or minus the signal.
+pub fn code(e: std.sys.Exit) -> i64 { match e { .Code(c) => c.to_i64(), .Signal(n) => 0 - n.to_i64(), .Unknown => 256 } }
+
+pub fn ended(e: std.sys.Exit) -> str { match e { .Code(c) => "exit code $c", .Signal(n) => "signal $n", .Unknown => "something unknown" } }
+
+/// The last `n` bytes of a text or so, for error messages.
+pub fn tail(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let from: u64 = s.floor_char_boundary(s.len() - n)
+    s[from..s.len()].clone()
+}
+
+// ---- Files ----
+
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Wrong } { std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "Can't read $path: $kind" } } }
+
+pub fn text(path: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let b: Vec<u8> = read(path)?
+    std.text.from_utf8(b) catch { std.Malformed { .. } => fail Wrong { why: "$path isn't text" } }
+}
+
+pub fn write(path: str, b: [u8]) needs { std.sys.Fs } fails { Wrong } { std.sys.Fs.write_atomic(path, b) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "Can't write $path: $kind" } } }
+
+pub fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+pub fn folder(path: str) needs { std.sys.Fs } fails { Wrong } { std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "Can't make $path: $kind" } } }
+
+pub fn size(path: str) -> u64 needs { std.sys.Fs } fails { Wrong } {
+    let s: std.sys.Stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "Can't find $path: $kind" } }
+    s.len
+}
+
+/// The names in a folder, in order. None if it isn't there.
+pub fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let l: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = [e.name.clone() for e in l]
+    out.sort()
+    out
+}
+
+/// `/a/b.rrd` is `b`.
+pub fn stem(path: str) -> str {
+    let l: Vec<str> = path.split("/")
+    let name: str = l[l.len() - 1].clone()
+    let i: u64 = name.len()
+    while i > 1 { i -= 1; if name.byte(i) == '.' { return name[0..i].clone() } }
+    name
+}
+
+/// The same, but the prepared recordings are all called `a` or the like: `/data/abc/a.rrd` is `abc-a`.
+pub fn title(path: str) -> str {
+    let l: Vec<str> = path.split("/")
+    let name: str = stem(path)
+    if name.len() > 1 || l.len() < 2 { name } else { "${l[l.len() - 2]}-$name" }
+}
+
+// ---- Numbers ----
+
+pub fn num(s: str) -> f64 fails { Wrong } { std.num.parse_f64(s.trim()) catch { std.Malformed { .. } => fail Wrong { why: "\"${tail(s, 80)}\" should be a number" } } }
+
+pub fn whole(s: str) -> u64 fails { Wrong } { std.num.parse_u64(s.trim()) catch { _ => fail Wrong { why: "\"${tail(s, 80)}\" should be a whole number" } } }
+
+/// Numbers with tabs between.
+pub fn nums(line: str) -> Vec<f64> fails { Wrong } { [num(x)? for x in line.split("\t")] }
+
+/// The middle one, or halfway between the middle two.
+pub fn median(v: Vec<f64>) -> f64 {
+    let s: Vec<f64> = v.clone()
+    s.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n: u64 = s.len()
+    if n % 2 == 1 { s[n / 2] } else { (s[n / 2 - 1] + s[n / 2]) / 2.0 }
+}
+
+pub fn least(v: Vec<f64>) -> f64 { let x: f64 = std.f64.INFINITY; for y in v { x = std.f64.min(x, y) }; x }
+
+pub fn most(v: Vec<f64>) -> f64 { let x: f64 = std.f64.NEG_INFINITY; for y in v { x = std.f64.max(x, y) }; x }
+
+/// `12345.678` with 1 digit after the point is `12,345.7`.
+pub fn show(x: f64, places: u64) -> str {
+    let s: str = std.text.fmt_f64_fixed(x, places)
+    let start: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let end: u64 = s.find(".") ?? s.len()
+    let out: str = ""
+    for i in 0..s.len() {
+        if i > start && i < end && (end - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+pub fn count(n: u64) -> str { show(n.to_f64(), 0) }
+
+/// The numbers from 0 up to `n` in a random order, so no way to do something always goes first.
+pub fn shuffled(n: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let out: Vec<u64> = [i for i in 0..n]
+    let r: std.rand.Rng = std.rand.seeded(std.sys.Clock.now())
+    for i in 0..n {
+        let j: u64 = i + r.below(n - i)
+        let x: u64 = out[i]
+        out[i] = out[j]
+        out[j] = x
+    }
+    out
+}
+
+/// Fills up with spaces on the left, by characters.
+pub fn right(s: str, n: u64) -> str { let out: str = ""; let w: u64 = wide(s); while out.len() + w < n { out.push(" ") }; out.push(s); out }
+
+pub fn left(s: str, n: u64) -> str { let out: str = s.clone(); let w: u64 = wide(s); while w < n { out.push(" "); w += 1 }; out }
+
+fn wide(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+
+// ---- Words ----
+
+/// The text between the first `a` and the next `b` after it.
+pub fn between(s: str, a: str, b: str) -> Option<str> {
+    let from: u64 = (s.find(a) catch { NotFound { .. } => return .None }) + a.len()
+    let to: u64 = s.find_from(b, from) ?? s.len()
+    .Some(s[from..to].clone())
+}
+
+/// The whole number right after `name=` in what a program said.
+pub fn told(s: str, name: str) -> u64 fails { Wrong } {
+    let want: str = "$name="
+    let at: u64 = 0
+    while true {
+        let i: u64 = s.find_from(want, at) catch { NotFound { .. } => fail Wrong { why: "No $name= in: ${tail(s, 300)}" } }
+        let j: u64 = i + want.len()
+        let k: u64 = j
+        while k < s.len() && is_digit(s.byte(k)) { k += 1 }
+        if k > j && (i == 0 || !is_word(s.byte(i - 1))) { return whole(s[j..k])? }
+        at = j
+    }
+    0
+}
+
+/// The number right before some words, as in `1,000 answered`.
+pub fn before(s: str, words: str) -> f64 fails { Wrong } {
+    let to: u64 = s.find(words) catch { NotFound { .. } => return missing(words, s)? }
+    let from: u64 = to
+    while from > 0 && numeric(s.byte(from - 1)) { from -= 1 }
+    if from == to { return missing(words, s)? }
+    num(s[from..to].clone().replace(",", ""))?
+}
+
+/// The number right after some words, as in `half under 80 ns`.
+pub fn after(s: str, words: str) -> f64 fails { Wrong } {
+    let from: u64 = (s.find(words) catch { NotFound { .. } => return missing(words, s)? }) + words.len()
+    let to: u64 = from
+    while to < s.len() && numeric(s.byte(to)) { to += 1 }
+    // A comma or a point after a number isn't part of it
+    while to > from && (s.byte(to - 1) == ',' || s.byte(to - 1) == '.') { to -= 1 }
+    if from == to { return missing(words, s)? }
+    num(s[from..to].clone().replace(",", ""))?
+}
+
+fn numeric(b: u8) -> bool { (b >= '0' && b <= '9') || b == '.' || b == ',' }
+
+fn missing(words: str, s: str) -> f64 fails { Wrong } { fail Wrong { why: "There's no number at \"$words\" in: ${tail(s, 400)}" } }
+
+/// Every whole number in a text, in order. Commas inside a number don't count.
+pub fn numbers_in(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_digit(s.byte(i)) { i += 1; continue }
+        let v: u64 = 0
+        while i < s.len() && (is_digit(s.byte(i)) || (s.byte(i) == ',' && i + 1 < s.len() && is_digit(s.byte(i + 1)))) {
+            if s.byte(i) != ',' { v = v * 10 + (s.byte(i) - '0').to_u64() }
+            i += 1
+        }
+        out.push(v)
+    }
+    out
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_word(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+pub fn say(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }

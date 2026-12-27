@@ -1,0 +1,238 @@
+/// Odd-shaped readings and plain messages, there and back through MCAP files and out as Parquet.
+namespace bench.shapes
+
+/// When the first plain message was.
+const SAID: u64 = 1_700_000_000_000_000_500
+const MESSAGES: str = "/said"
+
+/// A channel of rows. With a clock, the first field is when each row was, and `times` has the same.
+struct Channel { path: str, fields: Vec<Field>, rows: Vec<Vec<Value>>, times: Vec<u64>, clocks: u32 }
+
+fn channels(mut d: Dice, unit: str) -> Vec<Channel> {
+    let from: u64 = if unit == "unix ns" { 1_700_000_000_000_000_000 } else { 0 }
+    let n: u64 = 1 + d.below(299)
+    let times: Vec<u64> = [from + d.below(10_000) * 1000 for _ in 0..n]
+    times.sort()
+    let clock: Field = Field { name: "t", kind: .I64, unit: unit.clone() }
+    let fields: Vec<Field> = [clock.clone()]
+    let names: [str; 3] = ["v", "w", "t"]
+    for _ in 0..1 + d.below(4) { let k: u64 = d.below(3); fields.push(made_up_field(mut d, names[k], 0)) }
+    let rows: Vec<Vec<Value>> = []
+    for t in times {
+        let r: Vec<Value> = [.Number(t)]
+        for i in 1..fields.len() { r.push(made_up(mut d, fields[i])) }
+        rows.push(move r)
+    }
+    let out: Vec<Channel> = [Channel { path: "/arm", fields: move fields, rows: move rows, times: move times, clocks: 1 }]
+    if d.chance(50) { out.push(Channel { path: "/fixed", fields: [Field { name: "v", kind: .Text }], rows: [[.Text("always")]], times: [], clocks: 0 }) }
+    if d.chance(30) { out.push(Channel { path: "/nothing", fields: [move clock, Field { name: "v", kind: .F64 }], rows: [], times: [], clocks: 1 }) }
+    out
+}
+
+// ---- The file ----
+
+/// A message as `shapes-mcap-write` and `shapes-mcap-read` have it. See `Plan` in `ask_shapes.rs`.
+@derive(Eq)
+struct Message { logged: u64, published: u64, data: Vec<u8> }
+
+/// A list of what goes in an MCAP: the channels, which take turns to put in a few messages each.
+fn plan(mut d: Dice, about: Vec<u8>, channels: Vec<Channel>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push('O')
+    let how: [str; 3] = ["zstd", "lz4", ""]
+    let k: u64 = d.below(3)
+    put_text(mut b, how[k])
+    let sizes: [u64; 3] = [200, 5000, 1_000_000]
+    k = d.below(3)
+    b.push_u64_le(sizes[k])
+    let left: Vec<Vec<Message>> = []
+    if d.chance(70) {
+        put_channel(mut b, MESSAGES, "text", "", "", [("k", "v")])
+        left.push([Message { logged: SAID + i, published: SAID + i, data: std.bytes.of_str("hello $i") } for i in 0..20])
+    }
+    for c in channels {
+        put_channel(mut b, c.path, "json", "slab.X", "{\"type\":\"object\"}", [("slab:schema", std.enc.base64_str(described(c.path, c.fields, c.clocks), .Standard)), ("slab:about", std.enc.base64_str(about, .Standard))])
+        left.push([Message { logged: 7, published: 7, data: std.bytes.of_str(row(c.fields, r).write(d.chance(50))) } for r in c.rows])
+    }
+    let next: Vec<u64> = Vec.filled(left.len(), 0u64)
+    let open: Vec<u64> = [i for i in 0..left.len()]
+    while !open.is_empty() {
+        let o: u64 = d.below(open.len())
+        let c: u64 = open[o]
+        let to: u64 = std.num.min(next[c] + 1 + d.below(39), left[c].len())
+        for i in next[c]..to { put_message(mut b, c, left[c][i]) }
+        next[c] = to
+        if to == left[c].len() { let _ = open.remove(o) ?? c }
+    }
+    b
+}
+
+fn put_channel(mut b: Vec<u8>, topic: str, encoding: str, schema: str, text: str, notes: Vec<(str, str)>) {
+    b.push('C')
+    put_text(mut b, topic); put_text(mut b, encoding); put_text(mut b, schema)
+    put_text(mut b, if text.is_empty() { "" } else { "jsonschema" }); put_text(mut b, text)
+    put_notes(mut b, notes)
+}
+
+fn put_message(mut b: Vec<u8>, channel: u64, m: Message) {
+    b.push('M')
+    b.push_u16_le(channel.to_u16()); b.push_u64_le(m.logged); b.push_u64_le(m.published); b.push_u32_le(m.data.len().to_u32()); b.push_bytes(m.data)
+}
+
+/// What came out of an MCAP for one topic.
+struct Topic { name: str, encoding: str, notes: Vec<(str, str)>, messages: Vec<Message> }
+
+/// Reads such a list front to back.
+struct Taker { b: Vec<u8>, at: u64 }
+
+fn Taker.take(mut t: Taker, n: u64) -> Vec<u8> fails { bench.Wrong } {
+    if n > t.b.len() - t.at { fail bench.Wrong { why: "shapes-mcap-read's list is cut short" } }
+    t.at += n
+    t.b.slice(t.at - n, t.at)
+}
+fn Taker.number(mut t: Taker, n: u64) -> u64 fails { bench.Wrong } { let v: u64 = 0; let b: Vec<u8> = t.take(n)?; for i in 0..n { v = v | (b[i].to_u64() << (i * 8)) }; v }
+fn Taker.blob(mut t: Taker) -> Vec<u8> fails { bench.Wrong } { let n: u64 = t.number(4)?; t.take(n)? }
+fn Taker.text(mut t: Taker) -> str fails { bench.Wrong } { let b: Vec<u8> = t.blob()?; std.text.from_utf8(b) catch { std.Malformed { .. } => fail bench.Wrong { why: "Text in an MCAP that isn't UTF-8" } } }
+
+const CHANNEL: u64 = 67
+
+/// Two channels can't have the same topic here.
+fn topics(b: Vec<u8>) -> Vec<Topic> fails { bench.Wrong } {
+    let t: Taker = Taker { b: b.clone(), at: 0 }
+    let out: Vec<Topic> = []
+    while t.at < t.b.len() {
+        if t.number(1)? == CHANNEL {
+            let (name, encoding): (str, str) = (t.text()?, t.text()?)
+            for x in out { if x.name == name { fail bench.Wrong { why: "$name is there twice" } } }
+            for _ in 0..3 { let _ = t.blob()? }
+            let n: u64 = t.number(4)?
+            out.push(Topic { name: move name, encoding: move encoding, notes: [(t.text()?, t.text()?) for _ in 0..n], messages: [] })
+        } else {
+            let c: u64 = t.number(2)?
+            out[c].messages.push(Message { logged: t.number(8)?, published: t.number(8)?, data: t.blob()? })
+        }
+    }
+    out
+}
+
+fn read_mcap(t: Tools, path: str) -> Vec<Topic> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let list: str = "$path.list"
+    let _ = ask([t.native.clone(), "shapes-mcap-read", path.clone(), list.clone()])?
+    let b: Vec<u8> = bench.read(list)?
+    gone(list)?
+    topics(b)?
+}
+
+fn Topic.note(t: Topic, key: str) -> str { for n in t.notes { if n.0 == key { return n.1.clone() } }; "" }
+
+fn find(l: Vec<Topic>, name: str) -> Option<view Topic> { for i in 0..l.len() { if l[i].name == name { return .Some(l[i]) } }; .None }
+
+// ---- Checking ----
+
+/// What a recording is about, in the first file.
+struct About { app: str, name: str, notes: Vec<(str, str)> }
+
+fn About.packed(a: About) -> Vec<u8> { recording(a.app, a.name, a.notes) }
+
+struct Reading { seed: u64, rows: u64, bad: Vec<str> }
+
+/// Is every channel as it was, with its notes, its rows and where on the timeline a player shows them?
+fn compare_mcap(mut bad: Vec<str>, about: About, unit: str, all: Vec<Channel>, first: Vec<Topic>, got: Vec<Topic>) {
+    let none: Vec<Message> = []
+    let was: Vec<Message> = if find(first, MESSAGES) is .Some(x) { x.messages.clone() } else { none.clone() }
+    let now: Vec<Message> = if find(got, MESSAGES) is .Some(x) { x.messages.clone() } else { none.clone() }
+    if was != now { bad.push("messages differ") }
+    // Times are dates if anything has one, or else count from the start. What has neither gets the earliest there is.
+    let dates: Vec<u64> = [m.logged for m in was]
+    if unit == "unix ns" { for c in all { for t in c.times { dates.push(t) } } }
+    let on: str = if !dates.is_empty() || unit == "count" { "unix ns" } else { "ns" }
+    if dates.is_empty() && unit == "ns" { for c in all { for t in c.times { dates.push(t) } } }
+    let start: u64 = if dates.is_empty() { 0 } else { dates[0] }
+    for t in dates { start = std.num.min(start, t) }
+    for x in got { if x.name != MESSAGES && !has_channel(all, x.name) { bad.push("${x.name} wasn't there before") } }
+    for c in all {
+        let .Some(x) = find(got, c.path) else { if !c.rows.is_empty() { bad.push("${c.path} is gone") }; continue }
+        compare_rows(mut bad, c, x)
+        if c.rows.is_empty() { continue }
+        if x.note("slab:app") != about.app || x.note("slab:recording") != about.name || x.note("made by") != MAKER || x.note("note") != about.notes[0].1 { bad.push("${c.path}: different notes") }
+        if x.note("slab:schema") != std.enc.base64_str(described(c.path, c.fields, c.clocks), .Standard) || x.note("slab:about") != std.enc.base64_str(about.packed(), .Standard) { bad.push("${c.path}: a different description") }
+        for i in 0..std.num.min(c.rows.len(), x.messages.len()) {
+            let when: u64 = if c.clocks > 0 && unit == on { c.times[i] } else { start }
+            if x.messages[i].logged != when { bad.push("${c.path}: row $i is at ${x.messages[i].logged}, and should be at $when"); break }
+        }
+    }
+}
+
+fn has_channel(all: Vec<Channel>, path: str) -> bool { for c in all { if c.path == path { return true } }; false }
+
+fn compare_rows(mut bad: Vec<str>, c: Channel, x: Topic) {
+    if c.rows.len() != x.messages.len() { bad.push("${c.path}: ${c.rows.len()} rows became ${x.messages.len()}"); return }
+    for i in 0..c.rows.len() {
+        let want: Json = row(c.fields, c.rows[i])
+        let right: bool = try { same(want, Json.parse(x.messages[i].data)?) } catch { Odd { .. } => false }
+        if !right { bad.push("${c.path}: row $i should be ${bench.tail(want.write(false), 300)} and is ${bench.tail(std.text.from_utf8_lossy(x.messages[i].data), 300)}"); return }
+    }
+}
+
+/// All the files in a folder and the ones in it.
+fn walk(mut out: Vec<str>, dir: str, at: str) needs { std.sys.Fs } fails { bench.Wrong } {
+    for e in std.sys.Fs.list(dir) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't list $dir: $kind" } } {
+        if e.kind is .Dir { walk(mut out, "$dir/${e.name}", "$at${e.name}/")? } else { out.push("$at${e.name}") }
+    }
+}
+
+/// Does the list of tables name every file, and does each one have as many rows as it should?
+fn compare_tables(mut bad: Vec<str>, t: Tools, folder: str, all: Vec<Channel>) needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let files: Vec<str> = []
+    walk(mut files, folder, "")?
+    let listed: Vec<str> = ["about/tables.parquet"]
+    let rows: Map<str, str> = Map.new()
+    for l in ask([t.native.clone(), "shapes-tables", folder.clone()])?.lines() {
+        let x: Vec<str> = l.split("\t")
+        if x.len() != 5 { fail bench.Wrong { why: "shapes-tables said: $l" } }
+        if !listed.contains(x[2]) { listed.push(x[2].clone()) }
+        if x[3] != x[4] { bad.push("${x[2]} should have ${x[3]} rows, and has ${x[4]}") }
+        if x[0] == "readings" { rows.insert(x[1].clone(), x[4].clone()) }
+    }
+    files.sort(); listed.sort()
+    if files != listed { bad.push("not all files are listed: ${std.text.join(files, " ")} and not ${std.text.join(listed, " ")}") }
+    for c in all { let n: str = rows.lookup(c.path) ?? "no table of"; if n != "${c.rows.len()}" { bad.push("${c.path}: $n rows in Parquet, and it should be ${c.rows.len()}") } }
+}
+
+/// Makes a recording up, and takes it there and back and there again. Its files stay if there's something wrong.
+fn reading(t: Tools, seed: u64) -> Reading needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let d: Dice = Dice { state: seed }
+    let units: [str; 3] = ["unix ns", "ns", "count"]
+    let unit: str = units[d.below(3)].clone()
+    let all: Vec<Channel> = channels(mut d, unit)
+    let about: About = About { app: "app", name: "rec $seed", notes: [("note", "x")] }
+    let at: str = "${t.folder}/reading $seed"
+    let names: Vec<str> = ["plan", "1.mcap", "a.slab", "2.mcap", "b.slab", "3.mcap", "parquet"]
+    let f: Vec<str> = ["$at.$n" for n in names]
+    gone(f[6])?
+    bench.write(f[0], plan(mut d, about.packed(), all))?
+    let _ = ask([t.native.clone(), "shapes-mcap-write", f[0].clone(), f[1].clone()])?
+    let steps: [str; 4] = ["mcap-import", "mcap-export", "mcap-import", "mcap-export"]
+    for i in 0..4 { let _ = ask([t.slab.clone(), steps[i].clone(), f[i + 1].clone(), f[i + 2].clone()])? }
+    let _ = ask([t.slab.clone(), "parquet", f[4].clone(), f[6].clone()])?
+    let bad: Vec<str> = []
+    if bench.read(f[3])? != bench.read(f[5])? { bad.push("a second trip changes it") }
+    compare_mcap(mut bad, about, unit, all, read_mcap(t, f[1])?, read_mcap(t, f[3])?)
+    compare_tables(mut bad, t, f[6], all)?
+    if bad.is_empty() { for x in f { gone(x)? } }
+    let rows: u64 = 0
+    for c in all { rows += c.rows.len() }
+    Reading { seed, rows, bad: move bad }
+}
+
+/// Do odd readings come out of both exports as they went in?
+fn readings(t: Tools, seeds: Vec<u64>) -> u8 needs { bench.World } {
+    let done: Vec<Reading> = std.tasks.for_n_bounded(seeds.len(), AT_ONCE) { i => try { reading(t, seeds[i])? } catch { bench.Wrong { why } => Reading { seed: seeds[i], rows: 0, bad: [why.clone()] } } }
+    let (rows, wrong): (u64, u64) = (0, 0)
+    for r in done {
+        rows += r.rows
+        if !r.bad.is_empty() { wrong += 1; if wrong <= LINES { complain("reading ${r.seed}", r.bad) } }
+    }
+    bench.say("${bench.count(seeds.len())} files, ${bench.count(rows)} rows, there and back as MCAP and out as Parquet, $wrong wrong")
+    if wrong > 0 { 1 } else { 0 }
+}

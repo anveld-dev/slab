@@ -11,21 +11,26 @@ re_chunk = "=0.47.0"
 re_chunk_store = "=0.47.0"
 re_chunk_index = "=0.47.0"
 re_dataframe = "=0.47.0"
+re_protos = "=0.47.0"
 re_query = "=0.47.0"
 re_sdk = "=0.47.0"
+re_sorbet = "=0.47.0"
 re_sdk_types = "=0.47.0"
 re_types_core = "=0.47.0"
+re_video = { version = "=0.47.0", default-features = false }
 re_direct_fetch = "=0.47.0"
 re_async = "=0.47.0"
 re_span = "=0.47.0"
 re_build_info = "=0.47.0"
-arrow = { version = "58", default-features = false, features = ["ipc"] }
-parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "lz4"] }
+arrow = { version = "58", default-features = false, features = ["ipc", "ipc_compression"] }
+parquet = { version = "58", default-features = false, features = ["arrow", "crc", "zstd", "lz4"] }
+re_mp4 = "0.6"
 mcap = { version = "0.26", features = ["zstd", "lz4"] }
 memmap2 = "0.9"
 zstd = "0.14.6"
 lz4 = "1.28"
 crc32fast = "1"
+sha2 = "0.10"
 bytes = "1"
 libc = "0.2"
 tokio = { version = "1", features = ["rt", "net", "time"] }

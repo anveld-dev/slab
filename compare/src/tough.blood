@@ -1,0 +1,27 @@
+/// Rough treatment: programs that are killed, disks that are full, files that are damaged or cut off, and code that's
+/// broken on purpose.
+namespace bench.tough
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    let n: u64 = a.len()
+    match a[0] {
+        "crash" => .Some(if n == 6 { bench.tough.crash.command(a)? } else { usage(bench.tough.crash.USAGE) }),
+        "killed" => .Some(if n == 6 { bench.tough.killed.command(a)? } else { usage(bench.tough.killed.USAGE) }),
+        "rrd-killed" => .Some(if n >= 5 { bench.tough.rrd_killed.command(a)? } else { usage(bench.tough.rrd_killed.USAGE) }),
+        "tools-killed" => .Some(if n == 4 || n == 5 { bench.tough.tools_killed.command(a)? } else { usage(bench.tough.tools_killed.USAGE) }),
+        "pipes" => .Some(if n == 4 { bench.tough.pipes.command(a)? } else { usage(bench.tough.pipes.USAGE) }),
+        "mutants" => .Some(mutants(a)?),
+        "damage" => .Some(if n == 7 { bench.tough.damage.command(a)? } else { usage(bench.tough.damage.USAGE) }),
+        "cut" => .Some(if n == 6 { bench.tough.cut.command(a)? } else { usage(bench.tough.cut.USAGE) }),
+        _ => .None,
+    }
+}
+
+/// Which changes there are to try depends on the arguments, so it looks at those itself.
+priv fn mutants(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    if a.len() >= 3 && bench.tough.mutants.command(a)? is .Some(code) { return code }
+    usage(bench.tough.mutants.USAGE)
+}
+
+priv fn usage(how: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("usage: bench check $how"); 2 }

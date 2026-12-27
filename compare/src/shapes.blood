@@ -1,0 +1,66 @@
+/// Checks what Slab writes for others to read: Parquet and MCAP files, made from recordings and from tables and readings that are made up.
+/// Other people's libraries read the files. See `compare/native/src/ask_shapes.rs`.
+namespace bench.shapes
+
+const USAGE: str = """
+    usage: bench parquet SLAB NATIVE READER FOLDER FILE.rrd...
+           bench shapes SLAB NATIVE READER FOLDER [HOW_MANY [FIRST_SEED]]
+           bench readings SLAB NATIVE FOLDER [HOW_MANY [FIRST_SEED]]
+    NATIVE is `rerun-native`, and READER is Arrow's C++ Parquet reader, or `-` to go without it. FOLDER is for the files on the way.
+    """
+
+/// How many recordings are worked on at once. Each one is a few programs, one after the other.
+const AT_ONCE: u64 = 6
+/// Of what's wrong, how much is printed for each recording, and for how many.
+const LINES: u64 = 8
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    let n: u64 = a.len()
+    match a[0] {
+        "parquet" => .Some(if n < 6 { usage() } else { parquet(Tools.new(a[1], a[2], a[3], a[4])?, a.slice(5, n))? }),
+        "shapes" => .Some(if n < 5 || n > 7 { usage() } else { shapes(Tools.new(a[1], a[2], a[3], a[4])?, seeds(a, 5, 200)?) }),
+        "readings" => .Some(if n < 4 || n > 6 { usage() } else { readings(Tools.new(a[1], a[2], "-", a[3])?, seeds(a, 4, 100)?) }),
+        _ => .None,
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(USAGE); 2 }
+
+/// The programs, and the folder everything goes in. Without a `reader`, only the Rust library reads the Parquet files.
+struct Tools { slab: str, native: str, reader: Option<str>, folder: str }
+
+fn Tools.new(slab: str, native: str, reader: str, folder: str) -> Tools needs { std.sys.Fs } fails { bench.Wrong } {
+    bench.folder(folder)?
+    Tools { slab: slab.clone(), native: native.clone(), reader: if reader == "-" { .None } else { .Some(reader.clone()) }, folder: folder.clone() }
+}
+
+/// The seeds from the arguments at `k`: how many, and the first one.
+fn seeds(a: Vec<str>, k: u64, usual: u64) -> Vec<u64> fails { bench.Wrong } {
+    let many: u64 = if a.len() > k { bench.whole(a[k])? } else { usual }
+    let first: u64 = if a.len() > k + 1 { bench.whole(a[k + 1])? } else { 0 }
+    if many == 0 { fail bench.Wrong { why: "0 of them would prove nothing" } }
+    [i for i in first..first + many]
+}
+
+/// Runs a program that has to work, and gives back what it printed. The commands here can be hundreds of paths long, so if it fails, only the program and
+/// what it said are told.
+fn ask(argv: Vec<str>) -> str needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.ran(argv)?
+    if !bench.ok(out) { 
+        let what: str = if argv[1].contains("/") { "" } else { " ${argv[1]}" }
+        fail bench.Wrong { why: "${bench.stem(argv[0])}$what ended with ${bench.ended(out.status)}: ${bench.tail(out.stderr, 800).trim()}" }
+    }
+    out.stdout
+}
+
+/// Removes a file or folder, if it's there.
+fn gone(path: str) needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.remove_tree(path) catch { std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail bench.Wrong { why: "Can't remove $path: $kind" } } } }
+
+/// Prints the first few things that are wrong with a recording.
+fn complain(name: str, bad: Vec<str>) needs { std.sys.Stdio } {
+    if bad.is_empty() { return }
+    bench.say("  wrong: $name:")
+    for i in 0..std.num.min(bad.len(), LINES) { bench.say("     ${bad[i]}") }
+    if bad.len() > LINES { bench.say("     and ${bad.len() - LINES} more") }
+}

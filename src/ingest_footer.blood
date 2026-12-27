@@ -29,3 +29,13 @@ pub fn Imported.complete(r: Imported, path: str) -> bool needs { std.os.Libc, st
     }
     std.hash.crc32_from(crc, footer[0..25]) == expected
 }
+
+/// Whether a file that stops too soon was cut short, going by its last bytes. If it still ends the way an MCAP does, it's
+/// damaged in the middle, and there's no telling where the next record starts.
+pub fn Imported.cut_short(r: Imported, path: str) -> bool needs { std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.os.Errno } {
+    if r.ended { return false }
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let size = std.os.regular_file_size(fd)
+    size < 16 || slab.read_span(fd, size - 8, 8)? != MAGIC
+}

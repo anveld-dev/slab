@@ -1,0 +1,338 @@
+/// `tools`: do `split`, `filter` and `combine` give the right data, and the same as Rerun's `rrd split`, `filter` and `merge`?
+///
+/// What comes out of our tools is turned back into `.rrd`, and both sides are read without Slab: every row's ID, times and values.
+/// Each result is held against the original as well, with the rows it should have worked out here.
+///
+/// Screen layouts are only held against the original. Rerun's tools bring old ones up to date, which changes them.
+namespace bench.trips
+
+/// One file being checked: the recording as it was, and where things go. `rec` is which of `old` isn't a screen layout.
+struct Job { p: Programs, name: str, file: str, dir: str, ours: str, old: Map<Which, Map<Place, Rows>>, rec: Which }
+
+pub fn tools(p: Programs, work: str, rest: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let files: Vec<str> = rest.clone()
+    let seed: u64 = 1
+    if (try std.num.parse_u64(files[0])).ok() is .Some(n) { seed = n; files = files.slice(1, files.len()) }
+    if files.is_empty() { return usage() }
+    bench.folder(work)?
+    let sizes: Vec<(u64, str)> = []
+    for f in files { sizes.push((bench.size(f)?, f.clone())) }
+    sizes.sort_by { a, b => a.0.cmp(b.0) }
+    // The two smallest are also put together.
+    let more: u64 = if files.len() > 1 { 1 } else { 0 }
+    let n: u64 = files.len()
+    ending(each(n + more, AT_ONCE) { i => if i < n { try one(p, work, i, files[i], seed) } else { try two(p, work, sizes[0].1, sizes[1].1) } }, n + more)
+}
+
+fn one(p: Programs, work: str, i: u64, file: str, seed: u64) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let name: str = bench.title(file)
+    let dir: str = room(work, i, name)?
+    let ours: str = "$dir/$name.slab"
+    let _ = heard([p.slab.clone(), "import", file.clone(), ours.clone()])?
+    let old: Map<Which, Map<Place, Rows>> = load(p.native, file, "$dir/facts")?
+    let recordings: Vec<Which> = old.keys().filter { k => !k.layout }
+    if recordings.len() != 1 { fail bench.Wrong { why: "$name has ${recordings.len()} recordings, and this needs one" } }
+    let j: Job = Job { p: p.clone(), name: name.clone(), file: file.clone(), dir: dir.clone(), ours, old, rec: recordings[0].clone() }
+    let rand: std.rand.Rng = std.rand.seeded(seed)
+    let r: Report = Report.new()
+    let clocks: Vec<(str, u64)> = clocks_of(j.mine()?)
+    let clock: str = busiest(clocks)?
+    let moments: Vec<i64> = moments_on(j.mine()?, clock)
+    let cuts: Vec<i64> = cuts_in(moments, mut rand)?
+    let said: str = check_split(mut r, j, clock, moments, cuts)?
+    check_whole(mut r, j, clock, cuts)?
+    let path: str = check_paths(mut r, j, mut rand)?
+    let left_out: str = if clocks.len() > 1 { "$path and the clock ${check_clocks(mut r, j, [c.0.clone() for c in clocks], mut rand)?}" } else { path }
+    r.say("$name: ${bench.count(moments.len())} moments on $clock, cut at $cuts; $said; without $left_out; ${bench.count(r.looked)} values looked at, ${r.wrong} wrong")
+    if r.wrong == 0 { clear(dir)? }
+    r
+}
+
+/// The rows of the recording itself.
+fn Job.mine(j: Job) -> view Map<Place, Rows> fails { bench.Wrong } { rows_in(j.old, j.rec)? }
+
+/// The rows of one recording, which has to be there.
+fn rows_in(l: Map<Which, Map<Place, Rows>>, k: Which) -> view Map<Place, Rows> from { l } fails { bench.Wrong } {
+    match l.get_view(k) { .Some(m) => m, .None => fail bench.Wrong { why: "The recording $k is gone" } }
+}
+
+/// The arguments with the program in front, which has to work.
+fn Job.slab(j: Job, a: Vec<str>) needs { std.sys.Process } fails { bench.Wrong } { let all: Vec<str> = [j.p.slab.clone()]; all.append_cloned(a); let _ = heard(all)? }
+
+fn Job.rerun(j: Job, a: Vec<str>) needs { std.sys.Process } fails { bench.Wrong } { let all: Vec<str> = [j.p.rerun.clone(), "rrd"]; all.append_cloned(a); let _ = heard(all)? }
+
+fn Job.load(j: Job, file: str) -> Map<Which, Map<Place, Rows>> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } { load(j.p.native, file, "${j.dir}/facts")? }
+
+/// What's in one of our files, by way of an `.rrd` that Rerun finds nothing wrong with.
+fn Job.back(j: Job, file: str) -> Map<Which, Map<Place, Rows>> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let rrd: str = "${j.dir}/back.rrd"
+    j.slab(["check", file.clone()])?
+    j.slab(["export", file.clone(), rrd.clone()])?
+    j.rerun(["verify", rrd.clone()])?
+    let out: Map<Which, Map<Place, Rows>> = j.load(rrd)?
+    gone(rrd)?
+    out
+}
+
+// ---- Choosing where to cut ----
+
+/// Every clock, and how many times it has.
+fn clocks_of(l: Map<Place, Rows>) -> Vec<(str, u64)> {
+    let out: Map<str, u64> = Map.new()
+    l.for_each { _, r => r.cols.for_each { c, s =>
+        if c.clock {
+            let n: u64 = 0
+            for t in s.there { if t { n += 1 } }
+            out.insert(c.name.clone(), (out.lookup(c.name) ?? 0) + n)
+        }
+    } }
+    out.entries()
+}
+
+/// The clock with the most times. The two that Rerun adds by itself only if there's no other.
+fn busiest(l: Vec<(str, u64)>) -> str fails { bench.Wrong } {
+    let best: Option<u64> = .None
+    for i in 0..l.len() { if (best is .Some(b)) && rank(l[i]) <= rank(l[b]) { continue }; best = .Some(i) }
+    if best is .Some(b) { l[b].0.clone() } else { fail bench.Wrong { why: "Nothing here is on a clock" } }
+}
+
+fn rank(c: (str, u64)) -> (bool, u64) { (c.0 != "log_time" && c.0 != "log_tick", c.1) }
+
+fn moments_on(l: Map<Place, Rows>, clock: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    l.for_each { _, r => let t: Times = r.clock(clock); for i in 0..t.at.len() { if t.there[i] { out.push(t.at[i]) } } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// A moment with a row on it, one just after a row, and one in between.
+fn cuts_in(moments: Vec<i64>, mut rand: std.rand.Rng) -> Vec<i64> fails { bench.Wrong } {
+    if moments.len() < 3 { fail bench.Wrong { why: "Only ${moments.len()} moments, and this needs at least 3" } }
+    let k: Vec<u64> = Vec.from_fn(3) { _ => rand.range_u64(1, moments.len() - 1) }
+    k.sort()
+    let (a, b): (i64, i64) = (moments[k[2]], moments[k[2] + 1])
+    let out: Vec<i64> = [moments[k[0]], moments[k[1]] + 1, a + (b - a) / 2]
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// `flag` in front of every cut.
+fn flagged(flag: str, cuts: Vec<i64>) -> Vec<str> { let out: Vec<str> = []; for c in cuts { out.push(flag.clone()); out.push("$c") }; out }
+
+fn in_folder(dir: str) -> Vec<str> needs { std.sys.Fs } { ["$dir/$n" for n in bench.names(dir)] }
+
+// ---- Splitting ----
+
+fn check_split(mut r: Report, j: Job, clock: str, moments: Vec<i64>, cuts: Vec<i64>) -> str needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let args: Vec<str> = ["split", j.ours.clone(), "-o", "${j.dir}/ours", "--clock", clock.clone()]
+    args.append_cloned(flagged("--at", cuts))
+    j.slab(args)?
+    bench.folder("${j.dir}/theirs")?
+    let args: Vec<str> = ["split", j.file.clone(), "-o", "${j.dir}/theirs", "--timeline", clock.clone()]
+    for c in cuts { args.push("--time=$c") }
+    j.rerun(args)?
+    let parts: Vec<str> = in_folder("${j.dir}/ours")
+    let ends: Vec<i64> = [moments[0]]
+    ends.append_copy(cuts)
+    ends.push(moments[moments.len() - 1] + 1)
+    if parts.len() != ends.len() - 1 { fail bench.Wrong { why: "${j.name} has ${parts.len()} parts, not ${ends.len() - 1}" } }
+    let theirs: Vec<Map<Place, Rows>> = their_parts(j, parts.len())?
+    let (carried, film): (u64, u64) = (0, 0)
+    for i in 0..parts.len() {
+        let (a, b): (u64, u64) = check_part(mut r, j, clock, "${j.name} part ${i + 1}", parts[i], theirs[i], ends[i], ends[i + 1])?
+        carried += a
+        film += b
+    }
+    "${parts.len()} parts with ${bench.count(carried)} rows from before, $film of them video"
+}
+
+/// The recordings in Rerun's parts, in order. Their IDs end with a number.
+fn their_parts(j: Job, n: u64) -> Vec<Map<Place, Rows>> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let found: Map<u64, Map<Place, Rows>> = Map.new()
+    for f in in_folder("${j.dir}/theirs") {
+        for (k, v) in j.load(f)?.into_entries() {
+            if k.layout { continue }
+            let words: Vec<str> = k.recording.split("-")
+            found.insert(bench.whole(words[words.len() - 1])?, v.clone())
+        }
+    }
+    let out: Vec<Map<Place, Rows>> = []
+    for i in 0..n { out.push(found.remove(i) ?? fail bench.Wrong { why: "Rerun made no part $i of ${j.name}" }) }
+    out
+}
+
+/// Checks the part from `start` up to `end`. Gives back how many rows were carried into it, and how many of them video.
+fn check_part(mut r: Report, j: Job, clock: str, what: str, file: str, theirs: Map<Place, Rows>, start: i64, end: i64) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let d: Map<Which, Map<Place, Rows>> = j.back(file)?
+    same_recordings(mut r, what, j.old, d)
+    let ours: view Map<Place, Rows> = rows_in(d, j.rec)?
+    // The rows of this part, and also what isn't on this clock.
+    alike(mut r, "$what against the original", j.mine()?, ours, Match {}, { _, x => within(x.clock(clock), start, end, true) }, { _, x => [!e for e in x.early] })
+    // Only the rows of this part.
+    alike(mut r, "$what against Rerun", theirs, ours, Match { types: false }, { _, x => within(x.clock(clock), start, end, false) }, { _, x => within(x.clock(clock), start, end, false) })
+    same_layouts(mut r, "$what layout", j.old, d)?
+    let (carried, film): (u64, u64) = (0, 0)
+    ours.for_each { place, x =>
+        let t: Times = x.clock(clock)
+        for i in 0..x.early.len() {
+            if !x.early[i] { continue }
+            carried += 1
+            if !(t.there[i] && t.at[i] < start) { r.bad("$what: ${show_place(place)} has a row marked as from before that isn't") }
+        }
+        if place.timed {
+            check_before(mut r, "$what: ${place.path}", clock, start, x, j.mine()?.get_view(place), theirs.get_view(place))
+            film += x.frames_before(clock, start).len()
+        }
+    }
+    for p in theirs.keys_view() { if !ours.contains(p) { r.bad("$what: only Rerun has ${show_place(p)}") } }
+    (carried, film)
+}
+
+fn within(t: Times, start: i64, end: i64, others: bool) -> Vec<bool> { Vec.from_fn(t.at.len()) { i => if t.there[i] { t.at[i] >= start && t.at[i] < end } else { others } } }
+
+/// The last values from before a part's start: the original's, and the same ones Rerun carries. Rerun leaves out what isn't on
+/// this clock, so those are only compared where it has the path.
+fn check_before(mut r: Report, what: str, clock: str, start: i64, ours: Rows, old: Option<view Rows>, theirs: Option<view Rows>) {
+    let last: Map<str, Last> = ours.last_of(clock, start)
+    r.looked += last.len()
+    let want: Map<str, Last> = if old is .Some(x) { x.last_of(clock, start) } else { Map.new() }
+    same_last(mut r, "$what: the last value before the start", want, last)
+    let .Some(x) = theirs else { return }
+    same_last(mut r, "$what: Rerun's last value before the start", x.last_of(clock, start), last)
+    let (a, b): (Vec<Last>, Vec<Last>) = (x.frames_before(clock, start), ours.frames_before(clock, start))
+    if a != b { r.bad("$what: video from before the start: ${a.len()} frames in Rerun's, ${b.len()} in ours, or other ones") }
+}
+
+fn same_last(mut r: Report, what: str, want: Map<str, Last>, got: Map<str, Last>) {
+    r.looked += want.len()
+    want.for_each { name, v => if got.lookup(name) != .Some(v) { r.bad("$what of $name should be ${show_last(.Some(v))}, not ${show_last(got.lookup(name))}") } }
+    got.for_each { name, v => if !want.contains(name) { r.bad("$what of $name should be nothing, not ${show_last(.Some(v))}") } }
+}
+
+// ---- What every result is held against ----
+
+fn same_recordings(mut r: Report, what: str, a: Map<Which, Map<Place, Rows>>, b: Map<Which, Map<Place, Rows>>) {
+    for k in a.keys_view() { if !b.contains(k) { r.bad("$what doesn't have $k") } }
+    for k in b.keys_view() { if !a.contains(k) { r.bad("$what has $k") } }
+}
+
+fn same_layouts(mut r: Report, what: str, a: Map<Which, Map<Place, Rows>>, b: Map<Which, Map<Place, Rows>>) fails { bench.Wrong } {
+    for k in a.keys_view() { if k.layout { same_rows(mut r, what, rows_in(a, k)?, rows_in(b, k)?) } }
+}
+
+/// All rows the same, on all clocks, types and notes included.
+fn same_rows(mut r: Report, what: str, a: Map<Place, Rows>, b: Map<Place, Rows>) { alike(mut r, what, a, b, Match {}, { _, x => every(x) }, { _, x => every(x) }) }
+
+fn same_all(mut r: Report, what: str, a: Map<Which, Map<Place, Rows>>, b: Map<Which, Map<Place, Rows>>) fails { bench.Wrong } {
+    for k in a.keys_view() { same_rows(mut r, what, rows_in(a, k)?, rows_in(b, k)?) }
+}
+
+/// Only some paths.
+fn only(l: Map<Place, Rows>, keep: Place -> bool) -> Map<Place, Rows> {
+    let out: Map<Place, Rows> = Map.new()
+    l.for_each { p, r => if keep(p) { out.insert(p.clone(), r.clone()) } }
+    out
+}
+
+// ---- Putting parts together, and leaving things out ----
+
+/// Putting the parts back together gives the recording as it was, whether or not they carry rows from before.
+fn check_whole(mut r: Report, j: Job, clock: str, cuts: Vec<i64>) needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let args: Vec<str> = ["split", j.ours.clone(), "-o", "${j.dir}/bare", "--clock", clock.clone(), "--bare"]
+    args.append_cloned(flagged("--at", cuts))
+    j.slab(args)?
+    for (from, what) in [("ours", "split and combined"), ("bare", "split bare and combined")] {
+        let whole: str = "${j.dir}/whole-$from.slab"
+        let args: Vec<str> = ["combine"]
+        args.append_cloned(in_folder("${j.dir}/$from"))
+        args.append_cloned(["-o", whole.clone()])
+        j.slab(args)?
+        let d: Map<Which, Map<Place, Rows>> = j.back(whole)?
+        same_recordings(mut r, "${j.name} $what", j.old, d)
+        same_all(mut r, "${j.name} $what", j.old, d)?
+    }
+}
+
+/// Leaving out a path, and everything but what's under one. Gives back the path.
+fn check_paths(mut r: Report, j: Job, mut rand: std.rand.Rng) -> str needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let paths: Vec<str> = [p.path.clone() for p in j.mine()?.keys() if p.timed && !p.path.starts_with("/__")]
+    if paths.is_empty() { fail bench.Wrong { why: "${j.name} has no path to leave out" } }
+    paths.sort()
+    let gone: str = paths[rand.below(paths.len())].clone()
+    let top: str = "/${gone.split("/")[1]}"
+    j.slab(["filter", j.ours.clone(), "-o", "${j.dir}/few.slab", "--drop", gone.clone(), "--exact"])?
+    j.rerun(["filter", j.file.clone(), "-o", "${j.dir}/few.rrd", "--drop-entity", gone.clone()])?
+    let d: Map<Which, Map<Place, Rows>> = j.back("${j.dir}/few.slab")?
+    let theirs: Map<Which, Map<Place, Rows>> = j.load("${j.dir}/few.rrd")?
+    same_rows(mut r, "${j.name} without $gone", only(j.mine()?) { p => p.path != gone }, rows_in(d, j.rec)?)
+    same_rows(mut r, "${j.name} without $gone, against Rerun", rows_in(theirs, j.rec)?, rows_in(d, j.rec)?)
+    same_layouts(mut r, "${j.name} without $gone, layout", j.old, d)?
+    j.slab(["filter", j.ours.clone(), "-o", "${j.dir}/some.slab", "--keep", top.clone()])?
+    let d: Map<Which, Map<Place, Rows>> = j.back("${j.dir}/some.slab")?
+    same_rows(mut r, "${j.name} only $top", only(j.mine()?) { p => p.path == top || p.path.starts_with("$top/") }, only(rows_in(d, j.rec)?) { p => !p.path.starts_with("/__") })
+    gone
+}
+
+/// Leaving out a clock. Gives back which.
+fn check_clocks(mut r: Report, j: Job, clocks: Vec<str>, mut rand: std.rand.Rng) -> str needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let all: Vec<str> = clocks.clone()
+    all.sort()
+    let gone: str = all[rand.below(all.len())].clone()
+    let rest: Vec<str> = all.filter { c => c != gone }
+    j.slab(["filter", j.ours.clone(), "-o", "${j.dir}/clock.slab", "--drop-clock", gone.clone(), "--still"])?
+    j.rerun(["filter", j.file.clone(), "-o", "${j.dir}/clock.rrd", "--drop-timeline", gone.clone()])?
+    let d: Map<Which, Map<Place, Rows>> = j.back("${j.dir}/clock.slab")?
+    let theirs: Map<Which, Map<Place, Rows>> = j.load("${j.dir}/clock.rrd")?
+    let ours: view Map<Place, Rows> = rows_in(d, j.rec)?
+    ours.for_each { p, x => if x.has_clock(gone) { r.bad("${j.name}: ${p.path} still has the clock $gone") } }
+    same_rows(mut r, "${j.name} without the clock $gone, against Rerun", rows_in(theirs, j.rec)?, ours)
+    // Against the original only if every path is on all the other clocks. Otherwise rows lose their last one.
+    let timed: Map<Place, Rows> = only(ours) { p => p.timed }
+    let complete: bool = true
+    for p in j.mine()?.keys_view() { if p.timed && j.mine()?.get_view(p) is .Some(x) && rest.view_of().any({ c => !x.has_clock(c) }) { complete = false } }
+    if complete { alike(mut r, "${j.name} without the clock $gone", only(j.mine()?) { p => p.timed }, timed, Match { clocks: .Some(rest.clone()) }, { _, x => every(x) }, { _, x => every(x) }) }
+    gone
+}
+
+fn Rows.has_clock(r: Rows, name: str) -> bool { r.cols.contains(Named { clock: true, name: name.clone() }) }
+
+// ---- Two recordings ----
+
+/// Different recordings stay separate, come out as Rerun's merge has them, and can be taken out again one at a time.
+fn two(p: Programs, work: str, a: str, b: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let dir: str = "$work/two"
+    clear(dir)?
+    bench.folder(dir)?
+    let r: Report = Report.new()
+    let files: [str; 2] = [a.clone(), b.clone()]
+    let old: Map<Which, Map<Place, Rows>> = Map.new()
+    let each_old: Vec<Map<Which, Map<Place, Rows>>> = []
+    for i in 0..2 {
+        let _ = heard([p.slab.clone(), "import", files[i].clone(), "$dir/$i.slab"])?
+        let d: Map<Which, Map<Place, Rows>> = load(p.native, files[i], "$dir/facts")?
+        d.for_each { k, v => old.insert(k.clone(), v.clone()) }
+        each_old.push(move d)
+    }
+    let j: Job = Job { p: p.clone(), name: "two together", file: a.clone(), dir: dir.clone(), ours: "$dir/both.slab", old, rec: Which { layout: false, app: "", recording: "" } }
+    j.slab(["combine", "$dir/0.slab", "$dir/1.slab", "-o", j.ours.clone()])?
+    j.rerun(["merge", a.clone(), b.clone(), "-o", "$dir/theirs.rrd"])?
+    let d: Map<Which, Map<Place, Rows>> = j.back(j.ours)?
+    let theirs: Map<Which, Map<Place, Rows>> = j.load("$dir/theirs.rrd")?
+    same_recordings(mut r, "two together", j.old, d)
+    same_recordings(mut r, "two together, Rerun's", j.old, theirs)
+    same_all(mut r, "two together", j.old, d)?
+    for k in j.old.keys_view() { if !k.layout { same_rows(mut r, "two together, against Rerun", rows_in(theirs, k)?, rows_in(d, k)?) } }
+    for i in 0..2 {
+        let mine: Vec<Which> = each_old[i].keys().filter { k => !k.layout }
+        if mine.len() != 1 { fail bench.Wrong { why: "${files[i]} has ${mine.len()} recordings, and this needs one" } }
+        j.slab(["filter", j.ours.clone(), "-o", "$dir/one.slab", "--keep-recording", mine[0].recording.clone(), "--replace"])?
+        let d: Map<Which, Map<Place, Rows>> = j.back("$dir/one.slab")?
+        same_rows(mut r, "one out of two", rows_in(each_old[i], mine[0])?, rows_in(d, mine[0])?)
+        if d.keys().filter({ k => !k.layout }) != mine { r.bad("one out of two has ${d.keys()}") }
+    }
+    r.say("two together: ${bench.count(r.looked)} values looked at, ${r.wrong} wrong")
+    if r.wrong == 0 { clear(dir)? }
+    r
+}

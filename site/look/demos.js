@@ -89,7 +89,7 @@ function flip(box, flips) {
       if (i < 0 || i >= rows.length || !shown) return; for (const w of Object.values(wipe)) w(); on = i; F.mark()
       const [at, kind, s, row, n, a, b] = rows[i], place = `Byte ${count(at)} in the ${who === 'rrd' ? '.rrd' : 'Slab'} file.`, [path, column] = said[s].split(' ')
       if (who === 'slab') return tell(kind === FINE ? 'values intact.' : 'read stopped.', `${place} ${kind === FINE ? 'That byte was unused. The full check still caught the flip.' : 'The checksum didn’t match. You got an error and no numbers.'}`)
-      if (kind === GONE) return tell(['the left arm’s path is now ', el('span', { class: 'torn', style: 'display:inline-block;color:var(--bg)' }, '/legt/arm'), '.'], `${place} It was /left/arm. No error.`)
+      if (kind === GONE) return tell(b ? [`${a} is now `, el('span', { class: 'torn', style: 'display:inline-block;color:var(--bg)' }, b.replaceAll('\\', '')), '.'] : `${a} is gone.`, `${place} No error.`)
       if (kind === CAUGHT) return tell('read stopped.', `${place} The reader gave this error. “${said[s]}”`)
       if (kind === FINE) return tell('no damage to the data.', `${place} Every value matched.`)
       const more = n > 1 ? ` ${count(n)} rows changed.` : ''

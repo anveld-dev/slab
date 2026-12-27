@@ -11,7 +11,7 @@ fn text(b: [u8], mut at: u64) -> str fails { slab.Damaged } {
     std.text.from_utf8_slice(b[from..at]) catch { std.Malformed { .. } => { fail slab.Damaged { at: from } } }
 }
 
-/// Reads what `compare/export.py` wrote.
+/// Reads a flight log as `bench prepare` writes it.
 fn parse(b: [u8]) -> Vec<Source> fails { slab.Damaged } {
     if b.len < 8 || b[0..4] != std.bytes.of_str("LOG2").view_of() { fail slab.Damaged { at: 0 } }
     let out: Vec<Source> = []
@@ -666,7 +666,7 @@ fn look_at(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, s
     if a[0] == "table" || a[0] == "flat" { table(a)?; return 0 }
     if a[0] == "tables" { tables(a)?; return 0 }
     if slab.bench.held.command(a)? { return 0 }
-    if slab.bench.extra.command(a)? { return 0 }
+    if slab.bench.extra.command(a)? is .Some(code) { return code }
     if a[0] == "clips" || a[0] == "clips1" { clips(a)?; return 0 }
     if a[0] == "first" { first(a)?; return 0 }
     if slab.bench.whole.command(a)? is .Some(code) { return code }

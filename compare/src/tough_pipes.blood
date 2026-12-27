@@ -1,0 +1,201 @@
+/// Pipes, tried on the built program: every command with `-`, inputs that stop halfway, readers that go away, being
+/// killed, full disks and screens.
+///
+/// DATA_FOLDER is what `bench prepare` fills. `bwrap` makes the full disks, and `script` the screens.
+namespace bench.tough.pipes
+
+pub const USAGE: str = "pipes SLAB DATA_FOLDER WORKDIR"
+
+priv const NAMES: [str; 3] = ["px4a_raw", "rerobot1", "quad_raw"]
+
+/// How many jobs run at the same time.
+priv const AT_ONCE: u64 = 6
+priv const CUTS: u64 = 300
+priv const LEAVES: u64 = 60
+priv const KILLS: u64 = 60
+priv const DAMAGES: u64 = 60
+
+/// A recording as each kind of file. `back` is the `.rrd` that Slab made of it.
+pub struct Rec { pub name: str, pub clock: str, pub rrd: Vec<u8>, pub live: Vec<u8>, pub tidy: Vec<u8>, pub mcap: Vec<u8>, pub back: Vec<u8> }
+
+/// `tmp` is where Slab puts what it has to keep for a while. `env` says so.
+pub struct Bed { pub slab: str, pub data: str, pub work: str, pub tmp: str, pub env: Vec<str>, pub recs: Vec<Rec> }
+
+pub fn Bed.path(b: Bed, name: str) -> str { "${b.work}/$name" }
+
+/// Writes a file in the work folder, and gives back its path.
+pub fn Bed.put(b: Bed, name: str, data: [u8]) -> str needs { std.sys.Fs } fails { bench.Wrong } { let p: str = b.path(name); bench.write(p, data)?; p }
+
+/// Runs Slab with something on standard input.
+pub fn Bed.run(b: Bed, args: Vec<str>, given: [u8]) -> bench.tough.Said needs { std.sys.Process } fails { bench.Wrong } { bench.tough.talk(b.argv(args), b.env, given)? }
+
+pub fn Bed.argv(b: Bed, args: Vec<str>) -> Vec<str> { let out: Vec<str> = [b.slab.clone()]; for a in args { out.push(a.clone()) }; out }
+
+/// What `slab compare` says of two files.
+pub fn Bed.same(b: Bed, x: str, y: str, more: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { bench.Wrong } {
+    let args: Vec<str> = ["compare", x.clone(), y.clone()]
+    for m in more { args.push(m.clone()) }
+    bench.ran(b.argv(args))?
+}
+
+/// What a job found wrong. The first line of each is the same every time, so two runs can be compared.
+pub struct Judge { pub wrong: Vec<str> }
+
+pub fn Judge.ok(mut j: Judge, what: str, good: bool, more: str) needs { std.sys.Stdio } {
+    if !good { bench.say("WRONG $what\n    ${bench.tail(more.trim(), 600)}"); j.wrong.push(what.clone()) }
+}
+
+@derive(Copy)
+enum Job { Live(u64), Tidy(u64), Import(u64), Screens, Refused, Full, Shell, Damage(u64), Cut(u64), Leave(u64), Kill(u64) }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough, std.sys.Env, std.tasks.Tasks } fails { bench.Wrong } {
+    let t: u64 = std.sys.Clock.now()
+    bench.folder("${a[3]}/tmp")?
+    let work: str = bench.tough.full_path(a[3])?
+    let tmp: str = "$work/tmp"
+    let b: Bed = Bed { slab: bench.tough.full_path(a[1])?, data: bench.tough.full_path(a[2])?, work: move work, tmp: tmp.clone(), env: bench.tough.with_var(bench.tough.environment(), "TMPDIR", tmp), recs: [] }
+    for n in NAMES { b.recs.push(prepare(b, n)?) }
+    let jobs: Vec<Job> = every_job()
+    let found: Vec<Judge> = std.tasks.for_n_bounded(jobs.len(), AT_ONCE) { i => one(b, jobs[i]) }
+    let last: Judge = Judge { wrong: [] }
+    let left: Vec<str> = bench.names(tmp)
+    last.ok("nothing is left behind", left.is_empty(), std.text.join(left, ", "))
+    let wrong: u64 = last.wrong.len()
+    for f in found { wrong += f.wrong.len() }
+    bench.say("$wrong wrong, ${bench.show(bench.tough.since(t), 0)} s")
+    if wrong > 0 { 1 } else { 0 }
+}
+
+/// Makes the other kinds of file from an `.rrd`. Without these there's nothing to test.
+priv fn prepare(b: Bed, name: str) -> Rec needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let f: str = b.path("$name.slab")
+    let _ = bench.run(b.argv(["import", "${b.data}/$name/a.rrd", f.clone()]))?
+    let _ = bench.run(b.argv(["tidy", f.clone(), b.path("$name.tidy.slab")]))?
+    let _ = bench.run(b.argv(["mcap-export", f.clone(), b.path("$name.mcap")]))?
+    let _ = bench.run(b.argv(["export", f.clone(), b.path("$name.out.rrd")]))?
+    Rec {
+        name: name.clone(), clock: if name == "rerobot1" { "log_time" } else { "t" },
+        rrd: bench.read("${b.data}/$name/a.rrd")?, live: bench.read(f)?, tidy: bench.read(b.path("$name.tidy.slab"))?,
+        mcap: bench.read(b.path("$name.mcap"))?, back: bench.read(b.path("$name.out.rrd"))?,
+    }
+}
+
+priv fn every_job() -> Vec<Job> {
+    let l: Vec<Job> = []
+    for i in 0..NAMES.len() { l.push(.Live(i)); l.push(.Tidy(i)); l.push(.Import(i)) }
+    l.push(.Screens); l.push(.Refused); l.push(.Full); l.push(.Shell)
+    for i in 0..DAMAGES { l.push(.Damage(i)) }
+    for i in 0..CUTS { l.push(.Cut(i)) }
+    for i in 0..LEAVES { l.push(.Leave(i)) }
+    for i in 0..KILLS { l.push(.Kill(i)) }
+    l
+}
+
+priv fn one(b: Bed, job: Job) -> Judge needs { bench.tough.Rough } {
+    let j: Judge = Judge { wrong: [] }
+    try {
+        match job {
+            .Live(i) => from_pipe(b, i, "live", mut j)?,
+            .Tidy(i) => from_pipe(b, i, "tidy", mut j)?,
+            .Import(i) => imports(b, b.recs[i], mut j)?,
+            .Screens => screens(b, mut j)?,
+            .Refused => { nothing_and_junk(b, mut j)?; not_like_that(b, mut j)? },
+            .Full => full_disks(b, mut j)?,
+            .Shell => in_a_shell(b, mut j)?,
+            .Damage(n) => damage(b, n, mut j)?,
+            .Cut(n) => cut(b, n, mut j)?,
+            .Leave(n) => reader_leaves(b, n, mut j)?,
+            .Kill(n) => killed(b, n, mut j)?,
+        }
+    } catch { bench.Wrong { why } => j.ok("can't go on", false, why) }
+    j
+}
+
+// ---- Inputs that stop, readers that go, and kills ----
+
+/// Input that stops halfway: never a result, always an error.
+priv fn cut(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let g: std.rand.Rng = bench.tough.chance(1, seed)
+    let r: view Rec = b.recs[g.below(b.recs.len())]
+    let which: u64 = g.below(5)
+    let kind: str = ["live", "tidy", "rrd", "rrd from us", "mcap"][which].clone()
+    let whole: [u8] = match which { 0 => r.live, 1 => r.tidy, 2 => r.rrd, 3 => r.back, _ => r.mcap }
+    let n: u64 = whole.len()
+    let at: u64 = match g.below(3) { 0 => 1 + g.below(n - 1), 1 => n - 1 - g.below(199), _ => 1 + g.below(199) }
+    let readers: Vec<Vec<str>> = [["filter", "-", "--drop", "/x", "--missing-ok", "-o", "-"], ["combine", "-", "-o", "-"], ["export", "-", "-"], ["mcap-export", "-", "-"], ["tidy", "-", "-"], ["compare", "-", b.path("${r.name}.slab")]]
+    let a: Vec<str> = match which { 2 | 3 => ["import", "-", "-"], 4 => ["mcap-import", "-", "-"], _ => readers[g.below(readers.len())].clone() }
+    let s: bench.tough.Said = b.run(a, whole[0..at])?
+    // Two files that differ have exit code 1, and `compare` may say something about what it could read.
+    let quiet: bool = s.out.is_empty() || (a[0] == "compare" && s.code() == 2)
+    j.ok("cut $seed, $kind ${r.name}, ${std.text.join(a, " ")}", s.code() > 0 && s.code() < 128 && !s.err.trim().is_empty() && quiet, "at $at of $n: ${s.words()}")
+}
+
+/// Whoever reads the result goes away, and what it got doesn't pass for a whole one.
+priv fn reader_leaves(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let g: std.rand.Rng = bench.tough.chance(2, seed)
+    let r: view Rec = b.recs[g.below(b.recs.len())]
+    let which: u64 = g.below(7)
+    let every: Vec<Vec<str>> = [["filter", "-", "--drop", "/x", "--missing-ok", "-o", "-"], ["combine", "-", "-o", "-"], ["export", "-", "-"], ["mcap-export", "-", "-"], ["import", "-", "-"], ["mcap-import", "-", "-"], ["tidy", "-", "-"]]
+    let a: Vec<str> = every[which].clone()
+    let given: [u8] = match which { 0 | 3 => r.tidy, 4 => r.rrd, 5 => r.mcap, _ => r.live }
+    let whole: u64 = b.run(a, given)?.out.len()
+    let want: u64 = if whole > 2_300_000 { g.below(whole / 2 - 1_100_000) } else { 0 }
+    let s: bench.tough.Said = leave_after(b, a, given, want)?
+    // It wasn't read to the end, and has to notice.
+    j.ok("reader gone $seed, ${a[0]} ${r.name}", s.code() == 1 && s.err.contains("stopped before the end"), "after $want of $whole: ${s.words()}")
+}
+
+/// Runs Slab with a reader that takes so many bytes, and then closes the pipe. A small result fits in the pipe, and
+/// then nobody can know that it wasn't read. So a reader that wants nothing is gone before there's any input.
+priv fn leave_after(b: Bed, a: Vec<str>, given: [u8], want: u64) -> bench.tough.Said needs { std.sys.Process } fails { bench.Wrong } {
+    let argv: Vec<str> = ["bash", "-c", r#"n="$1"; shift; "$@" | { head -c "$n" > /dev/null; exec 0<&-; echo gone; }; exit "${PIPESTATUS[0]}""#, "-", "$want"]
+    for x in b.argv(a) { argv.push(x.clone()) }
+    let p: std.sys.IoChild = bench.tough.start(argv, b.env)?
+    if want == 0 {
+        let word: std.bytes.Bytes = std.bytes.Bytes.new()
+        // If this fails there's no "gone" either, and what it says at the end shows why.
+        let _ = try p.read_stdout_some(mut word)
+    }
+    bench.tough.feed(mut p, given)
+    bench.tough.listen(move p, argv)?
+}
+
+/// However it's killed, what came in so far is gone too.
+priv fn killed(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let g: std.rand.Rng = bench.tough.chance(3, seed)
+    let d: str = b.path("kill$seed")
+    bench.folder(d)?
+    let p: std.sys.IoChild = bench.tough.start_unheard(b.argv(["import", "-", "-"]), bench.tough.with_var(b.env, "TMPDIR", d), .Pipe)?
+    let sent: Result<(), std.sys.IoError> = try p.write_all(b.recs[0].rrd[0..1 + g.below(1_999_999)])
+    bench.tough.wait(g.unit() * 0.02)
+    let sig: i32 = [9i32, 15, 2][g.below(3)]
+    let hit: Result<(), std.os.Errno> = try std.sys.Process.kill(p.pid().to_u64(), sig)
+    let end: std.sys.Exit = std.sys.IoChild.wait(move p) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't wait for what was killed: $kind" } }
+    j.ok("killed $seed while it was reading", sent.is_ok() && hit.is_ok() && end == .Signal(sig.to_u8()), bench.ended(end))
+    let left: Vec<str> = bench.names(d)
+    j.ok("killed $seed", left.is_empty(), std.text.join(left, ", "))
+    if left.is_empty() { bench.tough.gone(d)? }
+}
+
+/// All that may be different about a copy of a file that couldn't be fully verified. It's how `slab compare` says it.
+priv const MARKED: str = "Described differently (1):\n    The note `autopsy:source_loss` of the recording is \"slab:incomplete\" in A, and nothing in B\n"
+
+/// Damage in the middle is found before anything goes out, or while it does. Either way it isn't a success. Damage to one
+/// of the two indexes loses nothing, but then the copy is marked and that's said.
+priv fn damage(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let g: std.rand.Rng = bench.tough.chance(4, seed)
+    let bad: Vec<u8> = b.recs[2].tidy.clone()
+    // By how far in it is, as the size of a file changes a bit each time.
+    let at: u64 = (g.unit() * bad.len().to_f64()).to_u64()
+    bad[at] = bad[at] ^ [1u8, 2, 4, 8, 16, 32, 64, 128][g.below(8)]
+    let s: bench.tough.Said = b.run(["filter", "-", "--drop", "/x", "--missing-ok", "-o", "-"], bad)?
+    if !s.good() && s.out.is_empty() { return }
+    let p: str = b.put("damaged$seed", s.out)?
+    if s.good() {
+        let same: std.sys.Output = b.same(p, b.path("quad_raw.tidy.slab"), [])?
+        let told: bool = s.err.contains("couldn't be fully verified")
+        let right: bool = if told { same.status == .Code(1) && same.stdout.ends_with(".\n$MARKED") && same.stdout.split("\n").len() == 4 } else { bench.ok(same) }
+        j.ok("damage $seed", right, "at $at: ${s.words()} ${same.stdout}")
+    } else { j.ok("damage $seed looks whole", !b.run(["check", p.clone()], [])?.good(), "at $at: ${s.words()}") }
+    bench.tough.gone(p)?
+}

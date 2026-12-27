@@ -31,6 +31,7 @@ pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, st
     }
     let remark: bool = a.len() == 4 && a[3] == "remark"
     if !remark { let bad: u64 = p.wrong_marks()?; if bad > 0 { std.sys.Stdio.eprintln("$bad keyframe marks are wrong, and were kept. Add `remark` to replace them.") } }
+    if p.unsure(a[1]) is .Some(why) { std.sys.Stdio.eprintln(why) }
     let r: slab.Tidied = p.tidy(a[2], std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), remark)?
     std.sys.Stdio.eprintln("${p.o.blocks.len()} chunks, $was bytes -> ${r.chunks} chunks, ${r.size} bytes, ${r.rows} rows")
     .Some(0)
@@ -39,7 +40,7 @@ pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, st
 fn check(f: slab.Remains) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
     let r: slab.Report = f.check()?
     std.sys.Stdio.eprintln("perfect=${r.perfect()} blocks=${r.blocks} rows=${r.rows} bad_blocks=${r.bad_blocks} bad_columns=${r.bad_columns} lost_bytes=${r.lost} good_index=${r.good_index} good_header=${r.good_header}${if r.bad_index > 0 { " bad_index_parts=${r.bad_index}" } else { "" }}${if r.faults > 0 { " seal damaged" } else { "" }}")
-    if f.marked_incomplete() { std.sys.Stdio.eprintln("It says that something was lost before it was written.") }
+    if f.marked_incomplete() { std.sys.Stdio.eprintln("It's marked incomplete: what it was made from was unfinished or damaged, or couldn't be verified.") }
     if r.perfect() { 0 } else { 1 }
 }
 

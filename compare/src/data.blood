@@ -1,0 +1,52 @@
+/// `bench fetch`, `bench prepare` and `bench make`: the recordings that get compared.
+namespace bench.data
+
+const USAGE: str = """
+usage:
+  bench fetch [NAME...]                                   download the recordings and videos
+  bench prepare [NAME...] [--again]                       turn them into every format, and pick what to ask
+  bench make big FOLDER [PART...]                         big.rrd, bigb.rrd and bigc.rrd (or only parts a, b or c), 1.5 GB each
+  bench make small OUT.rrd SECONDS                        a live program that logs one sample per call
+  bench make late IN.rrd OUT.rrd                          a copy with one late value changed
+  bench make longer IN.mcap OUT.mcap GB                   the same over and over, until it's as big as that
+  bench make grow IN.mcap OUT.mcap REPEATS                the same, a number of times
+"""
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    if a.is_empty() { return .None }
+    match a[0] {
+        "fetch" => if a.len() < 2 { .Some(usage()) } else { .Some(if fetch(a[1].clone(), a.slice(2, a.len()))? > 0 { 1 } else { 0 }) },
+        "prepare" => {
+            let f: bench.Flags = bench.Flags.of(a.slice(1, a.len()), [], ["--again"])?
+            if f.words.len() < 4 { return .Some(usage()) }
+            prepare(Makers { slab: f.words[0].clone(), native: f.words[1].clone(), rerun: f.words[2].clone() }, f.words[3].clone(), f.words.slice(4, f.words.len()), f.has("--again"))?
+            .Some(0)
+        },
+        "make" => .Some(make(a)?),
+        _ => .None,
+    }
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(USAGE.trim()); 2 }
+
+/// Rerun's SDK and the MCAP crate do the work.
+fn make(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    if a.len() < 4 { return usage() }
+    let right: bool = match a[1] { "big" => true, "small" | "late" => a.len() == 5, "longer" | "grow" => a.len() == 6, _ => false }
+    if !right { return usage() }
+    let argv: Vec<str> = [a[2].clone(), "data", a[1].clone()]
+    let parts: Vec<str> = if a[1] != "big" { [] } else if a.len() > 4 { a.slice(4, a.len()) } else { ["a", "b", "c"] }
+    if parts.is_empty() {
+        for x in a.slice(3, a.len()) { argv.push(x.clone()) }
+        bench.say(bench.run(argv)?.stdout.trim())
+    }
+    for p in parts {
+        bench.folder(a[3])?
+        let one: Vec<str> = argv.clone()
+        one.push(a[3].clone())
+        one.push(p.clone())
+        bench.say(bench.run(one)?.stdout.trim())
+    }
+    0
+}

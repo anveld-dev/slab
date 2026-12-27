@@ -1,0 +1,155 @@
+/// What's in one data block of a `.slab`: every column, how it's packed and where, with every checksum looked at.
+namespace bench.demos
+
+const HOWS: [str; 9] = ["CONST", "LINEAR", "DELTA_PACK", "DECIMAL", "SPLIT", "DELTA_SPLIT", "RAW", "BACK", "CLOCK"]
+/// Every column has a checksum for each this many bytes.
+const PIECE: u64 = 16384
+
+/// One column, or one of the columns that a nested field is made of. `n` values of `w` bytes are packed as `size` bytes at
+/// `from`. Its entry in the directory is `entry` bytes, which isn't known for the bytes of texts. `a` and `b` are all
+/// there is of a CONST or a LINEAR one.
+struct Run { name: str, kind: u64, tag: u64, n: u64, w: u64, from: u64, size: u64, sums: u64, large: bool, entry: Option<u64>, a: Option<u64>, b: Option<i64>, range: str }
+
+fn Run.how(r: Run) -> str { "${HOWS[r.tag & 63]}${if r.tag & 64 != 0 { "+LZ4" } else { "" }}${if r.tag & 128 != 0 { "+ZSTD" } else { "" }}" }
+
+struct DataBlock { path: str, rows: u64, small: u64, runs: Vec<Run> }
+
+/// The columns so far, the name of the one it's at, where that is in the directory, and where the next small and large one are.
+struct Reading { name: str, at: u64, small: u64, large: Option<u64>, body: u64, softly: u64, runs: Vec<Run> }
+
+fn data_block(b: [u8], m: Block, schemas: Map<u64, Schema>) -> DataBlock fails { bench.Wrong } {
+    let body: u64 = m.at + HEAD + m.dir
+    let c: Cursor = cursor_at(b[0..body], m.at + HEAD)
+    let id: u64 = c.u32()?
+    let rows: u64 = c.u32()?
+    // The first and last time, whether they stand still, and how many columns.
+    c.skip(19)?
+    let small: u64 = c.u32()?
+    let .Some(s) = schemas.get_view(id) else { fail bench.Wrong { why: "The block at ${m.at} is for channel $id, which there isn't" } }
+    let r: Reading = Reading { name: "", at: c.pos(), small: body, large: .None, body, softly: small, runs: [] }
+    for j in 0..s.fields.len() {
+        r.name = s.fields[j].name.clone()
+        read_field(b, mut r, s.fields[j], rows, true, j == 0 && s.clocks > 0)?
+    }
+    sure(r.at == body - 4, "The directory of the block at ${m.at} ends at ${r.at}, not ${body - 4}")?
+    DataBlock { path: s.path.clone(), rows, small, runs: std.mem.take(mut r.runs) }
+}
+
+/// A field and everything in it. `top` is one that isn't in another, and `clock` the time that rows are in order of.
+fn read_field(b: [u8], mut r: Reading, f: Field, expect: u64, top: bool, clock: bool) fails { bench.Wrong } {
+    let start: u64 = r.at
+    let name: str = r.name.clone()
+    let flags: u64 = read_run(b, mut r, expect)?
+    let at: u64 = r.runs.len() - 1
+    let n: u64 = r.runs[at].n
+    if f.kind == TEXT || f.kind == BYTES {
+        r.name.push(".bytes")
+        let _: u64 = read_run(b, mut r, n)?
+    }
+    let many: u64 = if f.kind == FIXED { n * f.size } else { n }
+    for x in f.kids {
+        r.name = "$name.${x.name}"
+        read_field(b, mut r, x, many, false, false)?
+    }
+    // The smallest and largest value, unless the column has so little to it that they're plain to see.
+    if top && flags & 1 != 0 && !clock && (f.kind >= LIST || r.runs[at].tag > 1) {
+        let w: u64 = WIDTHS[plots(f)]
+        let c: Cursor = cursor_at(b[0..r.body], r.at)
+        let least: str = std.enc.hex_str(c.take(w)?)
+        let most: str = std.enc.hex_str(c.take(w)?)
+        r.runs[at].range = "$least to $most"
+        r.at = c.pos()
+    }
+    r.runs[at].entry = .Some(r.at - start)
+}
+
+/// How wide each value of a column is. A list or a text has its length here, and its contents in a column of its own.
+fn wide(kind: u64) -> u64 { match kind { TEXT | BYTES | LIST => 4, FIXED => 1, x if x >= STRUCT => 1, _ => WIDTHS[kind] } }
+
+/// One entry, up to its checksums. Gives back its flags.
+fn read_run(b: [u8], mut r: Reading, expect: u64) -> u64 fails { bench.Wrong } {
+    let name: str = r.name.clone()
+    let c: Cursor = cursor_at(b[0..r.body], r.at)
+    let (kind, tag, flags) = (c.u8()?, c.u8()?, c.u8()?)
+    sure(kind < 18 && tag & 63 < 9, "Column $name is packed in no known way")?
+    let n: u64 = if flags & 8 != 0 { c.u32()? } else { expect }
+    if kind == FIXED { c.skip(4)? }
+    if kind >= STRUCT { c.skip(2)? }
+    let run: Run = Run { name: name.clone(), kind, tag, n, w: wide(kind), from: 0, size: 0, sums: 0, large: flags & 32 != 0, entry: .None, a: .None, b: .None, range: "" }
+    if tag == 0 { run.a = .Some(little(c.take(run.w)?)) }
+    if tag == 1 { run.a = .Some(c.u64()?); run.b = .Some(c.u64()?.to_i64()) }
+    let sums: Vec<u64> = []
+    if tag > 1 || flags & 2 != 0 {
+        run.size = c.u32()?
+        for _ in 0..(run.size + PIECE - 1) / PIECE { sums.push(c.u64()?) }
+    }
+    r.at = c.pos()
+    run.sums = sums.len()
+    run.from = if run.large { ((r.large ?? r.body + r.softly) + 63) / 64 * 64 } else { r.small }
+    if run.large { r.large = .Some(run.from + run.size) } else { r.small = run.from + run.size }
+    let body: [u8] = part(b, run.from, run.from + run.size)?
+    for j in 0..sums.len() {
+        sure(digest(body[j * PIECE..std.num.min(run.size, (j + 1) * PIECE)]) == sums[j], "Column $name at ${run.from} doesn't match its checksum")?
+    }
+    r.runs.push(move run)
+    flags
+}
+
+fn little(b: [u8]) -> u64 { let v: u64 = 0; for i in 0..b.len() { v |= b[i].to_u64() << (i * 8) }; v }
+
+/// An index block of a file that isn't finished: where the one before it is, and how many blocks it lists.
+@derive(Copy)
+struct Index { prev: u64, n: u64 }
+
+fn index_block(b: [u8], m: Block) -> Index fails { bench.Wrong } {
+    let c: Cursor = cursor_at(b, m.at + HEAD)
+    let prev: u64 = c.u64()?
+    // What it covers, and its turn.
+    c.skip(16)?
+    let (n, _raw, want) = (c.u32()?, c.u32()?, c.u32()?)
+    let z: [u8] = part(b, m.at + HEAD + m.dir, m.end())?
+    sure(std.hash.crc32c(z).to_u64() == want, "The index at ${m.at} doesn't match its checksum")?
+    let _ = unzstd(z)?
+    Index { prev, n }
+}
+
+// ---- The command ----
+
+/// What came of one way to pack columns.
+@derive(Copy)
+struct Sum { runs: u64 = 0, before: u64 = 0, after: u64 = 0 }
+
+/// `slabfile FILE [-v]`: what's in it, after checking all of it. With `-v`, every column of every block.
+fn slabfile(path: str, all: bool) needs { bench.World } fails { bench.Wrong } {
+    let s: Slab = open_slab(bench.read(path)?)?
+    let hows: Map<str, Sum> = Map.new()
+    let (data, index) = (0u64, 0u64)
+    for m in s.blocks {
+        if m.kind == INDEX {
+            let x: Index = index_block(s.b, m)?
+            index += 1
+            if all { bench.say("index at ${m.at}: ${m.end() - m.at} bytes, ${x.n} blocks, the one before is at ${x.prev}") }
+        }
+        if m.kind != DATA { continue }
+        data += 1
+        let d: DataBlock = data_block(s.b, m, s.schemas)?
+        if all { bench.say("${d.path} at ${m.at}: ${d.rows} rows, directory ${m.dir}, body ${m.body}, small ${d.small}") }
+        for r in d.runs {
+            if all { bench.say("    ${told_run(r)}") }
+            let x: Sum = hows.get_cloned(r.how()) ?? Sum {}
+            hows.insert(r.how(), Sum { runs: x.runs + 1, before: x.before + r.n * r.w, after: x.after + r.size })
+        }
+    }
+    bench.say("${bench.count(s.size)} bytes, ${if s.front.is_some() { "finished" } else { "as recorded" }}, ${bench.count(s.schemas.len())} channels, ${bench.count(s.blocks.len())} blocks: $data of data, $index of index, ${s.blocks.len() - data - index} others")
+    if s.front is .Some(x) { bench.say("catalog and indexes to ${x.catalog.index}, small columns to ${x.catalog.end}, large ones to ${x.spare}") }
+    hows.for_each { k, v => bench.say("${bench.left(k, 20)} ${bench.right(bench.count(v.runs), 10)} columns  ${bench.right(bench.count(v.before), 15)} -> ${bench.count(v.after)}") }
+    bench.say("every checksum is right")
+}
+
+fn told_run(r: Run) -> str {
+    let out: str = "${r.name} ${KINDS[r.kind]} ${r.how()} ${r.n} x ${r.w} -> ${r.size} at ${r.from}${if r.large { ", large" } else { "" }}"
+    if r.entry is .Some(n) { out.push(", entry $n") }
+    if r.a is .Some(a) { out.push(if r.b is .Some(b) { ", ${a.to_i64()} and $b more each" } else { ", all $a" }) }
+    if !r.range.is_empty() { out.push(", ${r.range}") }
+    out
+}

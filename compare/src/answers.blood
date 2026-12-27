@@ -1,0 +1,28 @@
+/// Checks that Slab gives the same data and the same answers as Rerun: every stored value, single fields, tables and
+/// video. Rerun's side always comes from its own code, through `rerun-native` or its command line.
+namespace bench.answers
+
+/// The exit code, or nothing if it isn't one of these commands.
+pub fn command(a: Vec<str>) -> Option<u8> needs { bench.World } fails { bench.Wrong } {
+    let n: u64 = a.len()
+    match a[0] {
+        "same" => .Some(if n == 4 || n == 5 { bench.answers.same.command(a)? } else { usage(bench.answers.same.USAGE) }),
+        "referee" => .Some(if n >= 6 { bench.answers.referee.command(a)? } else { usage(bench.answers.referee.USAGE) }),
+        "tables" => .Some(if n >= 7 { bench.answers.tables.command(a)? } else { usage(bench.answers.tables.USAGE) }),
+        "clips" => .Some(if n == 7 { bench.answers.clips.command(a)? } else { usage(bench.answers.clips.USAGE) }),
+        "make-clips" => .Some(if n >= 5 { bench.answers.clips.make(a)? } else { usage(bench.answers.clips.USAGE_MAKE) }),
+        "make-awkward" => .Some(if n >= 4 { make_awkward(a)? } else { usage("make-awkward NATIVE SEED OUT.rrd...      (several files are parts of one recording)") }),
+        _ => .None,
+    }
+}
+
+/// A recording that's hard to answer questions about.
+priv fn make_awkward(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let argv: Vec<str> = [a[1].clone(), "awkward"]
+    for x in a[2..a.len()] { argv.push(x.clone()) }
+    let _ = bench.run(argv)?
+    bench.say("Made ${std.text.join(a.slice(3, a.len()), ", ")}")
+    0
+}
+
+priv fn usage(how: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("usage: bench check $how"); 2 }

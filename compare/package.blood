@@ -1,0 +1,7 @@
+/// `bench`: times Slab against Rerun and MCAP, makes everything the page shows, and checks that Slab is right.
+/// It doesn't use Slab's library. It runs the finished programs, and takes files apart by itself.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: []
+}

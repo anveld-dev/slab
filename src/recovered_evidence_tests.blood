@@ -110,3 +110,52 @@ test "a partial native MCAP stream does not taint its healthy neighbour or lose 
         }
     }
 }
+
+test "what an import of a damaged MCAP says goes along with every copy, and an export says when it can't" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-loss")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let f: Vec<u8> = one_channel("bytes", "raw", [], ["one", "two"])
+        // The footer and the end of the data are missing.
+        let (from, got, healthy): (str, str, str) = (d.join("cut.mcap")?, d.join("got.slab")?, d.join("healthy.slab")?)
+        std.sys.Fs.write(from, f)?
+        let _ = slab.mcap.import_file(from, healthy, 300)?
+        std.sys.Fs.write(from, f[0..f.len() - 50].to_vec())?
+        let (r, _) = slab.mcap.import_file(from, got, 301)?
+        assert r.messages == 2 && !r.ended
+        let p = Part.load(got)?
+        defer Part.close(move p)
+        let sources: Vec<Part> = [Part.load(got)?]
+        defer close_all(move sources)
+        let names: Vec<str> = [d.join("tidy.slab")?, d.join("copy.slab")?, d.join("both.slab")?, d.join("back.slab")?, d.join("half.slab")?, d.join("other.slab")?]
+        let _ = p.tidy(names[0], 302, false)?
+        make_one([got.clone()], names[1], [], .None)?
+        make_one([healthy.clone(), names[0].clone()], names[2], [], .None)?
+        let _ = slab.mcap.save(sources, d.join("again.mcap")?)?
+        let _ = slab.mcap.import_file(d.join("again.mcap")?, names[3], 303)?
+        // In two parts, one of them with nothing in it.
+        let (who, lanes) = everything_in(sources)
+        let _ = make_files(mut sources, lanes, LOGGED, [Make { path: names[4].clone(), names: who.clone(), spans: [(std.i64.MIN, 2)] }, Make { path: names[5].clone(), names: who.clone(), spans: [(3, std.i64.MAX)] }], true, false)?
+        for name in names {
+            let q = Part.load(name)?
+            defer Part.close(move q)
+            assert q.o.clean && marks([x.clone() for x in q.o.recordings if x.name == from]) == [1]
+            for x in q.o.recordings { assert x.name == from || x.loss() == "" }
+        }
+
+        // Only metadata: there's no channel to say it on.
+        let only: Vec<u8> = slab.mcap.opening()
+        only.push_bytes(glued([[12, 19, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 109], [10, 0, 0, 0], [1, 0, 0, 0, 107], [1, 0, 0, 0, 118]]))
+        for whole in [true, false] {
+            let x: Vec<u8> = only.clone()
+            if whole { x.push_bytes(slab.mcap.ending(std.hash.crc32(only))) }
+            let r: Option<slab.mcap.Imported> = .None
+            let some: Vec<Part> = [mcap_part(x, mut r)?]
+            defer close_all(move some)
+            assert marks(some[0].o.recordings) == [if whole { 0u64 } else { 1 }]
+            assert slab.mcap.save(some, d.join("only.mcap")?)?.unsaid == !whole
+        }
+        // With a channel there is.
+        assert !slab.mcap.save(sources, d.join("again.mcap")?)?.unsaid
+    }
+}
