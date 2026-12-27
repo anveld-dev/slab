@@ -62,19 +62,19 @@ with the files already in memory. Slab sizes are after `slab tidy`.
 | | `.rrd` | MCAP (Zstd) | Slab |
 | --- | ---: | ---: | ---: |
 | Total size, 7 recordings | 356 MB | 331 MB | **326 MB** |
-| Read one field per recording, total | 26.8 ms | 103 ms | **3.1 ms** |
-| Read all 7 recordings, total | 147 ms | 190 ms | **83 ms** |
-| Look up a value, 7-recording average | 125 µs | 178 µs | **10 µs** |
-| Jump to a frame, 7-video average | 311 µs | 251 µs | **123 µs** |
-| Build 21 tables, total | 5,250 ms | 566 ms | **104 ms** |
-| Record row by row, rows/s | 0.57M | 1.73M | **3.58M** |
-| Record in batches, rows/s | 2.13M | 2.77M | **12.4M** |
+| Read one field per recording, total | 25.4 ms | 92.7 ms | **2.7 ms** |
+| Read all 7 recordings, total | 131 ms | 175 ms | **76 ms** |
+| Look up a value, 7-recording average | 130 µs | 170 µs | **10 µs** |
+| Jump to a frame, 7-video average | 282 µs | 226 µs | **91 µs** |
+| Build 21 tables, total | 7,126 ms | 463 ms | **80 ms** |
+| Record row by row, rows/s | 1.08M | 2.78M | **5.93M** |
+| Record in batches, rows/s | 3.84M | 3.31M | **19.0M** |
 
 **Tables.** Rerun builds a finished Arrow table. Slab and MCAP
 return values and row numbers. In an earlier test, building the full tables doubled Slab's time.
 
-Across 89 tests, Slab won 86 and tied 3 against `.rrd`. Against MCAP with Zstd, it won 77,
-tied 5 and lost 7.
+Across 89 tests, Slab won all 89 against `.rrd`. Against MCAP with Zstd, it won 82
+and lost 7.
 
 - **File size.** The three recordings without images took 2.8 to 3.9 times as much space
   in `.rrd` as in Slab. The two dominated by H.264 video or JPEGs shrank by just 3 to 4%.
@@ -87,7 +87,7 @@ tied 5 and lost 7.
 <details>
 <summary>How we measured and what's unfair</summary>
 
-- We ran the tests on 26 December 2026 on a Ryzen 9 5900XT with Rerun 0.47.0.
+- We ran the tests on 27 December 2026 on a Ryzen 9 5900XT with Rerun 0.47.0.
   Other jobs were running. We report each format's best of at least seven rounds.
   A timing win must also hold in the middle round. Times within 10% count as ties.
 - We took the better `.rrd` result before or after `rerun rrd optimize`. Video jumps use
