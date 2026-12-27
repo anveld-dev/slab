@@ -94,16 +94,16 @@
     <p>Disks, cables and memory sometimes flip a bit. We flipped one bit at a time in a real recording, once per 750 bytes, then opened each file with its own reader. Tap a dot for the result.</p>
     <div class="win">
       <div class="pair">
-        <figure data-who="rrd"><figcaption><b>.rrd</b> <span class="size"></span></figcaption><canvas tabindex="0" role="application" aria-label="1,997 .rrd tests. Use the arrow keys to explore each result."></canvas></figure>
-        <figure data-who="slab"><figcaption><b class="slab">Slab</b> <span class="size"></span></figcaption><canvas tabindex="0" role="application" aria-label="1,285 Slab tests. Use the arrow keys to explore each result."></canvas></figure>
+        <figure data-who="rrd"><figcaption><b>.rrd</b> <span class="size"></span></figcaption><canvas tabindex="0" role="application" aria-label="2,003 .rrd tests. Use the arrow keys to explore each result."></canvas></figure>
+        <figure data-who="slab"><figcaption><b class="slab">Slab</b> <span class="size"></span></figcaption><canvas tabindex="0" role="application" aria-label="1,281 Slab tests. Use the arrow keys to explore each result."></canvas></figure>
       </div>
       <ul class="key"></ul>
       <div class="readout"><p class="picked" aria-live="polite"></p><button type="button" class="more">show me another</button></div>
       <div class="shares"></div>
     </div>
     <p>An <code>.rrd</code> only has a checksum for its index. Slab has one every 16 KB and checks it on every read. MCAP has them too, but on front-to-back reads its Rust library only checks them if you ask.</p>
-    <p>The wrong <code>.rrd</code> values were in video (661 times), sensor readings (518), timestamps (211), and row IDs or names (105). A third of the wrong readings were off by less than a millionth, and half by more than a tenth.</p>
-    <p><code>rerun rrd verify</code> caught <strong>28 of 1,997</strong> flips. <code>slab check</code> caught <strong>all 1,285</strong>.</p>
+    <p>The wrong <code>.rrd</code> values were in video (661 times), sensor readings (505), timestamps (205), and row IDs or names (120). A third of the wrong readings were off by less than a millionth, and half by more than a tenth.</p>
+    <p><code>rerun rrd verify</code> caught <strong>31 of 2,003</strong> flips. <code>slab check</code> caught <strong>all 1,281</strong>.</p>
   </article>
 
   <article id="plug">
@@ -119,7 +119,7 @@
     </table>
     <div class="win">
       <div class="plot"><canvas role="img"></canvas><p class="up">.rrd and MCAP read it all<br><span>Slab reads the red bars</span></p></div>
-      <p class="across"><span>recording starts</span><span>374 MB of .rrd</span></p>
+      <p class="across"><span>recording starts</span><span>378 MB of .rrd</span></p>
       <label class="drag"><span>drag to cut the power</span><input type="range" min="0" max="48" value="40"></label>
       <div class="shares"></div>
       <p class="say" aria-live="polite"></p>

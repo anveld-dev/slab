@@ -43,22 +43,20 @@ In `compare/out/data` there's a folder for each. The page's credits say where th
 
 `v/NAME` has the videos, with `q.txt`: 1,000 jumps to random frames. `quad.bin` is the flight log that gets recorded.
 
-**The published numbers used other questions.** The script that picked them is lost. `bench prepare` picks its own, the same ones every time, so your numbers will be a little different.
-
 `rerun-native others check` compares every value in an MCAP with its `.rrd`, and `bench check same` does it for Slab.
 
 ## How we measured
 
 - **Hardware:** AMD Ryzen 9 5900XT, 16 cores, 96 GB of DDR4-3200 RAM, Ubuntu 24.04. Read tests used files in memory (tmpfs). We recorded to an NVMe disk.
-- **Versions:** Rerun's Rust crates 0.47.0, the `mcap` crate 0.26.0, MCAP's C++ library 2.2.0 and Slab as it was on 26 December 2026.
-- **Timing:** in each round, the formats took turns on the same task. Each timing is the median of up to 7 runs. For single values and video jumps, it's the median of 1,000 queries.
-- **A busy computer:** other jobs ran throughout, often more than the cores could handle. We show each format's best round because we assume other jobs can only slow it down. A win has to hold in the middle round too. Otherwise it's a draw, as are times within 10% of each other. File sizes are exact and only tie if equal.
+- **Versions:** Rerun's Rust crates 0.47.0, the `mcap` crate 0.26.0, MCAP's C++ library 2.2.0 and Slab as it was on 27 December 2026.
+- **Timing:** in each round, the formats took turns on the same task. We ran 7 rounds; each timing is the median of up to 7 runs. For single values and video jumps, it's the median of 1,000 queries.
+- **A busy computer:** other jobs ran during some rounds, using 2.2 cores in the middle round and 8.0 in the busiest (out of 32). We show each format's best round because we assume other jobs can only slow it down. A win has to hold in the middle round too. Otherwise it's a draw, as are times within 10% of each other. File sizes are exact and only tie if equal.
 - **Checks:** we compared every value across formats. We also stop timing if counts of answers, rows or frames differ.
 - **Three tables:** two use every timestamp from 5 sources. One uses up to 1,000 timestamps from 12.
 - **Reading `.rrd`:** Rerun's Rust code read the files. Each bar shows the better file, before or after `rerun rrd optimize`. Video jumps are only timed on the optimized file, because it marks keyframes.
 - **Reading MCAP:** the `mcap` crate wrote the files and loads their index. Our own Rust code does the rest. When we read whole files, that was faster than MCAP's Rust or C++ library in most tests.
 - **Recording `.rrd`:** Rerun's library collects rows and writes them on its own threads at least five times a second. For single rows, we tried logging each field separately and the whole row as a list. Each bar shows the better result.
-- **Recording MCAP:** we tried the official C++ and Rust libraries. Each bar shows the better result. Both used one thread and wrote each 1 MB chunk when it was full. There's no batch mode, so we sent 1,000 messages per batch.
+- **Recording MCAP:** we used the official C++ library on one thread and wrote each 1 MB chunk when it was full. There's no batch mode, so we sent 1,000 messages per batch. (In earlier runs with MCAP's Rust library too, C++ recorded more rows a second in every test and used less memory.)
 - **Recording Slab:** single rows use one thread, which writes once it has 4,096 rows from one sensor. In batch mode, a second thread writes.
 - **Unfinished files:** we cut the Slab file at 47 points and measured each one. We cut the `.rrd` and the MCAP at three points each. Both read everything every time, so we drew their lines through those.
 
@@ -69,8 +67,6 @@ What's unfair:
 - **To Slab:** it checks everything it reads for damage. An `.rrd` has no data checksums. MCAP checks whole chunks when it reads them, but skips the check for single values.
 - **To `.rrd` and Slab:** for MCAP, "everything" stops at whole messages. The other times include unpacking fields. We also omit Rerun's row IDs from MCAP and pack messages as tightly as we can. ROS or Protobuf messages would be bigger.
 - **All of it:** we built Slab and chose the tests.
-
-**This is about the published numbers.** They're from before `bench`, which leaves out MCAP's Rust recorder. C++ recorded more rows a second in every test and used less memory. Rust only won at the slowest 1% of batch calls, which the page doesn't show. After measuring again, update this section too.
 
 **Every number is in [`data/results.json`](../data/results.json):** the best, middle and worst round of each, and under `against`, who won and by how much. Sizes are in bytes. `slab` is the size after `slab tidy`, and `slab as recorded` the one before.
 
@@ -86,5 +82,3 @@ What's unfair:
 | `demo-unfinished` | How much of an unfinished file has to be read | pull the plug |
 
 They take the files apart by themselves, without any of Slab's own code. So they also check that the files are what we say they are.
-
-The published `demo.json` and `columns.json` are from before `bench`, and used Rerun's and MCAP's Python readers for the last two. `bench` uses their Rust and C++ readers.
