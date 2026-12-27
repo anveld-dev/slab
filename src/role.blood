@@ -45,5 +45,5 @@ fn Part.some(p: Part, k: Block, want: [u64], mut kit: Kit) -> Rows needs { std.o
     r
 }
 
-fn Column.text(c: Column, i: u64) -> str { std.text.from_utf8_slice(c.blob(i)) catch { std.Malformed { .. } => "" } }
-fn Column.push_text(mut c: Column, s: str) { c.push_blob(std.bytes.of_str(s)) }
+fn Column.text(c: Column, i: u64) -> str { let (a, b) = c.span(i); std.text.from_utf8_slice(c.data[a..b]) catch { std.Malformed { .. } => "" } }
+fn Column.push_text(mut c: Column, s: str) { c.push_blob(s) }

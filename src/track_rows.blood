@@ -25,11 +25,18 @@ pub fn track_rows_bounded(parts: Vec<Part>, n: Name, clock: str, limit: u64, mut
     // General range queries deliberately choose the first compatible kind.
     // A plot used for checks must not silently drop another publisher's rows.
     if mixed || !one_axis(parts, every) { fail Refused { why: "${n.path} ${n.field} changes type, unit or clock. A single plot would omit or mislabel readings." } }
-    if ordered_rows(parts, move all, move value, mut kit)? is .Some(out) { out.blur = blur_of(parts, n, clock, false, mut kit)?; return move out }
+    if ordered_rows(parts, all, value, mut kit)? is .Some(out) { out.blur = blur_of(parts, n, clock, false, mut kit)?; return move out }
     // Ties can straddle a page boundary, IDs can repeat across files, and
     // one static value wins over every timed value. The general reader
     // settles those cases using the original order of the files and rows.
-    between_in(parts, mut kit, n, clock, std.i64.MIN, std.i64.MAX)? ?? empty
+    for x in all {
+        if !x.still { continue }
+        let .Some(f) = last_of(parts, mut kit, all, 0, .Any)? else { return empty }
+        return Rows { n: 1, cols: [f.value(parts, mut kit)?.refit(value)], still: true, blur: blur_of(parts, n, clock, false, mut kit)? }
+    }
+    let out: Rows = rows_at(parts, mut kit, all, value, std.i64.MIN, std.i64.MAX)?
+    out.blur = blur_of(parts, n, clock, false, mut kit)?
+    out
 }
 
 /// How many rows of a block are from one moment up to another. Only its times are read.
@@ -76,34 +83,43 @@ fn one_axis(parts: Vec<Part>, all: Vec<Place>) -> bool {
     true
 }
 
-fn ordered_rows(parts: Vec<Part>, move all: Vec<Place>, move value: Column, mut kit: Kit) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    all.sort_by { a, b => a.lo.cmp(b.lo) }
+fn ordered_rows(parts: Vec<Part>, all: Vec<Place>, value: Column, mut kit: Kit) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if all.is_empty() { return .None }
     let count: u64 = 0
-    for i in 0..all.len() {
-        let x = all[i]
-        if x.still || (i > 0 && x.lo <= all[i - 1].hi) { return .None }
+    for x in all {
+        if x.still { return .None }
         let index: view Opened = parts[x.part].o
         let schema: view Schema = index.schemas[index.blocks[x.block].channel.to_u64()]
         if hollow(schema.fields[x.column]) { return .None }
         count += x.rows_in(parts)
     }
+    let order: Vec<Place> = all.clone()
+    order.sort_by { a, b => a.lo.cmp(b.lo) }
+    for i in 1u64..order.len() { if order[i].lo <= order[i - 1].hi { return .None } }
     // Allocate the two flat columns once. Count is an upper bound if the
     // field is sparse. Don't preallocate more than a viewer can display.
     let ticks = Column.new(.I64)
+    let col = value.like()
     if count <= 20_000_000 {
         ticks.data = Vec.with_capacity(count * 8)
-        value.data = Vec.with_capacity(count * value.kind.width())
+        col.reserve_rows(count)
     }
-    let rows = Rows { n: 0, cols: [move ticks, move value], still: false }
+    let rows = Rows { n: 0, cols: [move ticks, move col], still: false }
     let first: u64 = 0
-    while first < all.len() {
-        let end = std.num.min(first + 64, all.len())
-        let .Some(series) = series_in(parts, all[first..end], std.i64.MIN, std.i64.MAX, mut kit)? else { return .None }
-        series.copy_to(kit, mut rows)
-        Series.done(move series, mut kit)
+    while first < order.len() {
+        let end = std.num.min(first + 64, order.len())
+        if series_in(parts, order[first..end], std.i64.MIN, std.i64.MAX, mut kit)? is .Some(series) {
+            series.copy_to(kit, mut rows)
+            Series.done(move series, mut kit)
+            rows.cols[1].valid.clear()
+        } else {
+            // Every batch is strictly disjoint in time from all others, so a tie or unsorted
+            // block inside one batch only needs the general reader for that batch.
+            let batch: Rows = rows_at(parts, mut kit, order[first..end], value, std.i64.MIN, std.i64.MAX)?
+            rows.append(batch, 0, batch.n)
+        }
         first = end
     }
-    if rows.cols.len() == 2 { rows.cols[1].valid.clear() }
     .Some(move rows)
 }
 

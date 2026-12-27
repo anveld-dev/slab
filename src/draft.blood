@@ -32,11 +32,6 @@ fn Draft.unnamed(path: str) -> Draft needs { std.os.Libc, std.sys.Random } fails
 
 pub fn Draft.close(move d: Draft) needs { std.os.Libc } { let Draft { fd, back, .. } = move d; std.os.close_quiet(move fd); Source.close(move back) }
 
-fn Draft.part(d: Draft, a: u64, b: u64) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno } {
-    let .Some(fd) = d.back.disk else { fail std.os.Errno { code: std.os.EBADF } }
-    read_span(fd, a, b - a)?
-}
-
 /// Checks some whole blocks that come next, then adds them. The ones without data are checked by `save`.
 /// Whoever calls this adds their size to `d.size` after, so that it can run beside other work.
 pub fn Draft.put(d: Draft, b: Vec<u8>, id: u64) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, Damaged } {
@@ -49,17 +44,27 @@ pub fn Draft.put(d: Draft, b: Vec<u8>, id: u64) needs { std.os.Libc, std.tasks.T
         if h.kind == DATA { blocks.push(at) }
         at += HEADER + h.dir + h.body
     }
-    let good: Vec<bool> = std.tasks.par_map_dynamic(blocks, 1) { at => block_is_good(b, d.size, at, id) }
-    for i in 0..blocks.len() { if !good[i] { fail Damaged { at: d.size + blocks[i] } } }
+    if !blocks.is_empty() {
+        let base: u64 = d.size
+        let ranges: Vec<(u64, u64)> = chunk_ranges(blocks.len(), 64)
+        let bads: Vec<Option<u64>> = std.tasks.par_map_dynamic(ranges, 1) { span =>
+            let s: Shop = Shop.new()
+            let bad: Option<u64> = .None
+            for i in span.0..span.1 {
+                if !block_is_good(b, base, blocks[i], id, mut s) { bad = .Some(base + blocks[i]); break }
+            }
+            bad
+        }
+        for x in bads { if x is .Some(bad_at) { fail Damaged { at: bad_at } } }
+    }
     std.os.write_all(d.fd, b)?
 }
 
 /// Whether everything in the block at `at` of `b` is right. `b` is the file from byte `base` on.
-fn block_is_good(b: [u8], base: u64, at: u64, id: u64) -> bool {
+fn block_is_good(b: [u8], base: u64, at: u64, id: u64, mut s: Shop) -> bool {
     let .Some(h) = head(b[at..b.len], base + at, id) else { return false }
     let .Some(d) = dir_at(b, at, h) else { return false }
     let .Ok((_, cols)) = try read_columns(d, base + at, h) else { return false }
-    let s: Shop = Shop.new()
     for c in cols { if !honest_with(b, base, c, mut s) { return false } }
     true
 }
@@ -68,13 +73,24 @@ fn block_is_good(b: [u8], base: u64, at: u64, id: u64) -> bool {
 /// everything it had `put`.
 pub fn Draft.proven(d: Draft) -> Opened needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
     let .Some(o) = open_far(d.back, d.size)? else { fail Damaged { at: 0 } }
-    for k in o.blocks { if !o.index_is_right(d.part(k.at, k.at + k.head())?, k) { fail Damaged { at: k.at } } }
+    let buf: Vec<u8> = []
+    for k in o.blocks {
+        let n: u64 = HEADER + k.dir.to_u64()
+        if buf.len() < n { buf.resize_u8(n, 0) }
+        d.back.read(mut buf.slice_mut(0, n), k.at)?
+        if !o.index_is_right(buf[0..n], k) { fail Damaged { at: k.at } }
+    }
     // What's between them has the names.
     let names: Opened = Opened { id: o.id, schemas: [], recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
     let seen: u64 = FILE_HEADER
     for i in 0..o.blocks.len() + 1 {
         let to: u64 = if i < o.blocks.len() { o.blocks[i].at } else { d.size }
-        if to > seen { let b: Vec<u8> = d.part(seen, to)?; walk_from(b, seen, mut names)? }
+        if to > seen {
+            let n: u64 = to - seen
+            if buf.len() < n { buf.resize_u8(n, 0) }
+            d.back.read(mut buf.slice_mut(0, n), seen)?
+            walk_from(buf[0..n], seen, mut names)?
+        }
         if i < o.blocks.len() { seen = o.blocks[i].end() }
     }
     if !o.names_are_right(mut names) { fail Damaged { at: 0 } }
@@ -88,7 +104,15 @@ pub fn Draft.save(d: Draft, path: str, safe: bool) -> u64 needs { std.os.Libc, s
 
 /// `o` is what `proven` gave back.
 fn Draft.seal(d: Draft, o: Opened, path: str, safe: bool) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
-    let s: Sealed = seal_plan(o) { mut to, a, b => try { to.push_bytes(d.part(a, b)?); true } catch { _ => false } }?
+    let s: Sealed = seal_plan(o) { mut to, a, b =>
+        try {
+            let off: u64 = to.len()
+            let n: u64 = b - a
+            to.resize_u8(off + n, 0)
+            d.back.read(mut to.slice_mut(off, off + n), a)?
+            true
+        } catch { _ => false }
+    }?
     d.write(path, s, safe)?
 }
 
@@ -133,17 +157,25 @@ fn walk_from(b: [u8], base: u64, mut names: Opened) fails { Damaged } {
     }
 }
 
+/// Whether parsed columns `cols` match the channel schema and `o.ranges` for block `k`.
+fn Opened.cols_match_index(o: Opened, cols: Vec<ColumnInfo>, k: Block) -> bool {
+    let s: view Schema = o.schemas[k.channel.to_u64()]
+    if cols.len() != s.fields.len() { return false }
+    let at: u64 = k.ranges
+    for i in 0..cols.len() {
+        let c: view ColumnInfo = cols[i]
+        let main: bool = i == 0 && !k.still
+        let (next, all_null, has_range, lo, hi) = o.range_step(at, main)
+        at = next
+        if !c.is_a(s.fields[i]) || c.all_null != all_null { return false }
+        if main { continue }
+        if has_range != c.has_range || (has_range && (lo != c.lo || hi != c.hi)) { return false }
+    }
+    true
+}
+
 /// Whether a block is what the index says it is, going by its directory. `b` is where the block starts.
 fn Opened.index_is_right(o: Opened, b: [u8], k: Block) -> bool {
     let .Ok(cols) = try columns_of(b, k, o.id) else { return false }
-    let s: view Schema = o.schemas[k.channel.to_u64()]
-    if cols.len() != s.fields.len() { return false }
-    for i in 0..cols.len() {
-        let c: view ColumnInfo = cols[i]
-        if !c.is_a(s.fields[i]) || c.all_null != o.all_null(k, i) { return false }
-        if i == 0 && !k.still { continue }
-        let as_said: bool = match o.range(k, i) { .Some(r) => c.has_range && r.1 == c.lo && r.2 == c.hi, .None => !c.has_range }
-        if !as_said { return false }
-    }
-    true
+    o.cols_match_index(cols, k)
 }

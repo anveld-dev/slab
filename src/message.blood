@@ -131,10 +131,11 @@ pub fn Codec.of(encoding: str, d: Definition) -> Option<Codec> {
     .Some(Codec { format, top: move t })
 }
 
-/// Unpacks a message onto the end of `cols`, which start at `first`. False if it isn't a message of
-/// this kind, and then the columns may be uneven.
-fn Codec.take(c: Codec, b: [u8], mut cols: Vec<Column>, first: u64) -> bool {
-    if c.format == PROTOBUF { proto_take(c.top, b, mut cols, first) } else { ros_take(c.top, b, c.format == CDR, mut cols, first) }
+/// Unpacks a message onto the end of `cols`, which start at `first`. Returns `(known, canonical)`:
+/// `known` is false if it isn't a message of this kind (and columns may be uneven); `canonical` is
+/// true only when `give` is guaranteed to reproduce `b` byte for byte.
+fn Codec.take(c: Codec, b: [u8], mut cols: Vec<Column>, first: u64, mut wire: Vec<WireBit>) -> (bool, bool) {
+    if c.format == PROTOBUF { (proto_take(c.top, b, mut cols, first, mut wire), false) } else { ros_take(c.top, b, c.format == CDR, mut cols, first) }
 }
 
 /// Writes row `i` out as a message, by the rules numbered `RULES`.
@@ -148,6 +149,29 @@ fn push_varint(mut b: Vec<u8>, v: u64) {
     b.push(x.to_u8())
 }
 
+/// End of a differing run starting at `i`: stops at four matching bytes in a row (stopping sooner costs more).
+priv fn fix_run_end(made: [u8], real: [u8], i: u64) -> u64 {
+    let end: u64 = i + 1
+    if made.len == 0 {
+        while end + 4 <= real.len && real[end + 3] != 0 { end += 4 }
+        let k: u64 = end
+        while k < real.len && k - end < 4 {
+            if real[k] != 0 {
+                end = k + 1
+                while end + 4 <= real.len && real[end + 3] != 0 { end += 4 }
+                k = end
+            } else { k += 1 }
+        }
+        return end
+    }
+    let k: u64 = end
+    while k < real.len && k - end < 4 {
+        if real[k] != (if k < made.len { made[k] } else { 0 }) { end = k + 1 }
+        k += 1
+    }
+    end
+}
+
 /// What turns `made` into `real`: the real length, then runs of how far to skip, how many bytes to
 /// change, and those bytes. Past its end, `made` counts as zeros.
 fn fix_for(made: [u8], real: [u8]) -> Vec<u8> {
@@ -158,12 +182,11 @@ fn fix_for(made: [u8], real: [u8]) -> Vec<u8> {
     let both: u64 = std.num.min(made.len, real.len)
     loop {
         while i + 8 <= both && std.bytes.load_u64_le(made, i) == std.bytes.load_u64_le(real, i) { i += 8 }
+        if i >= made.len { while i + 8 <= real.len && std.bytes.load_u64_le(real, i) == 0 { i += 8 } }
         while i < real.len && real[i] == (if i < made.len { made[i] } else { 0 }) { i += 1 }
         if i >= real.len { return out }
-        // A run goes on until four bytes in a row are right: stopping sooner costs more than it saves.
-        let end: u64 = i + 1
-        let k: u64 = end
-        while k < real.len && k - end < 4 { if real[k] != (if k < made.len { made[k] } else { 0 }) { end = k + 1 }; k += 1 }
+        if made.len == 0 && at == 0 && real.len - i > 64 { out.reserve(real.len - i + 16) }
+        let end: u64 = fix_run_end(made, real, i)
         push_varint(mut out, i - at)
         push_varint(mut out, end - i)
         out.push_bytes(real[i..end])
@@ -171,7 +194,7 @@ fn fix_for(made: [u8], real: [u8]) -> Vec<u8> {
         at = end
         i = end
         if out.len() > real.len + 8 {
-            let all: Vec<u8> = []
+            let all: Vec<u8> = Vec.with_capacity<u8>(real.len + 16)
             push_varint(mut all, real.len); push_varint(mut all, 0); push_varint(mut all, real.len)
             all.push_bytes(real)
             return all
@@ -180,10 +203,27 @@ fn fix_for(made: [u8], real: [u8]) -> Vec<u8> {
 }
 
 fn fixed(move made: Vec<u8>, fix: [u8]) -> Vec<u8> fails { Damaged } {
+    apply_fix(mut made, 0, fix)?
+    made
+}
+
+/// Patches `out[base..]` in place according to `fix`, avoiding intermediate buffer copies.
+fn apply_fix(mut out: Vec<u8>, base: u64, fix: [u8]) fails { Damaged } {
     let c: Cursor = Cursor { at: 0, end: fix.len }
     let size: u64 = c.varint(fix)?
     if size > MAX_BLOB_BYTES { fail Damaged { at: 0 } }
-    made.resize_u8(size, 0)
+    if c.at < fix.len {
+        let save: u64 = c.at
+        let skip: u64 = c.varint(fix)?
+        let n: u64 = c.varint(fix)?
+        if skip == 0 && n == size && c.at <= fix.len && fix.len - c.at == n {
+            out.truncate(base)
+            out.push_bytes(fix[c.at..c.at + n])
+            return
+        }
+        c.at = save
+    }
+    out.resize_u8(base + size, 0)
     let at: u64 = 0
     while c.at < fix.len {
         let skip: u64 = c.varint(fix)?
@@ -191,10 +231,9 @@ fn fixed(move made: Vec<u8>, fix: [u8]) -> Vec<u8> fails { Damaged } {
         if skip > size - at || n > size - at - skip { fail Damaged { at: c.at } }
         at += skip
         let from: u64 = c.skip(n)?
-        for i in 0..n { made[at + i] = fix[from + i] }
+        let _ = std.slice.copy_bytes(mut out.slice_mut(base + at, base + at + n), fix[from..from + n])
         at += n
     }
-    made
 }
 
 fn Cursor.varint(mut c: Cursor, b: [u8]) -> u64 fails { Damaged } {
@@ -231,7 +270,7 @@ fn Column.cut(mut c: Column, n: u64) {
 }
 
 /// Collects one channel's messages and writes them as blocks.
-pub struct Messages { pub schema: Schema, codec: Option<Codec>, rows: Rows, made: Vec<u8>, pub channel: Option<u32>, bytes: u64, pub count: u64, pub fixes: u64, pub fix_bytes: u64, pub kept: u64 }
+pub struct Messages { pub schema: Schema, codec: Option<Codec>, rows: Rows, made: Vec<u8>, wire: Vec<WireBit>, pub channel: Option<u32>, bytes: u64, pub count: u64, pub fixes: u64, pub fix_bytes: u64, pub kept: u64 }
 
 /// `d` is nothing for messages that come without a definition.
 pub fn Messages.new(path: str, recording: u32, encoding: str, d: Option<Definition>, notes: Vec<(str, str)>) -> Messages {
@@ -249,7 +288,7 @@ pub fn Messages.new(path: str, recording: u32, encoding: str, d: Option<Definiti
     let every: Vec<u64> = []
     for i in 0..s.fields.len() { every.push(i) }
     let rows: Rows = Rows.blank(s.fields, every, false)
-    Messages { schema: move s, codec: move codec, rows: move rows, made: [], channel: .None, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
+    Messages { schema: move s, codec: move codec, rows: move rows, made: [], wire: [], channel: .None, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
 }
 
 pub fn Messages.push(mut m: Messages, logged: i64, published: i64, sequence: u32, b: [u8]) {
@@ -258,17 +297,27 @@ pub fn Messages.push(mut m: Messages, logged: i64, published: i64, sequence: u32
     m.rows.cols[0].push_bits(logged.to_u64())
     m.rows.cols[1].push_bits(published.to_u64())
     m.rows.cols[last - 1].push_bits(sequence.to_u64())
-    m.made.clear()
     let known: bool = false
+    let exact: bool = false
     if m.codec is .Some(c) {
-        known = c.take(b, mut m.rows.cols, 2)
-        // Checked against what's in the columns, not what was read: that's what will be there later.
-        if known { c.give(m.rows.cols, 2, n, mut m.made) }
-        else { for i in 2..last - 1 { m.rows.cols[i].cut(n); m.rows.cols[i].push_null() } }
+        let (ok, canonical) = c.take(b, mut m.rows.cols, 2, mut m.wire)
+        known = ok
+        if known {
+            if canonical {
+                exact = true
+            } else {
+                // Checked against what's in the columns, not what was read: that's what will be there later.
+                m.made.clear()
+                c.give(m.rows.cols, 2, n, mut m.made)
+                exact = m.made.view_of() == b
+            }
+        } else {
+            for i in 2..last - 1 { m.rows.cols[i].cut(n); m.rows.cols[i].push_null() }
+        }
     }
-    if known && m.made.view_of() == b { m.rows.cols[last].push_null() }
+    if exact { m.rows.cols[last].push_null() }
     else {
-        let f: Vec<u8> = fix_for(m.made, b)
+        let f: Vec<u8> = if known { fix_for(m.made, b) } else { fix_for([], b) }
         if known { m.fixes += 1; m.fix_bytes += f.len() } else { m.kept += 1 }
         m.rows.cols[last].push_blob(f)
     }
@@ -298,13 +347,19 @@ pub fn Messages.flush(mut m: Messages, mut w: Writer) fails { Refused } {
 
 /// An empty one for the same channel, so several threads can each fill a block. See `pack`.
 pub fn Messages.another(m: Messages) -> Messages {
-    Messages { schema: m.schema.clone(), codec: m.codec.clone(), rows: m.rows.like(), made: [], channel: m.channel, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
+    Messages { schema: m.schema.clone(), codec: m.codec.clone(), rows: m.rows.like(), made: [], wire: [], channel: m.channel, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
 }
 
 /// Packs what's waiting, without adding it. The channel must have its number.
 pub fn Messages.pack(m: Messages, w: Writer, start: Start) -> Packed fails { Refused } {
     let .Some(c) = m.channel else { fail Refused { why: "a channel that isn't described yet" } }
     w.pack(c, m.rows.cols, start)?
+}
+
+/// Packs what's waiting, reusing caller-supplied codec scratch.
+fn Messages.pack_with(m: Messages, w: Writer, start: Start, mut sc: PackScratch) -> Packed fails { Refused } {
+    let .Some(c) = m.channel else { fail Refused { why: "a channel that isn't described yet" } }
+    w.pack_with(c, m.rows.cols, start, mut sc)?
 }
 
 /// Counts messages that another one like this took.
@@ -325,7 +380,10 @@ pub fn Part.originals(p: Part, k: Block, codec: Option<Codec>, mut kit: Kit) -> 
     for i in 0..r.n {
         let data: Vec<u8> = []
         if codec is .Some(c) { if c.top.len() + 4 != s.fields.len() { fail Damaged { at: k.at } }; c.give(r.cols, 2, i, mut data) }
-        if !r.cols[fix].is_null(i) { data = fixed(move data, r.cols[fix].blob(i))? }
+        if !r.cols[fix].is_null(i) {
+            let (fa, fz) = r.cols[fix].span(i)
+            data = fixed(move data, r.cols[fix].data[fa..fz])?
+        }
         out.push(Original { logged: r.cols[0].bits(i).to_i64(), published: r.cols[1].bits(i).to_i64(), sequence: r.cols[sequence].bits(i).to_u32(), data: move data })
     }
     out

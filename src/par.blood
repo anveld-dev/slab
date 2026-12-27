@@ -10,15 +10,84 @@ pub struct ParPool { pub kits: Vec<Kit> }
 
 pub fn ParPool.new() -> ParPool { ParPool { kits: [] } }
 
+fn ParPool.take_one(mut p: ParPool) -> Kit { (try p.kits.pop()).ok() ?? Kit.new() }
+
 fn ParPool.take_kits(mut p: ParPool, n: u64) -> Vec<Kit> {
     let out: Vec<Kit> = []
-    for _ in 0..n {
-        if (try p.kits.pop()) is .Ok(k) { out.push(move k) } else { out.push(Kit.new()) }
-    }
+    for _ in 0..n { out.push(p.take_one()) }
     out
 }
 
-fn ParPool.give_back(mut p: ParPool, move k: Kit) { p.kits.push(move k) }
+fn ParPool.give_back(mut p: ParPool, move k: Kit) {
+    k.shut()
+    k.shelf.trim()
+    p.kits.push(move k)
+}
+
+fn return_desks(mut d: Desks, mut pool: ParPool) {
+    let all: Vec<Desk> = std.mem.take(mut d.all)
+    let k: Kit = std.mem.replace(mut d.kit, Kit.new())
+    for x in all { k.shut_page(x.page) }
+    pool.give_back(move k)
+}
+
+/// Small pack-resident blocks below this body size are grouped by 64 KiB pack on sealed files.
+priv const SMALL_BLOCK: u32 = 65_536
+
+/// Which 64 KiB pack byte `a` lives in on a sealed file, or nothing if it's in the bulk section.
+fn Front.pack_of(f: Front, a: u64) -> Option<u64> {
+    if !f.on() { return .None }
+    let i: u64 = f.locate(a)
+    if i == f.spans.len() || f.spans[i].lo > a || f.spans[i].at >= f.soft { return .None }
+    .Some((f.spans[i].at + a - f.spans[i].lo) / 65_536)
+}
+
+/// Groups small pack-resident items by pack on sealed files so workers don't scatter one 64 KiB
+/// pack across all threads, while keeping large/unsealed items individually scheduled LPT.
+fn schedule_batches(weights: [u32], packs: [Option<u64>], sealed: bool) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let n: u64 = weights.len
+    if !sealed {
+        let pairs: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(n)
+        for i in 0..n { pairs.push((weights[i], i)) }
+        pairs.sort_by { a, b => b.0.cmp(a.0) }
+        let order: Vec<u64> = Vec.with_capacity<u64>(n)
+        let batches: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+        for i in 0..n { order.push(pairs[i].1); batches.push((i, i + 1)) }
+        return (move order, move batches)
+    }
+    let groups: Vec<Vec<u64>> = []
+    let g_weight: Vec<u64> = []
+    let pack_group: Map<u64, u64> = Map.new()
+    for i in 0..n {
+        if weights[i] < SMALL_BLOCK {
+            if packs[i] is .Some(pk) {
+                if pack_group.lookup(pk) is .Some(gi) {
+                    groups[gi].push(i)
+                    g_weight[gi] += weights[i].to_u64()
+                } else {
+                    let gi: u64 = groups.len()
+                    pack_group.insert(pk, gi)
+                    groups.push([i])
+                    g_weight.push(weights[i].to_u64())
+                }
+                continue
+            }
+        }
+        groups.push([i])
+        g_weight.push(weights[i].to_u64())
+    }
+    let g_order: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(groups.len())
+    for i in 0..groups.len() { g_order.push((g_weight[i], i)) }
+    g_order.sort_by { a, b => b.0.cmp(a.0) }
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let batches: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(g_order.len())
+    for x in g_order {
+        let from: u64 = order.len()
+        for idx in groups[x.1] { order.push(idx) }
+        batches.push((from, order.len()))
+    }
+    (move order, move batches)
+}
 
 /// Result of one worker in a whole-file scan.
 pub struct ScanWorker { pub kit: Kit, pub kept: Vec<(Page, Loaded)>, pub bytes: u64 }
@@ -34,18 +103,21 @@ pub fn release_scan(move workers: Vec<ScanWorker>, mut pool: ParPool) {
     }
 }
 
-fn run_scan_worker(p: Part, order: Vec<u64>, next: std.sync.Atomic<u64>, keep: bool, move kit: Kit) -> ScanRes needs { std.os.Libc, Mem } {
-    let n: u64 = order.len()
+fn run_scan_worker(p: Part, order: Vec<u64>, batches: Vec<(u64, u64)>, next: std.sync.Atomic<u64>, keep: bool, move kit: Kit) -> ScanRes needs { std.os.Libc, Mem } {
+    let nb: u64 = batches.len()
     let bytes: u64 = 0
     let kept: Vec<(Page, Loaded)> = []
     try {
         loop {
-            let idx: u64 = next.fetch_add(1, .Relaxed)
-            if idx >= n { break }
-            let k: Block = p.o.blocks[order[idx]]
-            let (g, l) = p.whole(k, mut kit)?
-            bytes += l.bytes()
-            if keep { kept.push((move g, move l)) } else { kit.done(move g, move l) }
+            let bi: u64 = next.fetch_add(1, .Relaxed)
+            if bi >= nb { break }
+            let (from, to) = batches[bi]
+            for idx in from..to {
+                let k: Block = p.o.blocks[order[idx]]
+                let (g, l) = p.whole(k, mut kit)?
+                bytes += l.bytes()
+                if keep { kept.push((move g, move l)) } else { kit.done(move g, move l) }
+            }
         }
     } catch {
         Damaged { at } => { return .Bad(at) },
@@ -58,10 +130,8 @@ fn run_scan_worker(p: Part, order: Vec<u64>, next: std.sync.Atomic<u64>, keep: b
 /// pages and columns stay in memory inside the returned workers until `release_scan` is called.
 pub fn scan_par(p: Part, threads: u64, keep: bool, mut pool: ParPool) -> (u64, Vec<ScanWorker>) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
     let n: u64 = p.o.blocks.len()
-    let w: u64 = std.num.max(1u64, std.num.min(threads, std.num.max(n, 1u64)))
-    if w == 1 {
-        let kits: Vec<Kit> = pool.take_kits(1)
-        let kit: Kit = (try kits.pop()).ok() ?? Kit.new()
+    if threads <= 1 || n <= 1 {
+        let kit: Kit = pool.take_one()
         let bytes: u64 = 0
         let kept: Vec<(Page, Loaded)> = []
         for k in p.o.blocks {
@@ -71,12 +141,30 @@ pub fn scan_par(p: Part, threads: u64, keep: bool, mut pool: ParPool) -> (u64, V
         }
         return (bytes, [ScanWorker { kit: move kit, kept: move kept, bytes }])
     }
-    // Longest-processing-time first so big image/point-cloud chunks don't form a tail.
-    let pairs: Vec<(u32, u64)> = Vec.with_capacity<(u32, u64)>(n)
-    for i in 0..n { pairs.push((p.o.blocks[i].body, i)) }
-    pairs.sort_by { a, b => b.0.cmp(a.0) }
-    let order: Vec<u64> = Vec.with_capacity<u64>(n)
-    for x in pairs { order.push(x.1) }
+    // Longest-processing-time first so big image/point-cloud chunks don't form a tail;
+    // on sealed files, keep small blocks from the same 64 KiB pack together on one worker.
+    let sealed: bool = p.front.on()
+    let weights: Vec<u32> = Vec.with_capacity<u32>(n)
+    let packs: Vec<Option<u64>> = if sealed { Vec.with_capacity<Option<u64>>(n) } else { [] }
+    for i in 0..n {
+        let b: Block = p.o.blocks[i]
+        weights.push(b.body)
+        if sealed { packs.push(if b.body < SMALL_BLOCK { p.front.pack_of(b.at) } else { .None }) }
+    }
+    let (order, batches) = schedule_batches(weights, packs, sealed)
+    let w: u64 = std.num.max(1u64, std.num.min(threads, std.num.max(batches.len(), 1u64)))
+    if w == 1 {
+        let kit: Kit = pool.take_one()
+        let bytes: u64 = 0
+        let kept: Vec<(Page, Loaded)> = []
+        for idx in order {
+            let k: Block = p.o.blocks[idx]
+            let (g, l) = p.whole(k, mut kit)?
+            bytes += l.bytes()
+            if keep { kept.push((move g, move l)) } else { kit.done(move g, move l) }
+        }
+        return (bytes, [ScanWorker { kit: move kit, kept: move kept, bytes }])
+    }
 
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     let kits: Vec<Kit> = pool.take_kits(w)
@@ -89,10 +177,10 @@ pub fn scan_par(p: Part, threads: u64, keep: bool, mut pool: ParPool) -> (u64, V
     scope {
         let tasks: Vec<std.tasks.Task<ScanRes, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<ScanRes, std.tasks.NoError>>()
         for _ in 1..w {
-            let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_scan_worker(p, order, next, keep, move k_i) }
+            let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_scan_worker(p, order, batches, next, keep, move k_i) }
             tasks.push_linear(move t)
         }
-        match run_scan_worker(p, order, next, keep, move mine) {
+        match run_scan_worker(p, order, batches, next, keep, move mine) {
             .Ok(sw) => { total += sw.bytes; workers.push(move sw) },
             .Bad(at) => { if bad.is_none() { bad = .Some(at) } },
             .Sys(c) => { if sys.is_none() { sys = .Some(c) } },
@@ -117,38 +205,41 @@ pub fn scan_par(p: Part, threads: u64, keep: bool, mut pool: ParPool) -> (u64, V
 struct MetaGot { part: u64, block: u64, desk: Desk }
 enum MetaRes { Ok(Kit, Vec<MetaGot>), Bad(u64), Sys(i32) }
 
-fn run_meta_worker(parts: Vec<Part>, jobs: Vec<(u64, u64, u64, bool)>, others_names: Vec<str>, next: std.sync.Atomic<u64>, move kit: Kit) -> MetaRes needs { std.os.Libc, Mem } {
-    let n: u64 = jobs.len()
+fn run_meta_worker(parts: Vec<Part>, jobs: Vec<(u64, u64, u64, bool)>, order: Vec<u64>, batches: Vec<(u64, u64)>, others_names: Vec<str>, next: std.sync.Atomic<u64>, move kit: Kit) -> MetaRes needs { std.os.Libc, Mem } {
+    let nb: u64 = batches.len()
     let out: Vec<MetaGot> = []
     try {
         loop {
-            let idx: u64 = next.fetch_add(1, .Relaxed)
-            if idx >= n { break }
-            let (part_i, block_i, clock_col, still) = jobs[idx]
-            let p: view Part = parts[part_i]
-            let k: Block = p.o.blocks[block_i]
-            let s: view Schema = p.o.schemas[k.channel.to_u64()]
-            let c: u64 = s.clocks.to_u64()
-            let rows: u64 = k.rows.to_u64()
-            let g: Page = p.page(k, false, mut kit)?
-            let want: Vec<u64> = []
-            if !still { want.push(clock_col) }
-            if s.ids { want.push(c); want.push(c + 1) }
-            let first_id: u64 = if still { 0 } else { 1 }
-            let from: Vec<u64> = []
-            for nm in others_names { from.push(0); for i in 0..c { if s.fields[i].name == nm { want.push(i); from[from.len() - 1] = want.len() } } }
-            let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
-            let times: Column = if still { Column.new(.I64) } else { l.rows_of(kit, l.tops[0], 0, rows) }
-            let (his, los) = if s.ids { (l.rows_of(kit, l.tops[first_id], 0, rows), l.rows_of(kit, l.tops[first_id + 1], 0, rows)) } else { (Column.new(.U64), Column.new(.U64)) }
-            let others: Vec<Column> = []
-            for f in from { others.push(if f == 0 { Column.new(.I64) } else { l.rows_of(kit, l.tops[f - 1], 0, rows) }) }
-            kit.free(l)
-            // Keep `g.cols` metadata, release `g.file` back to this worker's kit.
-            kit.raw.give(g.file)
-            g.file = Berth.none()
-            g.short = false
-            g.full = false
-            out.push(MetaGot { part: part_i, block: block_i, desk: Desk.new(part_i, block_i, move g, move times, move his, move los, move others) })
+            let bi: u64 = next.fetch_add(1, .Relaxed)
+            if bi >= nb { break }
+            let (from_b, to_b) = batches[bi]
+            for pos in from_b..to_b {
+                let (part_i, block_i, clock_col, still) = jobs[order[pos]]
+                let p: view Part = parts[part_i]
+                let k: Block = p.o.blocks[block_i]
+                let s: view Schema = p.o.schemas[k.channel.to_u64()]
+                let c: u64 = s.clocks.to_u64()
+                let rows: u64 = k.rows.to_u64()
+                let g: Page = p.page(k, false, mut kit)?
+                let want: Vec<u64> = []
+                if !still { want.push(clock_col) }
+                if s.ids { want.push(c); want.push(c + 1) }
+                let first_id: u64 = if still { 0 } else { 1 }
+                let from: Vec<u64> = []
+                for nm in others_names { from.push(0); for i in 0..c { if s.fields[i].name == nm { want.push(i); from[from.len() - 1] = want.len() } } }
+                let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
+                let times: Column = if still { Column.new(.I64) } else { l.rows_of(kit, l.tops[0], 0, rows) }
+                let (his, los) = if s.ids { (l.rows_of(kit, l.tops[first_id], 0, rows), l.rows_of(kit, l.tops[first_id + 1], 0, rows)) } else { (Column.new(.U64), Column.new(.U64)) }
+                let others: Vec<Column> = []
+                for f in from { others.push(if f == 0 { Column.new(.I64) } else { l.rows_of(kit, l.tops[f - 1], 0, rows) }) }
+                kit.free(l)
+                // Keep `g.cols` metadata, release `g.file` back to this worker's kit.
+                kit.raw.give(g.file)
+                g.file = Berth.none()
+                g.short = false
+                g.full = false
+                out.push(MetaGot { part: part_i, block: block_i, desk: Desk.new(part_i, block_i, move g, move times, move his, move los, move others) })
+            }
         }
     } catch {
         Damaged { at } => { return .Bad(at) },
@@ -167,27 +258,30 @@ struct BlockJob { part: u64, block: u64, body: u32, items: Vec<ColItem> }
 pub struct ParWorker { pub kit: Kit, pub pages: Vec<Page>, pub loads: Vec<Loaded>, tags: Vec<(u64, u64)> }
 enum LoadRes { Ok(ParWorker), Bad(u64), Sys(i32) }
 
-fn run_load_worker(parts: Vec<Part>, jobs: Vec<BlockJob>, next: std.sync.Atomic<u64>, move kit: Kit) -> LoadRes needs { std.os.Libc, Mem } {
-    let n: u64 = jobs.len()
+fn run_load_worker(parts: Vec<Part>, jobs: Vec<BlockJob>, order: Vec<u64>, batches: Vec<(u64, u64)>, next: std.sync.Atomic<u64>, move kit: Kit) -> LoadRes needs { std.os.Libc, Mem } {
+    let nb: u64 = batches.len()
     let pages: Vec<Page> = []
     let loads: Vec<Loaded> = []
     let tags: Vec<(u64, u64)> = []
     try {
         loop {
-            let idx: u64 = next.fetch_add(1, .Relaxed)
-            if idx >= n { break }
-            let job: view BlockJob = jobs[idx]
-            let p: view Part = parts[job.part]
-            let b: Block = p.o.blocks[job.block]
-            let g: Page = p.page(b, false, mut kit)?
-            for item in job.items {
-                let whole: bool = item.runs.len() == 1 && item.runs[0].0 == 0 && item.runs[0].1 == b.rows.to_u64()
-                let empty_runs: Vec<(u64, u64)> = []
-                let l: Loaded = p.pull(mut g, [item.col], if whole { empty_runs } else { item.runs }, false, mut kit)?
-                loads.push(move l)
-                tags.push((item.field, item.load))
+            let bi: u64 = next.fetch_add(1, .Relaxed)
+            if bi >= nb { break }
+            let (from_b, to_b) = batches[bi]
+            for pos in from_b..to_b {
+                let job: view BlockJob = jobs[order[pos]]
+                let p: view Part = parts[job.part]
+                let b: Block = p.o.blocks[job.block]
+                let g: Page = p.page(b, false, mut kit)?
+                for item in job.items {
+                    let whole: bool = item.runs.len() == 1 && item.runs[0].0 == 0 && item.runs[0].1 == b.rows.to_u64()
+                    let empty_runs: Vec<(u64, u64)> = []
+                    let l: Loaded = p.pull(mut g, [item.col], if whole { empty_runs } else { item.runs }, false, mut kit)?
+                    loads.push(move l)
+                    tags.push((item.field, item.load))
+                }
+                pages.push(move g)
             }
-            pages.push(move g)
         }
     } catch {
         Damaged { at } => { return .Bad(at) },
@@ -241,8 +335,7 @@ pub fn LaidPar.copied(t: LaidPar) -> Table {
 /// `lay_with` with zero parallel overhead.
 pub fn lay_par(parts: Vec<Part>, a: Ask, threads: u64, mut pool: ParPool) -> LaidPar needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
     if threads <= 1 {
-        let kits: Vec<Kit> = pool.take_kits(1)
-        let kit: Kit = (try kits.pop()).ok() ?? Kit.new()
+        let kit: Kit = pool.take_one()
         let laid: Laid = lay_with(parts, a, move kit)?
         let Laid { times, others, fields, d } = move laid
         let Desks { kit: k_done, all: desks, .. } = move d
@@ -262,147 +355,129 @@ pub fn lay_par(parts: Vec<Part>, a: Ask, threads: u64, mut pool: ParPool) -> Lai
         return LaidPar { times: move times, others: move others, fields: move out_fields, workers: [move pw] }
     }
 
-    let times: Vec<i64> = []
-    if a.at is .Some(v) { for x in v { times.push(x) } }
-    times.sort()
-    times.dedup()
-    let (lo, hi) = (a.from, if a.to == std.i64.MIN || a.to == std.i64.MAX { a.to } else { a.to - 1 })
-    if a.at.is_some() { lo = if times.len() > 0 { times[0] } else { std.i64.MAX }; hi = if times.len() > 0 { times[times.len() - 1] } else { std.i64.MIN } }
-    let empty: bool = lo > hi || (a.at.is_none() && !before(a.from, a.to))
-
-    let d: Desks = Desks { kit: Kit.new(), clock: a.clock.clone(), others: a.others.clone(), known: [], all: [] }
-    for p in parts { d.known.push(Vec.filled(p.o.blocks.len(), 0u32)) }
+    let (times, lo, hi, empty) = ask_window(a)
+    let sparse: bool = a.at.is_some() && !a.fill
+    let any_sealed: bool = parts.any({ p => p.front.on() })
+    let got_all: Vec<MetaGot> = []
 
     // Phase 1: pre-load metadata (clocks, row IDs, other clocks, directory) for all candidate blocks in parallel.
     if !empty {
         let seen: Vec<Vec<u8>> = []
         for p in parts { seen.push(Vec.filled(p.o.blocks.len(), 0u8)) }
         let meta_jobs: Vec<(u64, u64, u64, bool)> = []
-        let any_clears: bool = false
-        for p in parts { any_clears = any_clears || p.clears }
         for f in a.fields {
             let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: f.0.clone(), field: f.1.clone(), is_layout: a.is_layout }
             for x in places(parts, n, a.clock) {
-                if !x.still && (x.hi < lo || x.lo > hi) { continue }
+                if !x.still && (x.hi < lo || x.lo > hi || (sparse && !has_time_in(times, x.lo, x.hi))) { continue }
                 if seen[x.part][x.block] == 0 { seen[x.part][x.block] = 1; meta_jobs.push((x.part, x.block, x.clock, x.still)) }
             }
-            if any_clears && f.1 != CLEAR {
+            if f.1 != CLEAR && parts.any({ p => p.clear_paths.contains(f.0) }) {
                 let cn: Name = n.at(CLEAR)
                 for x in places(parts, cn, a.clock) {
-                    if !x.still && (x.hi < lo || x.lo > hi) { continue }
+                    if !x.still && (x.hi < lo || x.lo > hi || (sparse && !has_time_in(times, x.lo, x.hi))) { continue }
                     if seen[x.part][x.block] == 0 { seen[x.part][x.block] = 1; meta_jobs.push((x.part, x.block, x.clock, x.still)) }
                 }
             }
         }
         if meta_jobs.len() >= threads * 2 {
-            let mw: u64 = std.num.min(threads, meta_jobs.len())
-            let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
-            let kits: Vec<Kit> = pool.take_kits(mw)
-            let mine: Kit = (try kits.pop()).ok() ?? Kit.new()
-            let km: std.sync.Mutex<Vec<Kit>> = std.sync.Mutex.new(move kits)
-            let bad: Option<u64> = .None
-            let sys: Option<i32> = .None
-            let got_all: Vec<MetaGot> = []
-            scope {
-                let tasks: Vec<std.tasks.Task<MetaRes, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<MetaRes, std.tasks.NoError>>()
-                for _ in 1..mw {
-                    let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_meta_worker(parts, meta_jobs, a.others, next, move k_i) }
-                    tasks.push_linear(move t)
+            let m_order: Vec<u64> = []
+            let m_batches: Vec<(u64, u64)> = []
+            if any_sealed {
+                let mw_arr: Vec<u32> = Vec.filled(meta_jobs.len(), 1u32)
+                let mp_arr: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(meta_jobs.len())
+                for j in meta_jobs {
+                    let p: view Part = parts[j.0]
+                    if p.front.pack_of(p.o.blocks[j.1].at) is .Some(pk) { mp_arr.push(.Some((j.0 << 32) | pk)) } else { mp_arr.push(.None) }
                 }
-                match run_meta_worker(parts, meta_jobs, a.others, next, move mine) {
-                    .Ok(k_ret, mg) => { pool.give_back(move k_ret); for x in move mg { got_all.push(move x) } },
-                    .Bad(at) => { if bad.is_none() { bad = .Some(at) } },
-                    .Sys(c) => { if sys.is_none() { sys = .Some(c) } },
-                }
-                tasks.drain_with { move t =>
-                    match std.tasks.Task.join_ok(move t) {
+                let (mo, mb) = schedule_batches(mw_arr, mp_arr, true)
+                m_order = move mo; m_batches = move mb
+            } else {
+                for i in 0..meta_jobs.len() { m_order.push(i); m_batches.push((i, i + 1)) }
+            }
+            if !any_sealed || m_batches.len() >= 2 {
+                let mw: u64 = std.num.min(threads, m_batches.len())
+                let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+                let kits: Vec<Kit> = pool.take_kits(mw)
+                let mine: Kit = (try kits.pop()).ok() ?? Kit.new()
+                let km: std.sync.Mutex<Vec<Kit>> = std.sync.Mutex.new(move kits)
+                let bad: Option<u64> = .None
+                let sys: Option<i32> = .None
+                scope {
+                    let tasks: Vec<std.tasks.Task<MetaRes, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<MetaRes, std.tasks.NoError>>()
+                    for _ in 1..mw {
+                        let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_meta_worker(parts, meta_jobs, m_order, m_batches, a.others, next, move k_i) }
+                        tasks.push_linear(move t)
+                    }
+                    match run_meta_worker(parts, meta_jobs, m_order, m_batches, a.others, next, move mine) {
                         .Ok(k_ret, mg) => { pool.give_back(move k_ret); for x in move mg { got_all.push(move x) } },
                         .Bad(at) => { if bad.is_none() { bad = .Some(at) } },
                         .Sys(c) => { if sys.is_none() { sys = .Some(c) } },
                     }
+                    tasks.drain_with { move t =>
+                        match std.tasks.Task.join_ok(move t) {
+                            .Ok(k_ret, mg) => { pool.give_back(move k_ret); for x in move mg { got_all.push(move x) } },
+                            .Bad(at) => { if bad.is_none() { bad = .Some(at) } },
+                            .Sys(c) => { if sys.is_none() { sys = .Some(c) } },
+                        }
+                    }
                 }
-            }
-            let _ = std.sync.Mutex.into_inner(move km)
-            if bad is .Some(at) { fail Damaged { at } }
-            if sys is .Some(code) { fail std.os.Errno { code } }
-            for x in move got_all {
-                let MetaGot { part, block, desk } = move x
-                d.all.push(move desk)
-                d.known[part][block] = d.all.len().to_u32()
+                let _ = std.sync.Mutex.into_inner(move km)
+                if bad is .Some(at) { fail Damaged { at } }
+                if sys is .Some(code) { fail std.os.Errno { code } }
             }
         }
     }
 
-    // Phase 2: tracks, time alignment, and per-field span planning (reuses table.blood logic).
-    let tracks: Vec<Track> = []
-    let which: Vec<u64> = []
-    for f in a.fields {
-        let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: f.0.clone(), field: f.1.clone(), is_layout: a.is_layout }
-        if empty { which.push(0); continue }
-        let same: Option<u64> = .None
-        if tracks.len() > 0 { if d.shares(parts, n, hi, tracks[tracks.len() - 1])? { same = .Some(tracks.len() - 1) } }
-        if same.is_none() { tracks.push(d.track(parts, n, lo, hi, a)?) }
-        which.push(tracks.len() - 1)
+    // Phase 2: tracks, time alignment, and per-field span planning (reuses a warm Kit from `pool`).
+    let d: Desks = Desks.new(parts, a, pool.take_one())
+    for x in move got_all {
+        let MetaGot { part, block, desk } = move x
+        d.all.push(move desk)
+        d.known[part][block] = d.all.len().to_u32()
     }
-    if empty { tracks.push(Track { path: "", from: [], since: lo, facts: [], still: .None, mixed: false }) }
-    if a.at.is_none() {
-        if a.keep is .Given(k) { for x in tracks[which[k]].facts { if x.rank.t >= lo && (!x.clear || tracks[which[k]].still.is_some()) { times.push(x.rank.t) } } }
-        else { for t in tracks { for x in t.facts { if x.rank.t >= lo { times.push(x.rank.t) } } } }
-        let sorted: bool = true
-        for i in 1u64..std.num.max(1u64, times.len()) { if times[i - 1] >= times[i] { sorted = false; break } }
-        if !sorted { times.sort(); times.dedup() }
-    } else if a.keep is .Given(k) {
-        let shows: Vec<u32> = tracks[which[k]].shows(times, false)
-        times = kept(times, tracks[which[k]], shows, false)
-    }
-    if a.keep is .Shown(k) { let shows: Vec<u32> = tracks[which[k]].shows(times, a.fill); times = kept(times, tracks[which[k]], shows, true) }
+    let (plans, mixed, likes, others, jobs) = try {
+        let (tracks, which, likes) = d.build_tracks(parts, a, lo, hi, empty, mut times)?
+        let (plans, mixed, others) = d.field_plans(parts, a, tracks, which, times)?
 
-    let late: Vec<Vec<Option<i64>>> = []
-    for _ in a.others { late.push(Vec.filled(times.len(), .None)) }
-    let plans: Vec<Plan> = []
-    let mixed: Vec<bool> = []
-    let likes: Vec<Column> = []
-    for i in 0..tracks.len() {
-        let shows: Vec<u32> = tracks[i].shows(times, a.fill)
-        if tracks[i].still.is_none() { latest_others(tracks[i], shows, d.all, mut late) }
-        let plan: Plan = tracks[i].plan(parts, shows, d)
-        for j in 0..a.fields.len() {
-            if which[j] != i { continue }
-            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: a.fields[j].0.clone(), field: a.fields[j].1.clone(), is_layout: a.is_layout }
-            plans.push(plan.of(parts, n, d)?)
-            mixed.push(tracks[i].mixed)
-            likes.push(field_like(parts, n, a.clock))
-        }
-    }
-    let others: Vec<Column> = []
-    for l in late {
-        let c: Column = Column.new(.I64)
-        for v in l { match v { .Some(t) => { c.push_bits(t.to_u64()) }, .None => { c.push_null() } } }
-        others.push(move c)
-    }
-
-    // Group column loads by desk (block) so each block header is opened once, and schedule largest first.
-    let desk_job: Vec<u32> = Vec.filled(d.all.len(), 0u32)
-    let jobs: Vec<BlockJob> = []
-    for fi in 0..plans.len() {
-        for li in 0..plans[fi].desks.len() {
-            let dk: u64 = plans[fi].desks[li]
-            if desk_job[dk] == 0 {
-                let part_i: u64 = d.all[dk].part
-                let block_i: u64 = d.all[dk].block
-                jobs.push(BlockJob { part: part_i, block: block_i, body: parts[part_i].o.blocks[block_i].body, items: [] })
-                desk_job[dk] = jobs.len().to_u32()
+        // Group column loads by desk (block) so each block header is opened once.
+        let desk_job: Vec<u32> = Vec.filled(d.all.len(), 0u32)
+        let jobs: Vec<BlockJob> = []
+        for fi in 0..plans.len() {
+            for li in 0..plans[fi].desks.len() {
+                let dk: u64 = plans[fi].desks[li]
+                if desk_job[dk] == 0 {
+                    let part_i: u64 = d.all[dk].part
+                    let block_i: u64 = d.all[dk].block
+                    jobs.push(BlockJob { part: part_i, block: block_i, body: parts[part_i].o.blocks[block_i].body, items: [] })
+                    desk_job[dk] = jobs.len().to_u32()
+                }
+                let ji: u64 = desk_job[dk].to_u64() - 1
+                jobs[ji].items.push(ColItem { field: fi, load: li, col: plans[fi].col[li], runs: std.mem.take(mut plans[fi].runs[li]) })
             }
-            let ji: u64 = desk_job[dk].to_u64() - 1
-            jobs[ji].items.push(ColItem { field: fi, load: li, col: plans[fi].col[li], runs: plans[fi].runs[li].clone() })
         }
+        (move plans, move mixed, move likes, move others, move jobs)
+    } catch {
+        std.os.Errno { code } => { return_desks(mut d, mut pool); fail std.os.Errno { code } },
+        Damaged { at } => { return_desks(mut d, mut pool); fail Damaged { at } },
     }
-    jobs.sort_by { a, b => b.body.cmp(a.body) }
+    return_desks(mut d, mut pool)
 
-    // Phase 3: parallel block & column loading.
+    // Phase 3: parallel block & column loading (pack-batched on sealed files, LPT for big blocks).
     let workers: Vec<ParWorker> = []
     if jobs.len() > 0 {
-        let w: u64 = std.num.max(1u64, std.num.min(threads, jobs.len()))
+        let jw: Vec<u32> = Vec.with_capacity<u32>(jobs.len())
+        let jp: Vec<Option<u64>> = if any_sealed { Vec.with_capacity<Option<u64>>(jobs.len()) } else { [] }
+        for j in jobs {
+            jw.push(j.body)
+            if any_sealed {
+                if j.body < SMALL_BLOCK {
+                    let p: view Part = parts[j.part]
+                    if p.front.pack_of(p.o.blocks[j.block].at) is .Some(pk) { jp.push(.Some((j.part << 32) | pk)) } else { jp.push(.None) }
+                } else { jp.push(.None) }
+            }
+        }
+        let (job_order, batches) = schedule_batches(jw, jp, any_sealed)
+        let w: u64 = std.num.max(1u64, std.num.min(threads, batches.len()))
         let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
         let kits: Vec<Kit> = pool.take_kits(w)
         let mine: Kit = (try kits.pop()).ok() ?? Kit.new()
@@ -412,10 +487,10 @@ pub fn lay_par(parts: Vec<Part>, a: Ask, threads: u64, mut pool: ParPool) -> Lai
         scope {
             let tasks: Vec<std.tasks.Task<LoadRes, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<LoadRes, std.tasks.NoError>>()
             for _ in 1..w {
-                let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_load_worker(parts, jobs, next, move k_i) }
+                let t = fork { let k_i: Kit = km.with { mut v => (try v.pop()).ok() ?? Kit.new() }; run_load_worker(parts, jobs, job_order, batches, next, move k_i) }
                 tasks.push_linear(move t)
             }
-            match run_load_worker(parts, jobs, next, move mine) {
+            match run_load_worker(parts, jobs, job_order, batches, next, move mine) {
                 .Ok(pw) => { workers.push(move pw) },
                 .Bad(at) => { if bad.is_none() { bad = .Some(at) } },
                 .Sys(c) => { if sys.is_none() { sys = .Some(c) } },
@@ -457,7 +532,7 @@ pub fn lay_par(parts: Vec<Part>, a: Ask, threads: u64, mut pool: ParPool) -> Lai
             let loc: (u64, u64) = map[fi][s.load]
             pspans.push(ParSpan { worker: loc.0, load: loc.1, row: s.row, n: s.n })
         }
-        out_fields.push(ParSpread { like: likes[fi].clone(), rows: plans[fi].rows.clone(), mixed: mixed[fi], spans: move pspans })
+        out_fields.push(ParSpread { like: std.mem.replace(mut likes[fi], Column.new(.Bool)), rows: std.mem.take(mut plans[fi].rows), mixed: mixed[fi], spans: move pspans })
     }
     LaidPar { times: move times, others: move others, fields: move out_fields, workers: move workers }
 }

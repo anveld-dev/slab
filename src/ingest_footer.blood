@@ -22,9 +22,11 @@ pub fn Imported.complete(r: Imported, path: str) -> bool needs { std.os.Libc, st
     if expected == 0 { return true }
     let crc: u32 = 0
     let pos = after
+    let buf: Vec<u8> = if pos < at { Vec.zeroed_u8(std.num.min(at - pos, 1_048_576)) } else { [] }
     while pos < at {
         let n = std.num.min(at - pos, 1_048_576)
-        crc = std.hash.crc32_from(crc, slab.read_span(fd, pos, n)?)
+        slab.fill_span(fd, pos, mut buf.slice_mut(0, n))?
+        crc = std.hash.crc32_from(crc, buf[0..n])
         pos += n
     }
     std.hash.crc32_from(crc, footer[0..25]) == expected

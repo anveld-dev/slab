@@ -60,8 +60,9 @@ pub fn Typed.need(t: Typed, name: str, why: str) -> str fails { Wrong } { if t.o
 
 /// Opens the files someone named. `notes` gets what they should know.
 pub fn open_inputs(files: Vec<str>, mut notes: Vec<str>) -> (Vec<slab.Part>, Vec<str>) needs { std.sys.Fs, std.os.Libc, slab.Mem } fails { slab.Refused, std.sys.IoError } {
+    let seen: Set<str> = Set.new()
     let paths: Vec<str> = []
-    for f in files { if !paths.contains(f) { paths.push(f.clone()) } }
+    for f in files { if seen.insert(f.clone()) { paths.push(f.clone()) } }
     let parts: Vec<slab.Part> = []
     errdefer slab.close_all(move parts)
     for p in paths { parts.push(open_one(p, mut notes)?) }
@@ -181,8 +182,9 @@ pub fn size_text(n: u64) -> str {
 
 /// A few of some names, and how many more there are.
 pub fn some_of(all: Vec<str>) -> str {
+    let seen: Set<str> = Set.new()
     let few: Vec<str> = []
-    for x in all { if !few.contains(x) { few.push(x.clone()) } }
+    for x in all { if seen.insert(x.clone()) { few.push(x.clone()) } }
     let n: u64 = few.len()
     if n > 6 { few.truncate(5); return "${std.text.join(few, ", ")} and ${n - 5} more" }
     std.text.join(few, ", ")
@@ -427,10 +429,11 @@ fn combine(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
     let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
     defer slab.close_all(move parts)
     let (names, lanes) = slab.everything_to_copy(parts)
-    for i in 0..names.len() {
-        let mine: Vec<slab.Lane> = [l.clone() for l in lanes if l.to.recording.to_u64() == i]
-        for d in slab.dials(parts, names, mine) { if d.mixed { fail slab.Refused { why: "The clock ${d.name} of ${title(names[i])} doesn't count the same thing in all of these, so they can't be one recording." } } }
-        if names[i].name == "" && names[i].app == "" && paths.len() > 1 { notes.push("Some of these don't say which recording they're from, so they were taken to be the same one.") }
+    if slab.mixed_dial(parts, names, lanes) is .Some(x) {
+        fail slab.Refused { why: "The clock ${x.1} of ${title(names[x.0])} doesn't count the same thing in all of these, so they can't be one recording." }
+    }
+    for r in names {
+        if r.name == "" && r.app == "" && paths.len() > 1 { notes.push("Some of these don't say which recording they're from, so they were taken to be the same one.") }
     }
     let done: slab.Outcome = slab.make_files(mut parts, lanes, "", [slab.Make { path: to.clone(), names: names.clone(), spans: [] }], false, t.has("--replace"))?
     let n: u64 = 0

@@ -46,11 +46,27 @@ fn check(f: slab.Remains) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Ta
 
 /// What's in it, going by the index.
 fn info(o: slab.Opened) needs { std.sys.Stdio } {
+    if o.schemas.len() == 0 { return }
+    let rows: Vec<u64> = Vec.filled(o.schemas.len(), 0u64)
+    let chunks: Vec<u64> = Vec.filled(o.schemas.len(), 0u64)
+    for b in o.blocks {
+        let c: u64 = b.channel.to_u64()
+        if c < rows.len() { rows[c] += b.rows.to_u64(); chunks[c] += 1 }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(o.schemas.len() * 128)
     for s in o.schemas {
-        let rows: u64 = 0
-        let n: u64 = 0
-        for b in o.blocks { if b.channel == s.channel { rows += b.rows.to_u64(); n += 1 } }
-        std.sys.Stdio.eprintln("${s.path}: $rows rows in $n chunks")
-        for x in s.fields { std.sys.Stdio.eprintln("    ${x.name} ${x.kind} ${x.unit}") }
+        let c: u64 = s.channel.to_u64()
+        let r: u64 = if c < rows.len() { rows[c] } else { 0 }
+        let n: u64 = if c < chunks.len() { chunks[c] } else { 0 }
+        out.push_str(s.path)
+        out.push_str(": ")
+        out.push_u64(r)
+        out.push_str(" rows in ")
+        out.push_u64(n)
+        out.push_str(" chunks\n")
+        for x in s.fields { out.push_str("    ${x.name} ${x.kind} ${x.unit}\n") }
+    }
+    if out.len() > 0 {
+        std.sys.Stdio.eprintln(std.text.from_utf8_slice(out.view_range(0, out.len() - 1)) catch { _ => "" })
     }
 }

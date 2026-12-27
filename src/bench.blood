@@ -223,8 +223,9 @@ fn ask(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
     let parts: Vec<slab.Part> = []
     defer slab.close_all(move parts)
     let text: str = std.sys.Fs.read_text(a[1])?
+    let paths: Vec<str> = paths_in(text)
     let t: u64 = std.perf.now_ns()
-    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], paths_in(text))?) }
+    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], paths)?) }
     let opened: u64 = std.perf.now_ns() - t
     let out: Vec<u8> = []
     let spent: Vec<u64> = []
@@ -273,7 +274,8 @@ fn table(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.F
     let t: u64 = std.perf.now_ns()
     let parts: Vec<slab.Part> = []
     defer slab.close_all(move parts)
-    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], [f.0.clone() for f in ask.fields])?) }
+    let paths: Vec<str> = [f.0.clone() for f in ask.fields]
+    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], paths)?) }
     // `flat`: streams directly from the file into Flat with no intermediate unpacked copy.
     if a[0] == "flat" {
         let ready: u64 = std.perf.now_ns()
@@ -329,7 +331,8 @@ fn clips(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.F
     let parts: Vec<slab.Part> = []
     defer slab.close_all(move parts)
     let text: str = std.sys.Fs.read_text(a[1])?
-    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], paths_in(text))?) }
+    let paths: Vec<str> = paths_in(text)
+    for i in 3..a.len() { parts.push(slab.Part.open_for(a[i], paths)?) }
     let out: Vec<u8> = []
     let spent: Vec<u64> = []
     let (frames, slow) = (0u64, 0u64)

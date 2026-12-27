@@ -66,10 +66,15 @@ fn next_bit(b: [u8], mut at: u64) -> Option<WireBit> {
     .Some(x)
 }
 
+fn all_bits_into(b: [u8], mut out: Vec<WireBit>) -> bool {
+    let at: u64 = 0
+    while at < b.len { let .Some(x) = next_bit(b, mut at) else { return false }; out.push(x) }
+    true
+}
+
 fn all_bits(b: [u8]) -> Option<Vec<WireBit>> {
     let out: Vec<WireBit> = []
-    let at: u64 = 0
-    while at < b.len { let .Some(x) = next_bit(b, mut at) else { return .None }; out.push(x) }
+    if !all_bits_into(b, mut out) { return .None }
     .Some(move out)
 }
 
@@ -161,26 +166,41 @@ fn Kinds.shapes(k: Kinds, which: u64, depth: u64, mut inside: Vec<u64>) -> Optio
     .Some(move out)
 }
 
-fn proto_take(top: Vec<Shape>, b: [u8], mut cols: Vec<Column>, first: u64) -> bool {
-    let .Some(bits) = in_order(b) else { return false }
+fn proto_take(top: Vec<Shape>, b: [u8], mut cols: Vec<Column>, first: u64, mut bits: Vec<WireBit>) -> bool {
+    bits.clear()
+    if !in_order_into(b, mut bits) { bits.clear(); return false }
+    let end: u64 = bits.len()
     let next: u64 = 0
-    for i in 0..top.len() { if !top[i].proto_in(b, bits, mut next, mut cols[first + i]) { return false } }
+    for i in 0..top.len() { if !top[i].proto_in(b, mut bits, end, mut next, mut cols[first + i]) { bits.clear(); return false } }
+    bits.clear()
     true
 }
 
-/// A message's values by number. They nearly always are already, but don't have to be.
-fn in_order(b: [u8]) -> Option<Vec<WireBit>> {
-    let .Some(bits) = all_bits(b) else { return .None }
-    for i in 1..std.num.max(bits.len(), 1) { if bits[i].tag < bits[i - 1].tag { bits.sort_by { x, y => if x.tag != y.tag { x.tag.cmp(y.tag) } else { x.from.cmp(y.from) } }; break } }
-    .Some(move bits)
+/// Appends a message's values onto `bits`, sorted by tag if they weren't already.
+fn in_order_into(b: [u8], mut bits: Vec<WireBit>) -> bool {
+    let base: u64 = bits.len()
+    if !all_bits_into(b, mut bits) { return false }
+    let end: u64 = bits.len()
+    let sorted: bool = true
+    for i in base + 1..std.num.max(end, base + 1) { if bits[i].tag < bits[i - 1].tag { sorted = false; break } }
+    if !sorted {
+        if base == 0 {
+            bits.sort_by { x, y => if x.tag != y.tag { x.tag.cmp(y.tag) } else { x.from.cmp(y.from) } }
+        } else {
+            let tmp: Vec<WireBit> = bits.slice(base, end)
+            tmp.sort_by { x, y => if x.tag != y.tag { x.tag.cmp(y.tag) } else { x.from.cmp(y.from) } }
+            for i in 0..tmp.len() { bits[base + i] = tmp[i] }
+        }
+    }
+    true
 }
 
 /// Reads one field, by the same rules as Protobuf's own libraries: numbers the definition doesn't
 /// have are skipped, and the last value counts where there should be one. `next` is how far it got.
-fn Shape.proto_in(s: Shape, b: [u8], bits: Vec<WireBit>, mut next: u64, mut c: Column) -> bool {
-    while next < bits.len() && bits[next].tag < s.tag { next += 1 }
+fn Shape.proto_in(s: Shape, b: [u8], mut bits: Vec<WireBit>, end: u64, mut next: u64, mut c: Column) -> bool {
+    while next < end && bits[next].tag < s.tag { next += 1 }
     if s.how & REPEATED != 0 {
-        while next < bits.len() && bits[next].tag == s.tag {
+        while next < end && bits[next].tag == s.tag {
             let x: WireBit = bits[next]
             // Numbers can share a tag or have one each, whatever the definition says.
             if x.wire == 2 && s.kids[0].kind.width() > 0 {
@@ -190,21 +210,22 @@ fn Shape.proto_in(s: Shape, b: [u8], bits: Vec<WireBit>, mut next: u64, mut c: C
                     if (x.to - x.from) % size != 0 { return false }
                     c.kids[0].data.push_bytes(b[x.from..x.to])
                 } else { while at < x.to { let .Some(v) = wire_varint(b[0..x.to], mut at) else { return false }; c.kids[0].push_bits(unwrapped(s.how & 31, v)) } }
-            } else if !s.kids[0].proto_one(b, x, mut c.kids[0]) { return false }
+            } else if !s.kids[0].proto_one(b, x, mut bits, mut c.kids[0]) { return false }
             next += 1
         }
         c.ends.push_u32_le(c.kids[0].len().to_u32())
         if c.valid.len() > 0 { c.valid.push(1) }
         return true
     }
-    if next >= bits.len() || bits[next].tag != s.tag {
+    if next >= end || bits[next].tag != s.tag {
         if s.maybe { c.push_null() } else if s.kind.is_blob() { c.push_blob([]) } else { c.push_bits(0) }
         return true
     }
     // Several of the same message would have to be merged, so that one is kept whole.
-    while next + 1 < bits.len() && bits[next + 1].tag == s.tag { if s.kind is .Struct { return false }; next += 1 }
+    while next + 1 < end && bits[next + 1].tag == s.tag { if s.kind is .Struct { return false }; next += 1 }
+    let chosen: WireBit = bits[next]
     next += 1
-    s.proto_one(b, bits[next - 1], mut c)
+    s.proto_one(b, chosen, mut bits, mut c)
 }
 
 /// Bytes per value for the kinds that always take the same, or 0.
@@ -224,14 +245,17 @@ fn wrapped(how: u8, v: u64) -> u64 {
     v
 }
 
-fn Shape.proto_one(s: Shape, b: [u8], x: WireBit, mut c: Column) -> bool {
+fn Shape.proto_one(s: Shape, b: [u8], x: WireBit, mut bits: Vec<WireBit>, mut c: Column) -> bool {
     let how: u8 = s.how & 31
     if s.kind is .Struct {
         if x.wire != 2 { return false }
         let inside: [u8] = b[x.from..x.to]
-        let .Some(bits) = in_order(inside) else { return false }
-        let next: u64 = 0
-        for i in 0..s.kids.len() { if !s.kids[i].proto_in(inside, bits, mut next, mut c.kids[i]) { return false } }
+        let base: u64 = bits.len()
+        if !in_order_into(inside, mut bits) { bits.truncate(base); return false }
+        let sub_end: u64 = bits.len()
+        let next: u64 = base
+        for i in 0..s.kids.len() { if !s.kids[i].proto_in(inside, mut bits, sub_end, mut next, mut c.kids[i]) { bits.truncate(base); return false } }
+        bits.truncate(base)
         if c.valid.len() > 0 { c.valid.push(1) }
         return true
     }
@@ -262,21 +286,31 @@ fn Shape.proto_out(s: Shape, c: Column, i: u64, mut out: Vec<u8>) {
     if a == z { return }
     push_varint(mut out, s.tag.to_u64() << 3 | 2)
     let size: u64 = fixed_size(s.how & 31)
-    if size > 0 { push_varint(mut out, (z - a) * size); for j in a..z { push_low(mut out, c.kids[0].bits(j), size) }; return }
+    if size > 0 {
+        push_varint(mut out, (z - a) * size)
+        if c.kids[0].repr == REPR_PLAIN && c.kids[0].kind.width() == size { out.push_bytes(c.kids[0].data[a * size..z * size]) }
+        else { for j in a..z { push_low(mut out, c.kids[0].bits(j), size) } }
+        return
+    }
     let from: u64 = out.len()
+    out.push(0)
     for j in a..z { s.kids[0].proto_value(c.kids[0], j, false, mut out) }
     put_size(mut out, from)
 }
 
-/// Puts the size of everything from `from` on in front of it.
+/// Writes the size of `out[from + 1..]` at `from` (where 1 byte was reserved), shifting only if `>= 128`.
 fn put_size(mut out: Vec<u8>, from: u64) {
-    let n: u64 = out.len() - from
-    let head: Vec<u8> = []
-    push_varint(mut head, n)
-    out.resize_u8(out.len() + head.len(), 0)
-    let k: u64 = n
-    while k > 0 { k -= 1; out[from + head.len() + k] = out[from + k] }
-    for j in 0..head.len() { out[from + j] = head[j] }
+    let n: u64 = out.len() - from - 1
+    if n < 128 { out[from] = n.to_u8(); return }
+    let head: [u8; 10] = [0; 10]
+    let hlen: u64 = 0
+    let x: u64 = n
+    while x >= 128 { head[hlen] = ((x & 127) | 128).to_u8(); hlen += 1; x >>= 7 }
+    head[hlen] = x.to_u8()
+    hlen += 1
+    out.resize_u8(out.len() + hlen - 1, 0)
+    std.slice.copy_within(mut out.view_of_mut(), from + hlen, from + 1, n)
+    for j in 0..hlen { out[from + j] = head[j] }
 }
 
 fn Shape.proto_value(s: Shape, c: Column, i: u64, tagged: bool, mut out: Vec<u8>) {
@@ -285,6 +319,7 @@ fn Shape.proto_value(s: Shape, c: Column, i: u64, tagged: bool, mut out: Vec<u8>
     if s.kind is .Struct {
         push_varint(mut out, tag | 2)
         let from: u64 = out.len()
+        out.push(0)
         for k in 0..s.kids.len() { s.kids[k].proto_out(c.kids[k], i, mut out) }
         put_size(mut out, from)
         return

@@ -16,38 +16,43 @@ fn words(b: [u8], from: u64, n: u64) -> str fails { slab.Damaged } {
     std.text.from_utf8_slice(b[from..from + n]) catch { std.Malformed { .. } => { fail slab.Damaged { at: from } } }
 }
 
+@inline fn bswap64(v: u64) -> u64 {
+    let x: u64 = ((v & 0x00FF_00FF_00FF_00FF) << 8) | ((v >> 8) & 0x00FF_00FF_00FF_00FF)
+    x = ((x & 0x0000_FFFF_0000_FFFF) << 16) | ((x >> 16) & 0x0000_FFFF_0000_FFFF)
+    (x << 32) | (x >> 32)
+}
+
 /// One LZ4 block. `size` is what it should unpack to.
 fn unlz4(b: [u8], size: u64) -> Vec<u8> fails { slab.Damaged } {
     // LZ4 can't do better than about 255 to 1, so a bigger claim is a lie.
     if size > b.len * 256 + 64 { fail slab.Damaged { at: 0 } }
-    let out: Vec<u8> = Vec.with_capacity<u8>(size)
-    unlz4_onto(b, size, mut out)?
-    if out.len() != size { fail slab.Damaged { at: b.len } }
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    let wrote: u64 = slab.lz4.decompress_block_slice_at(b, mut out.view_of_mut(), 0) catch { _ => { fail slab.Damaged { at: 0 } } }
+    if wrote != size { fail slab.Damaged { at: b.len } }
     out
 }
 
 /// Unpacks one block onto the end of `out`, which can hold blocks this one refers back to, up to
 /// `size` bytes in all.
 pub fn unlz4_onto(b: [u8], size: u64, mut out: Vec<u8>) fails { slab.Damaged } {
-    let i: u64 = 0
-    while i < b.len {
-        let token: u64 = b[i].to_u64()
-        i += 1
-        let lit: u64 = token >> 4
-        if lit == 15 { loop { if i >= b.len { fail slab.Damaged { at: i } }; let x: u64 = b[i].to_u64(); i += 1; lit += x; if x != 255 { break } } }
-        if lit > b.len - i || lit > size - out.len() { fail slab.Damaged { at: i } }
-        out.push_bytes(b[i..i + lit])
-        i += lit
-        if i == b.len { break }
-        let back: u64 = u16_at(b, i)?
-        i += 2
-        let len: u64 = token & 15
-        if len == 15 { loop { if i >= b.len { fail slab.Damaged { at: i } }; let x: u64 = b[i].to_u64(); i += 1; len += x; if x != 255 { break } } }
-        len += 4
-        if back == 0 || back > out.len() || len > size - out.len() { fail slab.Damaged { at: i } }
-        let from: u64 = out.len() - back
-        // The copy may overlap what it's writing.
-        for k in 0..len { out.push(out[from + k]) }
+    if b.len == 0 { return }
+    let base: u64 = out.len()
+    if base > size { fail slab.Damaged { at: 0 } }
+    let rem: u64 = size - base
+    let max_out: u64 = if b.len < (rem >> 8) { std.num.min(rem, b.len * 256 + 64) } else { rem }
+    let want: u64 = std.num.min(max_out, std.num.max(b.len * 4 + 64, 65_536))
+    errdefer out.truncate(base)
+    loop {
+        out.resize_u8(base + want, 0)
+        let got: std.Result<u64, slab.lz4.Error> = try slab.lz4.decompress_block_slice_at(b, mut out.view_of_mut(), base)
+        match got {
+            .Ok(wrote) => { out.truncate(base + wrote); return },
+            .Err(.OutputTooLarge) => {
+                if want >= max_out { fail slab.Damaged { at: 0 } }
+                want = if want >= max_out / 4 { max_out } else { want * 4 }
+            },
+            .Err(_) => { fail slab.Damaged { at: 0 } },
+        }
     }
 }
 
@@ -276,7 +281,14 @@ fn need(b: [u8], n: u64) -> [u8] from { b } fails { slab.Damaged } { if b.len < 
 fn bits(b: [u8], n: u64) -> Vec<u8> fails { slab.Damaged } {
     let _ = need(b, (n + 7) / 8)?
     let out: Vec<u8> = Vec.zeroed_u8(n)
-    for i in 0..n { out[i] = (b[i / 8] >> (i % 8).to_u8()) & 1 }
+    let full: u64 = n / 8
+    for g in 0..full {
+        let byte: u8 = b[g]
+        if byte == 0 { continue }
+        let base: u64 = g * 8
+        for k in 0u64..8 { out[base + k] = (byte >> k.to_u8()) & 1 }
+    }
+    for i in full * 8..n { out[i] = (b[i / 8] >> (i % 8).to_u8()) & 1 }
     out
 }
 
@@ -319,6 +331,7 @@ fn take(b: [u8], s: Shape, books: Vec<Book>, mut r: Reader) -> slab.Column fails
             r.extra += 8
             r.extra_n -= 1
             if more > r.buf_n - first { fail slab.Damaged { at: r.bufs } }
+            c.ends.reserve(n * 4)
             for i in 0..n {
                 let len: u64 = u32_at(at, i * 16)?
                 if !c.is_null(i) {
@@ -347,41 +360,103 @@ fn take(b: [u8], s: Shape, books: Vec<Book>, mut r: Reader) -> slab.Column fails
         .FixedBytes => { c.kids[0].data = need(r.next(b)?, n * c.size.to_u64())?.to_vec() },
         .Vector => { c.kids[0] = take(b, s.kids[0], books, mut r)? },
         .Group => { for k in 0..s.kids.len() { c.kids[k] = take(b, s.kids[k], books, mut r)? } },
-        .Small | .Large => { let ends: Vec<u64> = offsets(r.next(b)?, n, s.layout is .Large)?; let d: [u8] = r.next(b)?; blobs(d, ends, mut c)? },
+        .Small | .Large => {
+            let off_buf: [u8] = r.next(b)?
+            if !(s.layout is .Large) && c.valid.is_empty() {
+                if small_offsets_zero(off_buf, n)? is .Some(last) {
+                    let d: [u8] = r.next(b)?
+                    if last > d.len { fail slab.Damaged { at: n } }
+                    if last > 0 { c.data.push_bytes(d[0..last]) }
+                    if n > 0 { c.ends.push_bytes(off_buf[4..(n + 1) * 4]) }
+                } else {
+                    let ends: Vec<u64> = offsets(off_buf, n, false)?
+                    let d: [u8] = r.next(b)?
+                    blobs(d, ends, mut c)?
+                }
+            } else {
+                let ends: Vec<u64> = offsets(off_buf, n, s.layout is .Large)?
+                let d: [u8] = r.next(b)?
+                blobs(d, ends, mut c)?
+            }
+        },
         .Items | .LargeItems | .ByteItems => {
-            let ends: Vec<u64> = offsets(r.next(b)?, n, s.layout is .LargeItems)?
+            let off_buf: [u8] = r.next(b)?
+            let large: bool = s.layout is .LargeItems
             if s.layout is .ByteItems {
+                let fast: Option<u64> = if c.valid.is_empty() { small_offsets_zero(off_buf, n)? } else { .None }
+                let ends: Vec<u64> = if fast.is_some() { [] } else { offsets(off_buf, n, false)? }
                 if r.node >= r.node_n { fail slab.Damaged { at: r.nodes } }
                 let m: u64 = u64_at(b, r.nodes + r.node * 16)?
                 let holes: bool = u64_at(b, r.nodes + r.node * 16 + 8)? > 0
                 r.node += 1
                 let ok: [u8] = r.next(b)?
                 let d: [u8] = r.next(b)?
-                blobs(d, ends, mut c)?
-                // Some bytes are null after all, so it has to be a list of numbers. See `settle`.
-                if holes {
-                    let mask: Vec<u8> = bits(ok, m)?
-                    let k: slab.Column = slab.Column.of(.U8, std.mem.take(mut c.data))
-                    for i in 0..n { if !c.is_null(i) { if ends[i + 1] > m { fail slab.Damaged { at: i } }; k.valid.push_bytes(mask[ends[i]..ends[i + 1]]) } }
-                    for i in 0..k.valid.len() { k.data[i] *= k.valid[i] }
-                    c.kind = .List
-                    c.kids.push(move k)
+                if fast is .Some(last) {
+                    if last > d.len { fail slab.Damaged { at: n } }
+                    if last > 0 { c.data.push_bytes(d[0..last]) }
+                    if n > 0 { c.ends.push_bytes(off_buf[4..(n + 1) * 4]) }
+                    // Some bytes are null after all, so it has to be a list of numbers. See `settle`.
+                    if holes {
+                        let mask: Vec<u8> = bits(ok, m)?
+                        if last > m { fail slab.Damaged { at: n } }
+                        let k: slab.Column = slab.Column.of(.U8, std.mem.take(mut c.data))
+                        k.valid = mask[0..last].to_vec()
+                        for i in 0..k.valid.len() { k.data[i] *= k.valid[i] }
+                        c.kind = .List
+                        c.kids.push(move k)
+                    }
+                } else {
+                    blobs(d, ends, mut c)?
+                    if holes {
+                        let mask: Vec<u8> = bits(ok, m)?
+                        let k: slab.Column = slab.Column.of(.U8, std.mem.take(mut c.data))
+                        for i in 0..n { if !c.is_null(i) { if ends[i + 1] > m { fail slab.Damaged { at: i } }; k.valid.push_bytes(mask[ends[i]..ends[i + 1]]) } }
+                        for i in 0..k.valid.len() { k.data[i] *= k.valid[i] }
+                        c.kind = .List
+                        c.kids.push(move k)
+                    }
                 }
             } else {
-                let kid: slab.Column = take(b, s.kids[0], books, mut r)?
-                if ends[n] > kid.len() { fail slab.Damaged { at: r.nodes } }
-                c.kids[0] = kid.like()
-                // Usually it can be taken whole. A slice, or a null with something in it, can't.
-                let whole: bool = ends[0] == 0 && ends[n] == kid.len()
-                for i in 0..c.valid.len() { if c.valid[i] == 0 && ends[i + 1] > ends[i] { whole = false } }
-                let at: u64 = 0
-                for i in 0..n {
-                    let size: u64 = if c.is_null(i) { 0 } else { ends[i + 1] - ends[i] }
-                    if !whole { c.kids[0].append(kid, ends[i], ends[i] + size) }
-                    at += size
-                    c.ends.push_u32_le(small(at)?)
+                let fast: Option<u64> = if !large && c.valid.is_empty() { small_offsets_zero(off_buf, n)? } else { .None }
+                if fast is .Some(last) {
+                    let kid: slab.Column = take(b, s.kids[0], books, mut r)?
+                    if last > kid.len() { fail slab.Damaged { at: r.nodes } }
+                    if last == kid.len() {
+                        c.kids[0] = move kid
+                    } else {
+                        c.kids[0] = kid.like()
+                        c.kids[0].append(kid, 0, last)
+                    }
+                    if n > 0 { c.ends.push_bytes(off_buf[4..(n + 1) * 4]) }
+                } else {
+                    let ends: Vec<u64> = offsets(off_buf, n, large)?
+                    let kid: slab.Column = take(b, s.kids[0], books, mut r)?
+                    if ends[n] > kid.len() { fail slab.Damaged { at: r.nodes } }
+                    // Usually it can be taken whole. A slice, or a null with something in it, can't.
+                    let whole: bool = ends[0] == 0 && ends[n] == kid.len()
+                    for i in 0..c.valid.len() { if c.valid[i] == 0 && ends[i + 1] > ends[i] { whole = false } }
+                    c.ends.reserve(n * 4)
+                    if whole {
+                        let _ = small(ends[n])?
+                        for i in 0..n { c.ends.push_u32_le(ends[i + 1].to_u32()) }
+                        c.kids[0] = move kid
+                    } else if c.valid.is_empty() {
+                        let base: u64 = ends[0]
+                        let _ = small(ends[n] - base)?
+                        c.kids[0] = kid.like()
+                        c.kids[0].append(kid, base, ends[n])
+                        for i in 0..n { c.ends.push_u32_le((ends[i + 1] - base).to_u32()) }
+                    } else {
+                        c.kids[0] = kid.like()
+                        let at: u64 = 0
+                        for i in 0..n {
+                            let size: u64 = if c.is_null(i) { 0 } else { ends[i + 1] - ends[i] }
+                            c.kids[0].append(kid, ends[i], ends[i] + size)
+                            at += size
+                            c.ends.push_u32_le(small(at)?)
+                        }
+                    }
                 }
-                if whole { c.kids[0] = move kid }
             }
         },
         .Sparse | .Dense => {
@@ -390,6 +465,8 @@ fn take(b: [u8], s: Shape, books: Vec<Book>, mut r: Reader) -> slab.Column fails
             let kids: Vec<slab.Column> = []
             for k in s.kids { kids.push(take(b, k, books, mut r)?) }
             for k in 0..kids.len() { c.kids[k] = kids[k].like() }
+            c.ends.reserve(n * 4)
+            c.data.reserve(n)
             for i in 0..n {
                 let k: u64 = 0
                 while k < s.codes.len() && s.codes[k] != tags[i].to_u64() { k += 1 }
@@ -409,6 +486,25 @@ fn take(b: [u8], s: Shape, books: Vec<Book>, mut r: Reader) -> slab.Column fails
 /// Where things end in a column has to fit in 32 bits.
 fn small(n: u64) -> u32 fails { slab.Refused } { if n > std.u32.MAX.to_u64() { fail slab.Refused { why: "over 4 GB in one column of one chunk" } }; n.to_u32() }
 
+/// Validates `n + 1` rising 32-bit offsets starting at 0 without allocating a temporary `Vec<u64>`.
+/// Returns `.Some(last)` when `offsets[0] == 0`, or `.None` when `offsets[0] > 0` (caller falls back to `offsets`).
+fn small_offsets_zero(b: [u8], n: u64) -> Option<u64> fails { slab.Damaged } {
+    if n == 0 {
+        if b.len == 0 { return .Some(0) }
+        let first: u64 = u32_at(b, 0)?
+        return if first == 0 { .Some(0) } else { .None }
+    }
+    if b.len < (n + 1) * 4 { fail slab.Damaged { at: b.len } }
+    if std.bytes.load_u32_le(b, 0) != 0 { return .None }
+    let prev: u32 = 0
+    for i in 1..n + 1 {
+        let x: u32 = std.bytes.load_u32_le(b, i * 4)
+        if x < prev { fail slab.Damaged { at: i } }
+        prev = x
+    }
+    .Some(prev.to_u64())
+}
+
 /// `n + 1` rising offsets.
 fn offsets(b: [u8], n: u64, large: bool) -> Vec<u64> fails { slab.Damaged } {
     let out: Vec<u64> = Vec.with_capacity<u64>(n + 1)
@@ -425,6 +521,14 @@ fn offsets(b: [u8], n: u64, large: bool) -> Vec<u64> fails { slab.Damaged } {
 fn blobs(d: [u8], ends: Vec<u64>, mut c: slab.Column) fails { slab.Damaged, slab.Refused } {
     let n: u64 = ends.len() - 1
     if ends[n] > d.len { fail slab.Damaged { at: n } }
+    c.ends.reserve(n * 4)
+    if c.valid.is_empty() {
+        let base: u64 = ends[0]
+        let _ = small(ends[n] - base)?
+        if ends[n] > base { c.data.push_bytes(d[base..ends[n]]) }
+        for i in 0..n { c.ends.push_u32_le((ends[i + 1] - base).to_u32()) }
+        return
+    }
     c.data.reserve(ends[n] - ends[0])
     for i in 0..n {
         if !c.is_null(i) { c.data.push_bytes(d[ends[i]..ends[i + 1]]) }
@@ -503,7 +607,7 @@ fn chunk(b: [u8]) -> (slab.Schema, Vec<slab.Column>, str) fails { slab.Damaged, 
         roles.push(role)
     }
     let books: Vec<Book> = []
-    let got: Vec<slab.Column> = []
+    let got: Vec<slab.Column> = Vec.with_capacity<slab.Column>(shapes.len())
     loop {
         let .Some(m) = message(b, mut at)? else { fail slab.Refused { why: "a chunk with no table" } }
         if m.0 == 3 {
@@ -526,7 +630,7 @@ fn chunk(b: [u8]) -> (slab.Schema, Vec<slab.Column>, str) fails { slab.Damaged, 
     if message(b, mut at)?.is_some() { fail slab.Refused { why: "a chunk with two tables" } }
 
     // Clocks first, then the row ID, then the values.
-    let cols: Vec<slab.Column> = []
+    let cols: Vec<slab.Column> = Vec.with_capacity<slab.Column>(shapes.len() + 1)
     for want in [Role.Clock, Role.Id, Role.Value] {
         for i in 0..shapes.len() {
             if roles[i] != want { continue }
@@ -540,10 +644,11 @@ fn chunk(b: [u8]) -> (slab.Schema, Vec<slab.Column>, str) fails { slab.Damaged, 
                 cols.push(move lo)
             } else {
                 if want == .Clock { s.clocks += 1 }
-                let one: slab.Field = shapes[i].field.clone()
-                settle(mut one, got[i])
+                let one: slab.Field = std.mem.replace(mut shapes[i].field, slab.Field.new("", "", .I64))
+                let col: slab.Column = std.mem.replace(mut got[i], slab.Column.new(.I64))
+                settle(mut one, col)
                 s.fields.push(move one)
-                cols.push(got[i].clone())
+                cols.push(move col)
             }
         }
     }
@@ -577,15 +682,15 @@ fn add(w: slab.Writer, mut l: Load, channel: u32, move cols: Vec<slab.Column>) -
 }
 
 /// Rerun's IDs are big-endian, so that sorting their bytes sorts them.
-fn halves(b: Vec<u8>) -> (slab.Column, slab.Column) {
-    let hi: slab.Column = slab.Column.new(.U64)
-    let lo: slab.Column = slab.Column.new(.U64)
-    for i in 0..b.len() / 8 {
-        let v: u64 = 0
-        for k in 0..8 { v = (v << 8) | b[i * 8 + k].to_u64() }
-        if i % 2 == 0 { hi.push_bits(v) } else { lo.push_bits(v) }
+fn halves(b: [u8]) -> (slab.Column, slab.Column) {
+    let n: u64 = b.len / 16
+    let hi: Vec<u8> = Vec.zeroed_u8(n * 8)
+    let lo: Vec<u8> = Vec.zeroed_u8(n * 8)
+    for i in 0..n {
+        std.bytes.store_u64_le(mut hi.items, i * 8, bswap64(std.bytes.load_u64_le(b, i * 16)))
+        std.bytes.store_u64_le(mut lo.items, i * 8, bswap64(std.bytes.load_u64_le(b, i * 16 + 8)))
     }
-    (move hi, move lo)
+    (slab.Column.of(.U64, move hi), slab.Column.of(.U64, move lo))
 }
 
 // ---- The file itself ----
@@ -601,10 +706,11 @@ fn store_id(b: [u8], x: Item) -> Id fails { slab.Damaged } {
     id
 }
 
+const HEX: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
 fn hex(b: [u8]) -> str {
-    let digits: [u8] = std.bytes.of_str("0123456789abcdef")
     let out: Vec<u8> = Vec.with_capacity<u8>(b.len * 2)
-    for x in b { out.push(digits[(x >> 4).to_u64()]); out.push(digits[(x & 15).to_u64()]) }
+    for x in b { out.push(HEX[(x >> 4).to_u64()]); out.push(HEX[(x & 15).to_u64()]) }
     std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
 }
 
@@ -612,14 +718,20 @@ fn hex(b: [u8]) -> str {
 /// it's from once, so without one, any recording by that name will do.
 fn number_of(mut w: slab.Writer, id: Id, note: Option<(str, str)>) -> u32 fails { slab.Refused } {
     for i in 0..w.recordings.len() {
-        let r: slab.Recording = w.recordings[i].clone()
-        if r.is_layout != id.layout || (r.app != id.app && id.app != "") || r.name != id.name { continue }
+        let matched: bool = {
+            let r: view slab.Recording = w.recordings[i]
+            r.is_layout == id.layout && (r.app == id.app || id.app == "") && r.name == id.name
+        }
+        if !matched { continue }
         if note is .Some(n) {
-            let kept: Vec<(str, str)> = []
-            for x in r.notes { if x.0 != n.0 { kept.push((x.0.clone(), x.1.clone())) } }
-            kept.push((n.0.clone(), n.1.clone()))
-            r.notes = move kept
-            return w.record(r, .Some(i.to_u32()))?
+            let updated: slab.Recording = {
+                let r: view slab.Recording = w.recordings[i]
+                let u: slab.Recording = slab.Recording { app: r.app.clone(), name: r.name.clone(), is_layout: r.is_layout, notes: [] }
+                for x in r.notes { if x.0 != n.0 { u.notes.push((x.0.clone(), x.1.clone())) } }
+                u.notes.push((n.0.clone(), n.1.clone()))
+                move u
+            }
+            return w.record(updated, .Some(i.to_u32()))?
         }
         return i.to_u32()
     }
@@ -648,16 +760,17 @@ pub struct Imported {
     pub wrote: u64
 }
 
-const RRF2: str = "RRF2"
+const RRF2_MAGIC: [u8; 4] = [82, 82, 70, 50]
+priv const RRF2_FOOT: [u8; 8] = [82, 82, 70, 50, 70, 79, 79, 84]
 
 /// Checks the start of a stream: what wrote it, and how.
 fn stream_head(b: [u8]) fails { slab.Refused } {
-    if b.len < 12 || b[0..4] != std.bytes.of_str(RRF2).view_of() || (b[4] == 0 && b[5] < 23) { fail slab.Refused { why: "not an .rrd from Rerun 0.23 or later" } }
+    if b.len < 12 || b[0..4] != RRF2_MAGIC[0..4] || (b[4] == 0 && b[5] < 23) { fail slab.Refused { why: "not an .rrd from Rerun 0.23 or later" } }
     if b[8] > 1 || b[9] != 2 || b[10] != 0 || b[11] != 0 { fail slab.Refused { why: "an .rrd stored in a way this version doesn't know" } }
 }
 
 /// Whether another stream starts here.
-fn starts_stream(f: [u8], at: u64) -> bool { at + 12 <= f.len && f[at..at + 4] == std.bytes.of_str(RRF2).view_of() }
+@inline fn starts_stream(f: [u8], at: u64) -> bool { at + 12 <= f.len && f[at] == 82 && f[at + 1] == 82 && f[at + 2] == 70 && f[at + 3] == 50 }
 
 /// The file is read in rounds of about this many bytes, unpacked. In each, chunks are unpacked on every
 /// core, and then packed our way on every core. The result doesn't depend on how many there are.
@@ -689,7 +802,7 @@ fn scan(f: [u8], base: u64, left: u64, indexed: bool, round: u64) -> Round {
         if at + AHEAD > f.len && f.len < left { x.short = at + AHEAD; return x }
         if x.indexed {
             // 32 bytes that say where the index is.
-            if left - at >= 32 && f[at + 20..at + 28] == std.bytes.of_str("RRF2FOOT").view_of() { at += 32 }
+            if left - at >= 32 && f[at + 20..at + 28] == RRF2_FOOT[0..8] { at += 32 }
             if at < left && !starts_stream(f, at) { x.cut = left - at; x.over = true; break }
             x.indexed = false
         }
@@ -892,10 +1005,11 @@ fn Reading.channel(mut r: Reading, mut w: slab.Writer, move s: slab.Schema, move
 fn Reading.is_new(mut r: Reading, recording: u32, name: str) -> bool {
     if name == "" { return true }
     if name.len() == 38 && name.starts_with("chunk_") {
+        let b: [u8] = name
         let v: (u64, u64) = (0, 0)
         let usual: bool = true
         for i in 6..38 {
-            let c: u8 = name.byte(i)
+            let c: u8 = b[i]
             let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { usual = false; 0 }
             if i < 22 { v.0 = (v.0 << 4) | d.to_u64() } else { v.1 = (v.1 << 4) | d.to_u64() }
         }
@@ -1018,12 +1132,16 @@ fn nothing() -> Ready { Ready { got: [], x: scan([], 0, 0, false, 0) } }
 
 /// Reads and unpacks the next round, which starts at `at`. `ask` is a guess at how many bytes it takes.
 fn ready(fd: std.os.Fd, at: u64, size: u64, indexed: bool, ask: u64, round: u64) -> Ready needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno } {
-    let n: u64 = std.num.min(ask, size - at)
+    let left: u64 = size - at
+    let n: u64 = std.num.min(ask, left)
+    let f: Vec<u8> = slab.read_span(fd, at, n)?
     loop {
-        let f: Vec<u8> = slab.read_span(fd, at, n)?
-        let x: Round = scan(f, at, size - at, indexed, round)
+        let x: Round = scan(f, at, left, indexed, round)
         if x.short == 0 { return Ready { got: std.tasks.par_map_dynamic(x.all, 1) { m => open_up(f, m, at) }, x: move x } }
-        n = std.num.min(std.num.max(x.short, n + n / 2), size - at)
+        let next: u64 = std.num.min(std.num.max(x.short, n + n / 2), left)
+        f.resize_u8(next, 0)
+        slab.fill_span(fd, at + n, mut f.slice_mut(n, next))?
+        n = next
     }
 }
 

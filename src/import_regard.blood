@@ -416,14 +416,17 @@ fn note_during(parts: Vec<Part>, lanes: Vec<Lane>, cut: bool, kept: Vec<bool>, m
 
 /// Where the recorded channels of a recording are in these files, and which of them stay.
 fn before_and_after(parts: Vec<Part>, lanes: Vec<Lane>, number: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let by_part: Vec<Vec<u64>> = [[] for _ in parts]
+    for l in lanes { if l.to.role != DEFINITIONS && l.to.recording.to_u64() == number { by_part[l.part].push(l.channel) } }
     let (all, left): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
     for p in 0..parts.len() {
+        if by_part[p].is_empty() { continue }
         let o: view Opened = parts[p].o
         let stay: Vec<bool> = Vec.filled(o.schemas.len(), false)
-        for l in lanes { if l.part == p && l.to.role != DEFINITIONS && l.to.recording.to_u64() == number { stay[l.channel] = true } }
         // The same recording can be in a file more than once.
-        let same: Vec<u32> = [o.schemas[c].recording for c in 0..stay.len() if stay[c]]
-        for c in 0..stay.len() { if o.schemas[c].is_first_hand() && same.contains(o.schemas[c].recording) { all.push((p, c)); if stay[c] { left.push((p, c)) } } }
+        let same: Set<u32> = Set.new()
+        for ch in by_part[p] { stay[ch] = true; let _ = same.insert(o.schemas[ch].recording) }
+        for c in 0..stay.len() { if same.contains(o.schemas[c].recording) && o.schemas[c].is_first_hand() { all.push((p, c)); if stay[c] { left.push((p, c)) } } }
     }
     (move all, move left)
 }

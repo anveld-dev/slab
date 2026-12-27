@@ -127,7 +127,17 @@ pub fn Column.materialize(mut c: Column) {
 }
 
 /// Whether there's nothing in it: only nulls, or text and bytes that are all empty.
-pub fn all_empty(c: Column) -> bool { for i in 0..c.len() { if !c.is_null(i) && (!c.kind.is_blob() || c.blob(i).len() > 0) { return false } }; true }
+pub fn all_empty(c: Column) -> bool {
+    if c.kind.is_blob() && c.data.len() == 0 { return true }
+    for i in 0..c.len() {
+        if !c.is_null(i) {
+            if !c.kind.is_blob() { return false }
+            let (a, b) = c.span(i)
+            if b > a { return false }
+        }
+    }
+    true
+}
 
 /// Same values and same nulls.
 pub fn Column.same(a: Column, b: Column) -> bool {
@@ -259,6 +269,23 @@ fn Column.push_nothing(mut c: Column) {
 
 fn Column.push_spare(mut c: Column) { c.push_nothing(); if c.valid.len() > 0 { c.valid.push(1) } }
 
+@overflow(wrap)
+fn append_ends(mut ends: Vec<u8>, from: Column, a: u64, b: u64, start: u64, base: u64) {
+    let n: u64 = b - a
+    if from.repr == REPR_UNIFORM {
+        let step: u64 = from.repr_a
+        ends.reserve(n * 4)
+        let cur: u64 = base + step
+        for _ in 0..n { ends.push_u32_le(cur.to_u32()); cur += step }
+    } else if start == base {
+        ends.push_bytes(from.ends[a * 4..b * 4])
+    } else {
+        ends.reserve(n * 4)
+        let delta: u64 = base - start
+        for i in a..b { ends.push_u32_le((u32_at(from.ends, i).to_u64() + delta).to_u32()) }
+    }
+}
+
 /// Copies values `a..b` of `from` onto the end.
 @overflow(wrap)
 pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
@@ -272,7 +299,9 @@ pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
             c.data.resize_u8(off + (b - a) * w, 0)
             fill(mut c.data.slice_mut(off, off + (b - a) * w), from.repr_a, b - a, w)
         } else if from.repr == REPR_LINEAR {
-            for i in a..b { push_low(mut c.data, from.repr_a + from.repr_b * i, w) }
+            c.data.reserve((b - a) * w)
+            let cur: u64 = from.repr_a + from.repr_b * a
+            for _ in a..b { push_low(mut c.data, cur, w); cur += from.repr_b }
         } else {
             c.data.push_bytes(from.data[a * w..b * w])
         }
@@ -281,6 +310,8 @@ pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
     } else if c.kind is .Struct {
         for k in 0..c.kids.len() { c.kids[k].append(from.kids[k], a, b) }
     } else if c.kind is .Union {
+        c.ends.reserve((b - a) * 4)
+        c.data.reserve(b - a)
         for i in a..b {
             let k: u64 = from.data[i].to_u64()
             let at: u64 = u32_at(from.ends, i).to_u64()
@@ -293,23 +324,13 @@ pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
         let (_, end) = from.span(b - 1)
         let base: u64 = c.kids[0].len()
         c.kids[0].append(from.kids[0], start, end)
-        if from.repr == REPR_UNIFORM {
-            let step: u64 = from.repr_a
-            for i in 0..b - a { c.ends.push_u32_le((base + (i + 1) * step).to_u32()) }
-        } else {
-            for i in a..b { c.ends.push_u32_le((u32_at(from.ends, i).to_u64() - start + base).to_u32()) }
-        }
+        append_ends(mut c.ends, from, a, b, start, base)
     } else {
         let (start, _) = from.span(a)
         let (_, end) = from.span(b - 1)
         let base: u64 = c.data.len()
         c.data.push_bytes(from.data[start..end])
-        if from.repr == REPR_UNIFORM {
-            let step: u64 = from.repr_a
-            for i in 0..b - a { c.ends.push_u32_le((base + (i + 1) * step).to_u32()) }
-        } else {
-            for i in a..b { c.ends.push_u32_le((u32_at(from.ends, i).to_u64() - start + base).to_u32()) }
-        }
+        append_ends(mut c.ends, from, a, b, start, base)
     }
     if from.valid.len() > 0 {
         if c.valid.len() == 0 { c.valid.resize_u8(had, 1) }
@@ -318,19 +339,38 @@ pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
 }
 
 /// The same values in the order given by `keys`.
+@overflow(wrap)
 fn Column.reorder(c: Column, keys: [Key]) -> Column {
+    if keys.len == 0 { return c.like() }
+    if c.repr == REPR_CONST && c.valid.len() == 0 { return Column.of_const(c.kind, keys.len, c.repr_a) }
+    if c.kind is .Struct {
+        let out: Column = Column.new(c.kind)
+        out.size = c.size
+        out.kids = Vec.with_capacity<Column>(c.kids.len())
+        for k in 0..c.kids.len() { out.kids.push(c.kids[k].reorder(keys)) }
+        if c.valid.len() > 0 {
+            out.valid = Vec.with_capacity<u8>(keys.len)
+            for j in 0..keys.len { out.valid.push(c.valid[keys[j].i]) }
+        }
+        return out
+    }
     let w: u64 = c.kind.width()
-    let out: Column = c.like()
     if w == 8 && c.valid.len() == 0 && c.repr == REPR_PLAIN {
+        let out: Column = c.like()
         out.data = Vec.zeroed_u8(keys.len * 8)
         for j in 0..keys.len { std.bytes.store_u64_le(mut out.data.items, j * 8, u64_at(c.data, keys[j].i)) }
-    } else if w == 4 && c.valid.len() == 0 && c.repr == REPR_PLAIN {
+        return out
+    }
+    if w == 4 && c.valid.len() == 0 && c.repr == REPR_PLAIN {
+        let out: Column = c.like()
         out.data = Vec.zeroed_u8(keys.len * 4)
         for j in 0..keys.len { std.bytes.store_u32_le(mut out.data.items, j * 4, u32_at(c.data, keys[j].i)) }
-    } else if c.is_even() { return c.in_order(keys, 1) } else {
-        let j: u64 = 0
-        while j < keys.len { let a: u64 = j; j = run_end(keys, j); out.append(c, keys[a].i, keys[a].i + j - a) }
+        return out
     }
+    if c.try_in_order(keys, 1) is .Some(even) { return even }
+    let out: Column = c.like()
+    let j: u64 = 0
+    while j < keys.len { let a: u64 = j; j = run_end(keys, j); out.append(c, keys[a].i, keys[a].i + j - a) }
     out
 }
 
@@ -351,30 +391,40 @@ fn Column.each_has(c: Column) -> Option<u64> {
     .Some(each)
 }
 
-/// Whether every row takes the same number of plain bytes, as a position or a rotation does.
-fn Column.is_even(c: Column) -> bool {
-    if c.valid.len() > 0 { return false }
-    if c.kind.width() > 0 { return c.repr == REPR_PLAIN }
-    if c.kind is .Fixed { return c.kids[0].is_even() }
-    if c.kind is .List { if c.each_has() is .Some(_) { return c.kids[0].is_even() } }
-    false
-}
-
-/// `reorder` for a column that `is_even`, where each key stands for `per` values in a row.
-fn Column.in_order(c: Column, keys: [Key], per: u64) -> Column {
-    let out: Column = c.like()
+/// `reorder` for a column where every row takes the same number of plain bytes, checking `each_has` once per level.
+@overflow(wrap)
+fn Column.try_in_order(c: Column, keys: [Key], per: u64) -> Option<Column> {
+    if c.valid.len() > 0 { return .None }
     if c.kind.width() > 0 {
+        if c.repr != REPR_PLAIN { return .None }
+        let out: Column = Column.new(c.kind)
+        out.size = c.size
         let w: u64 = c.kind.width() * per
         out.data = Vec.with_capacity<u8>(keys.len * w)
         let j: u64 = 0
         while j < keys.len { let a: u64 = j; j = run_end(keys, j); out.data.push_bytes(c.data[keys[a].i * w..(keys[a].i + j - a) * w]) }
-    } else if c.kind is .Fixed { out.kids[0] = c.kids[0].in_order(keys, per * c.size.to_u64()) } else {
-        let each: u64 = c.each_has() ?? 0
-        out.ends = Vec.with_capacity<u8>(keys.len * per * 4)
-        for i in 0..keys.len * per { out.ends.push_u32_le(((i + 1) * each).to_u32()) }
-        out.kids[0] = c.kids[0].in_order(keys, per * each)
+        return .Some(move out)
     }
-    out
+    if c.kind is .Fixed {
+        let .Some(kid) = c.kids[0].try_in_order(keys, per * c.size.to_u64()) else { return .None }
+        let out: Column = Column.new(c.kind)
+        out.size = c.size
+        out.kids = [move kid]
+        return .Some(move out)
+    }
+    if c.kind is .List {
+        let .Some(each) = c.each_has() else { return .None }
+        let .Some(kid) = c.kids[0].try_in_order(keys, per * each) else { return .None }
+        let out: Column = Column.new(c.kind)
+        out.size = c.size
+        let total: u64 = keys.len * per
+        out.ends = Vec.with_capacity<u8>(total * 4)
+        let cur: u64 = each
+        for _ in 0..total { out.ends.push_u32_le(cur.to_u32()); cur += each }
+        out.kids = [move kid]
+        return .Some(move out)
+    }
+    .None
 }
 
 @derive(Copy)
@@ -486,11 +536,18 @@ fn Rows.sort_with_ids(mut r: Rows, clocks: u64) {
 
 /// Whether sorting by the first of these clocks would put rows at one moment of another clock in a different order.
 fn Rows.sort_mixes(r: Rows, clocks: u64) -> bool {
-    if r.still || clocks < 2 { return false }
-    let order: Vec<Key> = [Key { t: r.cols[0].bits(i).to_i64(), i } for i in 0..r.n]
+    if r.still || clocks < 2 || r.n < 2 { return false }
+    let t0: view Column = r.cols[0]
     let sorted: bool = true
-    for i in 1u64..std.num.max(1u64, r.n) { if order[i].t < order[i - 1].t { sorted = false; break } }
+    let prev: i64 = t0.bits(0).to_i64()
+    for i in 1u64..r.n {
+        let cur: i64 = t0.bits(i).to_i64()
+        if cur < prev { sorted = false; break }
+        prev = cur
+    }
     if sorted { return false }
+    let order: Vec<Key> = Vec.with_capacity<Key>(r.n)
+    for i in 0..r.n { order.push(Key { t: t0.bits(i).to_i64(), i }) }
     order.sort_by { a, b => if a.t == b.t { a.i.cmp(b.i) } else { a.t.cmp(b.t) } }
     for c in 1..clocks {
         // The last row at each moment so far, in the new order.
@@ -504,11 +561,40 @@ fn Rows.sort_mixes(r: Rows, clocks: u64) -> bool {
     false
 }
 
+@derive(Copy)
+struct PairKey { t: i64, m: i64, i: u64 }
+
 /// Puts an answer in its final order: by the clock asked for, then the main clock, then arrival.
 /// `asked` adds the main clock as a last column for this, and it is dropped here.
 pub fn Rows.settle(mut r: Rows, clock: u64) {
-    if clock > 0 { r.sort_by(r.cols.len() - 1); let _ = try r.cols.pop() }
-    r.sort()
+    if clock == 0 { r.sort(); return }
+    let .Ok(main) = try r.cols.pop() else { return }
+    if r.n < 2 || r.cols.len() == 0 { return }
+    let t0: view Column = r.cols[0]
+    let flip0: u64 = if t0.kind is .U64 { 0x8000_0000_0000_0000 } else { 0 }
+    let flip_m: u64 = if main.kind is .U64 { 0x8000_0000_0000_0000 } else { 0 }
+    let sorted: bool = true
+    let prev_t: i64 = if r.still { 0 } else { (t0.bits(0) ^ flip0).to_i64() }
+    let prev_m: i64 = (main.bits(0) ^ flip_m).to_i64()
+    for i in 1u64..r.n {
+        let cur_t: i64 = if r.still { 0 } else { (t0.bits(i) ^ flip0).to_i64() }
+        let cur_m: i64 = (main.bits(i) ^ flip_m).to_i64()
+        if cur_t < prev_t || (cur_t == prev_t && cur_m < prev_m) { sorted = false; break }
+        prev_t = cur_t; prev_m = cur_m
+    }
+    if sorted { return }
+    let raw: Vec<PairKey> = Vec.with_capacity<PairKey>(r.n)
+    for i in 0..r.n {
+        raw.push(PairKey { t: if r.still { 0 } else { (t0.bits(i) ^ flip0).to_i64() }, m: (main.bits(i) ^ flip_m).to_i64(), i })
+    }
+    raw.sort_by { x, y =>
+        if x.t != y.t { x.t.cmp(y.t) }
+        else if x.m != y.m { x.m.cmp(y.m) }
+        else { x.i.cmp(y.i) }
+    }
+    let keys: Vec<Key> = Vec.with_capacity<Key>(r.n)
+    for x in raw { keys.push(Key { t: x.t, i: x.i }) }
+    for k in 0..r.cols.len() { r.cols[k] = r.cols[k].reorder(keys) }
 }
 
 /// The fields a query has to fetch besides its clock.
@@ -569,16 +655,33 @@ pub fn Overview.range(o: Overview) -> (i64, i64) {
 }
 
 /// Adds every value of `y` that isn't null or NaN. In a list or vector, that is every number in it.
+@overflow(wrap)
 pub fn Overview.put_all(mut o: Overview, times: Column, y: Column) {
-    if y.kind.nests() {
-        for i in 0..times.len() { let b: Bin = Bin.empty(); numbers(y, i, i + 1, mut b); if b.lo <= b.hi { o.put(times.bits(i).to_i64(), b.lo, b.hi) } }
+    let n: u64 = times.len()
+    if n == 0 || o.bins.len() == 0 || y.plots().width() == 0 { return }
+    if times.repr == REPR_CONST {
+        let bucket: i64 = times.bits(0).to_i64() >> o.shift
+        if bucket >= o.first {
+            let p: u64 = bucket.to_u64() - o.first.to_u64()
+            if p < o.bins.len() { numbers(y, 0, n, mut o.bins[p]) }
+        }
         return
     }
-    if y.kind.width() == 0 { return }
-    for i in 0..times.len() {
-        if y.is_null(i) { continue }
-        let v: f64 = plot_value(y.kind, y.bits(i))
-        if v == v { o.put(times.bits(i).to_i64(), v, v) }
+    let plain_i64: bool = times.repr == REPR_PLAIN && times.kind.width() == 8
+    let i: u64 = 0
+    while i < n {
+        let bucket: i64 = (if plain_i64 { u64_at(times.data, i) } else { times.bits(i) }).to_i64() >> o.shift
+        let end: u64 = i + 1
+        if plain_i64 {
+            while end < n && (u64_at(times.data, end).to_i64() >> o.shift) == bucket { end += 1 }
+        } else {
+            while end < n && (times.bits(end).to_i64() >> o.shift) == bucket { end += 1 }
+        }
+        if bucket >= o.first {
+            let p: u64 = bucket.to_u64() - o.first.to_u64()
+            if p < o.bins.len() { numbers(y, i, end, mut o.bins[p]) }
+        }
+        i = end
     }
 }
 
@@ -590,14 +693,33 @@ pub fn Column.plots(c: Column) -> Kind {
 
 /// Smallest and largest number in rows `a..b`, however deeply listed.
 pub fn numbers(c: Column, a: u64, b: u64, mut into: Bin) {
+    if b <= a { return }
     let w: u64 = c.kind.width()
     let nulls: bool = c.valid.len() > 0
     if w == 0 && !(c.kind is .List | .Fixed) { return }
     if w == 0 && !nulls {
-        if b <= a { return }
         if c.kind is .Fixed { numbers(c.kids[0], a * c.size.to_u64(), b * c.size.to_u64(), mut into) }
         else { let (x, _) = c.span(a); let (_, y) = c.span(b - 1); numbers(c.kids[0], x, y, mut into) }
         return
+    }
+    if w > 0 && !nulls {
+        if c.repr == REPR_CONST {
+            let v: f64 = plot_value(c.kind, low_mask(c.repr_a, w))
+            if v == v { into.take(v, v) }
+            return
+        }
+        if c.repr == REPR_LINEAR {
+            let v0: f64 = plot_value(c.kind, c.bits(a))
+            let v1: f64 = plot_value(c.kind, c.bits(b - 1))
+            if v0 <= v1 { into.take(v0, v1) } else { into.take(v1, v0) }
+            return
+        }
+        if b - a >= 4 {
+            if bounds(c.kind, c.data[a * w..b * w], b - a) is .Some(r) {
+                if r is .Some((lo, hi)) { into.take(plot_value(c.kind, lo), plot_value(c.kind, hi)) }
+                return
+            }
+        }
     }
     for i in a..b {
         if nulls && c.valid[i] == 0 { continue }

@@ -223,7 +223,7 @@ fn back_fast(how: [u8], bits: [u8], from: u64, first: u64, z: u64, far: u64, mut
         let (p0, p1) = (std.simd.u32x4.load(near, 0), std.simd.u32x4.load(near, 16))
         let (q0, q1) = (std.simd.u32x4.load(near, back), std.simd.u32x4.load(near, back + 16))
         let some: [u8] = bits[at..at + LOAD]
-        let (a, b) = (unzig4(four(some, 0, w * 2, mask, mut to, here)), unzig4(four(some, w >> 1, w * 2 + 1, mask, mut to, here + 16)))
+        let (a, b) = (unzig4(four(some, 0, w * 2, mask)), unzig4(four(some, w >> 1, w * 2 + 1, mask)))
         std.simd.u32x4.store(a + q0 + ((q0 - p0) & line), mut to, here)
         std.simd.u32x4.store(b + q1 + ((q1 - p1) & line), mut to, here + 16)
         at += w
@@ -266,8 +266,8 @@ fn pace_by(how: [u8], bits: [u8], from: u64, first: u64, z: u64, far: u64, mut t
 @inline(always) @overflow(wrap)
 fn pace(some: [u8], w: u64, mask: simd<u32, 4>, line: u32, far: u64, mut all: [u8]) {
     let k: u64 = far * 8
-    std.simd.u32x4.store(unzig4(four(some, 0, w * 2, mask, mut all, k)), mut all, k)
-    std.simd.u32x4.store(unzig4(four(some, w >> 1, w * 2 + 1, mask, mut all, k + 16)), mut all, k + 16)
+    std.simd.u32x4.store(unzig4(four(some, 0, w * 2, mask)), mut all, k)
+    std.simd.u32x4.store(unzig4(four(some, w >> 1, w * 2 + 1, mask)), mut all, k + 16)
     for j in 0..8 {
         let x: u64 = k + j * 4
         let near: u32 = std.bytes.load_u32_le(all, x - far * 4)
@@ -278,11 +278,12 @@ fn pace(some: [u8], w: u64, mask: simd<u32, 4>, line: u32, far: u64, mut all: [u
 @inline(always) @overflow(wrap)
 fn unzig4(z: simd<u32, 4>) -> simd<u32, 4> { (z >> std.simd.u32x4.splat(1)) ^ (std.simd.u32x4.splat(0) - (z & std.simd.u32x4.splat(1))) }
 
-/// Four numbers of the width that `row / 2` stands for. `to[k..k + 16]` is only used to turn bytes into numbers.
+/// Four numbers of the width that `row / 2` stands for.
 @inline(always) @overflow(wrap)
-fn four(b: [u8], at: u64, row: u64, mask: simd<u32, 4>, mut to: [u8], k: u64) -> simd<u32, 4> {
-    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), std.simd.u8x16.load(PLACES, row * 16)), mut to, k)
-    (std.simd.u32x4.load(to, k) >> std.simd.u32x4.load_slice(BELOW, row * 4)) & mask
+fn four(b: [u8], at: u64, row: u64, mask: simd<u32, 4>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), std.simd.u8x16.load(PLACES, row * 16)), mut tmp, 0)
+    (std.simd.u32x4.load(tmp, 0) >> std.simd.u32x4.load_slice(BELOW, row * 4)) & mask
 }
 
 /// How many values share a line, and how many bytes it takes to say what the line is.
@@ -310,25 +311,50 @@ fn clock_pack(xs: [u8], n: u64) -> Option<Vec<u8>> {
         let by: i64 = scale.to_i64()
         let step: i64 = if m > 1 { (u64_at(xs, from + m - 1) - first).to_i64() / by / (m - 1).to_i64() * by } else { 0 }
         let (low, high): (i64, i64) = (0, 0)
-        for j in 0..m {
-            let d: i64 = (u64_at(xs, from + j) - first).to_i64() - j.to_i64() * step
+        let off: i64 = step
+        for j in 1..m {
+            let d: i64 = (u64_at(xs, from + j) - first).to_i64() - off
             low = std.num.min(low, d); high = std.num.max(high, d)
+            off += step
         }
         let most: u64 = (high - low).to_u64() / scale
         if most > std.u32.MAX.to_u64() { return .None }
         let w: u64 = back_width(most.to_u32())
         let start: u64 = first + low.to_u64()
+        let step_u: u64 = step.to_u64()
         std.bytes.store_u64_le(mut out.items, g * LINE_SIZE, start)
-        std.bytes.store_u64_le(mut out.items, g * LINE_SIZE + 8, step.to_u64())
+        std.bytes.store_u64_le(mut out.items, g * LINE_SIZE + 8, step_u)
         std.bytes.store_u32_le(mut out.items, g * LINE_SIZE + 16, scale.to_u32())
         out[g * LINE_SIZE + 20] = w.to_u8()
+        if w == 0 { continue }
         let (acc, have) = (0u64, 0u64)
+        let cur: u64 = start
         // Also in groups of 8, and the last of those is filled up.
-        for j in 0..round_up(m, 8) {
-            if j < m { acc |= (u64_at(xs, from + j) - start - j * step.to_u64()) / scale << have }
-            have += w
-            while have >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; have -= 8 }
+        if scale == 1 {
+            for j in 0..m {
+                acc |= (u64_at(xs, from + j) - cur) << have
+                cur += step_u; have += w
+                if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+            }
+        } else if scale & (scale - 1) == 0 {
+            let shift: u64 = scale.trailing_zeros()
+            for j in 0..m {
+                acc |= ((u64_at(xs, from + j) - cur) >> shift) << have
+                cur += step_u; have += w
+                if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+            }
+        } else {
+            for j in 0..m {
+                acc |= ((u64_at(xs, from + j) - cur) / scale) << have
+                cur += step_u; have += w
+                if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+            }
         }
+        for _ in m..round_up(m, 8) {
+            have += w
+            if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+        }
+        while have >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; have -= 8 }
     }
     out.resize_u8(out.len() + SLACK, 0)
     .Some(out)
@@ -352,14 +378,18 @@ fn clock_unpack(b: [u8], n: u64, mut to: [u8]) fails { Damaged } {
         let (start, step, scale, w) = (std.bytes.load_u64_le(line, 0), std.bytes.load_u64_le(line, 8), std.bytes.load_u32_le(line, 16), line[20].to_u64())
         let size: u64 = (m + 7) / 8 * w
         if !valid_width(w) || at + size + SLACK > b.len { fail Damaged { at } }
+        if w == 0 {
+            along_const(start, step, mut to[g * ALONG * 8..(g * ALONG + m) * 8])
+            continue
+        }
         let mask: u64 = (1u64 << w) - 1
         let four_masks: simd<u32, 4> = std.simd.u32x4.splat(mask.to_u32())
         for k in 0..(m + 7) / 8 {
             let from: u64 = at + k * w
             if from + LOAD <= b.len {
                 let some: [u8] = b[from..from + LOAD]
-                std.simd.u32x4.store(four(some, 0, w * 2, four_masks, mut codes, k * 32), mut codes, k * 32)
-                std.simd.u32x4.store(four(some, w >> 1, w * 2 + 1, four_masks, mut codes, k * 32 + 16), mut codes, k * 32 + 16)
+                std.simd.u32x4.store(four(some, 0, w * 2, four_masks), mut codes, k * 32)
+                std.simd.u32x4.store(four(some, w >> 1, w * 2 + 1, four_masks), mut codes, k * 32 + 16)
             } else { for j in 0..8 { std.bytes.store_u32_le_slice(mut codes, k * 32 + j * 4, ((std.bytes.load_u64_le(b, from + (j * w >> 3)) >> (j * w & 7)) & mask).to_u32()) } }
         }
         along(codes, start, step, scale, mut to[g * ALONG * 8..(g * ALONG + m) * 8])
@@ -368,10 +398,24 @@ fn clock_unpack(b: [u8], n: u64, mut to: [u8]) fails { Damaged } {
     if at + SLACK != b.len { fail Damaged { at } }
 }
 
+/// Every value directly on the line when `w == 0`.
+@overflow(wrap)
+fn along_const(start: u64, step: u64, mut to: [u8]) {
+    let m: u64 = to.len / 8
+    let cur: u64 = start
+    for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, cur); cur += step }
+}
+
 /// Every value from its place on the line and how far above it that is.
 @overflow(wrap)
 fn along(codes: [u8], start: u64, step: u64, scale: u32, mut to: [u8]) {
     let m: u64 = to.len / 8
     let some: [u8] = codes[0..m * 4]
-    for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, start + j * step + std.bytes.load_u32_le(some, j * 4).to_u64() * scale.to_u64()) }
+    let cur: u64 = start
+    if scale == 1 {
+        for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, cur + std.bytes.load_u32_le(some, j * 4).to_u64()); cur += step }
+    } else {
+        let sc: u64 = scale.to_u64()
+        for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, cur + std.bytes.load_u32_le(some, j * 4).to_u64() * sc); cur += step }
+    }
 }

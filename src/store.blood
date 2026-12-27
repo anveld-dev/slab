@@ -21,6 +21,8 @@ struct Lane {
     late_born: u64
     sealed_to: i64
     held: Vec<Held>
+    held_head: u64
+    synced_from: u64
     /// Chunks only in the file, in the order they were written. About 64 bytes each.
     gone: Vec<slab.Block>
     all: Pyramid
@@ -63,7 +65,7 @@ pub fn Store.new(channels: Vec<slab.Schema>, limit: u64) -> Store {
         let every: Vec<u64> = []
         for i in 0..k.fields.len() { bins.push([]); every.push(i) }
         let none: slab.Rows = slab.Rows.blank(k.fields, every, k.clocks == 0)
-        lanes.push(Lane { fields: k.fields.clone(), still: k.clocks == 0, open: none.clone(), open_born: 0, late: move none, late_born: 0, sealed_to: std.i64.MIN, held: [], gone: [], all: Pyramid { shift: 0, first: 0, last: -1, fields: move bins } })
+        lanes.push(Lane { fields: k.fields.clone(), still: k.clocks == 0, open: none.clone(), open_born: 0, late: move none, late_born: 0, sealed_to: std.i64.MIN, held: [], held_head: 0, synced_from: 0, gone: [], all: Pyramid { shift: 0, first: 0, last: -1, fields: move bins } })
     }
     Store { lanes: move lanes, next_id: 0, bytes: 0, limit, saved: 0, saved_rows: 0, rows: 0, late_rows: 0, done: false, broken: .None }
 }
@@ -110,17 +112,78 @@ fn Lane.take(mut l: Lane, r: slab.Rows, now: u64) -> (u64, u64) {
 
 @overflow(wrap) fn span(first: i64, last: i64) -> u64 { last.to_u64() - first.to_u64() }
 
+fn add_plain_buckets(c: slab.Column, n: u64, buckets: [u64], mut bins: Vec<slab.Bin>) {
+    match c.kind {
+        .F64 => { for i in 0..n { let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(c.data, i * 8)); if v == v { bins[buckets[i]].take(v, v) } } },
+        .F32 => { for i in 0..n { let v: f64 = std.f32.from_bits(std.bytes.load_u32_le(c.data, i * 4)).to_f64(); if v == v { bins[buckets[i]].take(v, v) } } },
+        .I64 => { for i in 0..n { let v: f64 = std.bytes.load_u64_le(c.data, i * 8).to_i64().to_f64(); bins[buckets[i]].take(v, v) } },
+        .U64 => { for i in 0..n { let v: f64 = std.bytes.load_u64_le(c.data, i * 8).to_f64(); bins[buckets[i]].take(v, v) } },
+        .U32 => { for i in 0..n { let v: f64 = std.bytes.load_u32_le(c.data, i * 4).to_f64(); bins[buckets[i]].take(v, v) } },
+        .I32 => { for i in 0..n { let v: f64 = slab.plot_value(.I32, std.bytes.load_u32_le(c.data, i * 4).to_u64()); bins[buckets[i]].take(v, v) } },
+        _ => {
+            let w: u64 = c.kind.width()
+            if w == 2 { for i in 0..n { let v: f64 = slab.plot_value(c.kind, std.bytes.load_u16_le(c.data, i * 2).to_u64()); if v == v { bins[buckets[i]].take(v, v) } } }
+            else { for i in 0..n { let v: f64 = slab.plot_value(c.kind, c.data[i].to_u64()); bins[buckets[i]].take(v, v) } }
+        },
+    }
+}
+
 fn Pyramid.add(mut p: Pyramid, r: slab.Rows) {
-    let lo: i64 = r.time(0)
+    let plain_t: bool = r.cols[0].repr == slab.REPR_PLAIN
+    let lo: i64 = if plain_t { std.bytes.load_u64_le(r.cols[0].data, 0).to_i64() } else { r.time(0) }
     let hi: i64 = lo
-    for i in 1..r.n { lo = std.num.min(lo, r.time(i)); hi = std.num.max(hi, r.time(i)) }
+    if plain_t {
+        for i in 1..r.n {
+            let t: i64 = std.bytes.load_u64_le(r.cols[0].data, i * 8).to_i64()
+            if t < lo { lo = t }
+            if t > hi { hi = t }
+        }
+    } else {
+        for i in 1..r.n {
+            let t: i64 = r.time(i)
+            if t < lo { lo = t }
+            if t > hi { hi = t }
+        }
+    }
     p.fit(r, lo, hi)
+    if r.cols.len() <= 1 { return }
+    let shift: i64 = p.shift
+    let first: i64 = p.first
+    let b_lo: u64 = span(first, lo >> shift)
+    let b_hi: u64 = span(first, hi >> shift)
+    if b_lo == b_hi {
+        for k in 1..r.cols.len() {
+            let c: view slab.Column = r.cols[k]
+            if c.plots().width() == 0 { continue }
+            slab.numbers(c, 0, r.n, mut p.fields[k][b_lo])
+        }
+        return
+    }
+    let buckets: Vec<u64> = Vec.with_capacity<u64>(r.n)
+    if plain_t {
+        for i in 0..r.n { buckets.push(span(first, std.bytes.load_u64_le(r.cols[0].data, i * 8).to_i64() >> shift)) }
+    } else {
+        for i in 0..r.n { buckets.push(span(first, r.time(i) >> shift)) }
+    }
     for k in 1..r.cols.len() {
-        if r.cols[k].plots().width() == 0 { continue }
-        for i in 0..r.n {
-            let b: slab.Bin = slab.Bin.empty()
-            slab.numbers(r.cols[k], i, i + 1, mut b)
-            if b.lo <= b.hi { p.fields[k][span(p.first, r.time(i) >> p.shift)].take(b.lo, b.hi) }
+        let c: view slab.Column = r.cols[k]
+        if c.plots().width() == 0 { continue }
+        let w: u64 = c.kind.width()
+        if w > 0 && c.valid.len() == 0 && c.repr == slab.REPR_PLAIN {
+            add_plain_buckets(c, r.n, buckets, mut p.fields[k])
+        } else if w > 0 {
+            let nulls: bool = c.valid.len() > 0
+            for i in 0..r.n {
+                if nulls && c.valid[i] == 0 { continue }
+                let v: f64 = slab.plot_value(c.kind, c.bits(i))
+                if v == v { p.fields[k][buckets[i]].take(v, v) }
+            }
+        } else {
+            for i in 0..r.n {
+                let b: slab.Bin = slab.Bin.empty()
+                slab.numbers(c, i, i + 1, mut b)
+                if b.lo <= b.hi { p.fields[k][buckets[i]].take(b.lo, b.hi) }
+            }
         }
     }
 }
@@ -184,21 +247,42 @@ fn Lane.seal(mut l: Lane, id: u64, which_late: bool, now: u64, max_age: u64, for
 
 /// The chunk is in the file, though perhaps not on the disk yet.
 pub fn Store.wrote(mut s: Store, channel: u64, id: u64, b: slab.Block) {
-    for h in mut s.lanes[channel].held { if h.id == id { h.block = .Some(b) } }
+    for i in s.lanes[channel].held_head..s.lanes[channel].held.len() {
+        if s.lanes[channel].held[i].id == id {
+            s.lanes[channel].held[i].block = .Some(b)
+            break
+        }
+    }
 }
 
 /// Everything before `to` has been synced. Returns the age of the oldest row that just became safe.
 pub fn Store.synced(mut s: Store, to: u64, now: u64) -> u64 {
+    if to < s.saved {
+        s.saved = to
+        for c in 0..s.lanes.len() { s.lanes[c].synced_from = s.lanes[c].held_head }
+        return 0
+    }
     let worst: u64 = 0
-    for l in s.lanes {
-        for h in l.held {
-            if h.block is .Some(b) {
-                if b.end() <= to && b.end() > s.saved {
-                    worst = std.num.max(worst, now - h.born)
-                    s.saved_rows += h.rows.n
+    for c in 0..s.lanes.len() {
+        let start: u64 = std.num.max(s.lanes[c].held_head, s.lanes[c].synced_from)
+        let next_from: u64 = start
+        let prefix: bool = true
+        for i in start..s.lanes[c].held.len() {
+            if s.lanes[c].held[i].block is .Some(b) {
+                if b.end() <= to {
+                    if b.end() > s.saved {
+                        worst = std.num.max(worst, now - s.lanes[c].held[i].born)
+                        s.saved_rows += s.lanes[c].held[i].rows.n
+                    }
+                    if prefix { next_from = i + 1 }
+                } else {
+                    prefix = false
                 }
+            } else {
+                prefix = false
             }
         }
+        s.lanes[c].synced_from = next_from
     }
     s.saved = to
     worst
@@ -212,13 +296,29 @@ pub fn Store.evict(mut s: Store, budget: u64) {
         moved = false
         for c in 0..s.lanes.len() {
             if s.bytes <= budget { break }
-            if s.lanes[c].held.len() == 0 { continue }
-            let .Some(b) = s.lanes[c].held[0].block else { continue }
+            let head: u64 = s.lanes[c].held_head
+            if head >= s.lanes[c].held.len() { continue }
+            let .Some(b) = s.lanes[c].held[head].block else { continue }
             if b.end() > s.saved { continue }
-            let h: Held = s.lanes[c].held.remove(0) catch { std.NotFound { .. } => { continue } }
-            s.bytes -= h.rows.bytes()
+            s.bytes -= s.lanes[c].held[head].rows.bytes()
+            // Release row buffers immediately so memory drops before compaction.
+            s.lanes[c].held[head].rows = slab.Rows { n: 0, cols: [], still: false }
+            s.lanes[c].held_head = head + 1
             s.lanes[c].gone.push(b)
             moved = true
+        }
+    }
+    for c in 0..s.lanes.len() {
+        let head: u64 = s.lanes[c].held_head
+        let len: u64 = s.lanes[c].held.len()
+        if head == len && head > 0 {
+            s.lanes[c].held.clear()
+            s.lanes[c].held_head = 0
+            s.lanes[c].synced_from = 0
+        } else if head >= 16 && head * 2 >= len {
+            s.lanes[c].held.drop_front(head)
+            s.lanes[c].held_head = 0
+            s.lanes[c].synced_from = if s.lanes[c].synced_from > head { s.lanes[c].synced_from - head } else { 0 }
         }
     }
 }
@@ -237,13 +337,16 @@ pub fn Store.look(s: Store, channel: u64, clock: u64, fields: [u64], from: i64, 
     let out: Vec<Piece> = []
     if l.still {
         for b in l.gone { out.push(.Disk(b)) }
-        for h in l.held { copy_all(h.rows, fields, mut out) }
+        for i in l.held_head..l.held.len() { copy_all(l.held[i].rows, fields, mut out) }
         copy_all(l.open, fields, mut out)
         return out
     }
     // Without a range for the other clocks in memory, those queries have to look in every block.
     for b in l.gone { if clock > 0 || (b.last_time >= from && slab.before(b.first_time, to)) { out.push(.Disk(b)) } }
-    for h in l.held { if clock > 0 || (h.rows.time(h.rows.n - 1) >= from && slab.before(h.rows.time(0), to)) { copy_hits(h.rows, clock, clock == 0, want, from, to, mut out) } }
+    for i in l.held_head..l.held.len() {
+        let h: view Held = l.held[i]
+        if clock > 0 || (h.rows.time(h.rows.n - 1) >= from && slab.before(h.rows.time(0), to)) { copy_hits(h.rows, clock, clock == 0, want, from, to, mut out) }
+    }
     // These two never hold the same moment, so which comes first doesn't matter.
     copy_hits(l.open, clock, false, want, from, to, mut out)
     copy_hits(l.late, clock, false, want, from, to, mut out)
@@ -275,20 +378,45 @@ fn copy_hits(src: slab.Rows, clock: u64, sorted: bool, want: [u64], from: i64, t
 /// order. Returns the rows and how many bytes it read.
 pub fn finish(p: slab.Part, s: slab.Schema, clock: u64, fields: [u64], from: i64, to: i64, move pieces: Vec<Piece>, mut kit: slab.Kit) -> (slab.Rows, u64) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
     let still: bool = s.clocks == 0
+    if pieces.len() == 1 && pieces[0] is .Memory(_) {
+        if (try pieces.pop()) is .Ok(x) {
+            match move x {
+                .Memory(r) => {
+                    if !still { r.settle(clock) }
+                    return (move r, 0)
+                },
+                .Disk(_) => {},
+            }
+        }
+    }
     let want: Vec<u64> = if still { fields.to_vec() } else { slab.asked(clock, fields) }
     let out: slab.Rows = slab.Rows.blank(s.fields, if still { fields.to_vec() } else { slab.picked(clock, want) }, still)
     let before: u64 = kit.read
     // Camera frames run to tens of megabytes, so make room for them once, and let go of each piece
     // as soon as it's copied.
     for k in 0..out.cols.len() {
-        let size: u64 = 0
-        for x in pieces { if x is .Memory(r) { size += r.cols[k].data.len() } }
-        out.cols[k].data = Vec.with_capacity<u8>(size)
+        let w: u64 = out.cols[k].kind.width()
+        let is_var: bool = out.cols[k].kind is .Text | .Bytes | .List
+        let data_cap: u64 = 0
+        let ends_cap: u64 = 0
+        for x in pieces {
+            if x is .Memory(r) {
+                data_cap += r.cols[k].data.len()
+                if is_var { ends_cap += r.cols[k].ends.len() }
+            } else if x is .Disk(b) {
+                if still || clock == 0 {
+                    if w > 0 { data_cap += b.rows.to_u64() * w }
+                    if is_var { ends_cap += b.rows.to_u64() * 4 }
+                }
+            }
+        }
+        if data_cap > 0 { out.cols[k].data = Vec.with_capacity<u8>(data_cap) }
+        if ends_cap > 0 { out.cols[k].ends = Vec.with_capacity<u8>(ends_cap) }
     }
     pieces.reverse()
     loop {
         let .Ok(x) = try pieces.pop() else { break }
-        match x {
+        match move x {
             .Memory(r) => { out.append(r, 0, r.n) },
             .Disk(b) => {
                 // Read the start of the block, then only what the answer needs of the rest.

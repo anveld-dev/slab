@@ -127,13 +127,15 @@ fn Lane.only(mut l: Lane, stay: Vec<u64>, clocks: u64) {
 pub fn only_clock(mut lanes: Vec<Lane>, clock: str) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..lanes.len() {
-        let s: Schema = lanes[i].to.clone()
+        let s: view Schema = lanes[i].to
         if s.role != READINGS || s.clocks < 2 { continue }
         let .Some(c) = s.find_clock(clock) else { continue }
         let stay: Vec<u64> = [c]
-        for f in s.clocks.to_u64()..s.fields.len() { if s.message.is_none() || s.fields[f].name != FIX { stay.push(f) } }
+        let had_msg: bool = s.message.is_some()
+        for f in s.clocks.to_u64()..s.fields.len() { if !had_msg || s.fields[f].name != FIX { stay.push(f) } }
+        let path: str = if had_msg { s.path.clone() } else { "" }
         lanes[i].only(stay, 1)
-        if s.message.is_some() { out.push(s.path.clone()) }
+        if had_msg { out.push(move path) }
     }
     out
 }
@@ -144,33 +146,49 @@ fn on_field(path: str, field: str, any: Vec<(str, str)>) -> bool { for x in any 
 
 /// Makes sure that everything asked for by name is there.
 fn all_there(names: Vec<Recording>, lanes: Vec<Lane>, w: Choice) fails { Refused } {
-    let paths: Vec<str> = []
-    let clocks: Vec<str> = []
-    let fields: Vec<str> = []
-    for l in lanes {
-        if l.to.role != READINGS || names[l.to.recording.to_u64()].is_layout { continue }
-        paths.push(l.to.path.clone())
-        for i in 0..l.to.clocks.to_u64() { clocks.push(l.to.fields[i].name.clone()) }
-        for i in l.to.first_value()..l.to.fields.len() { fields.push(l.to.fields[i].name.clone()) }
+    let need_paths: bool = !w.keep.is_empty() || !w.drop.is_empty() || w.keep_fields.any({ f => f.0 != "" }) || w.drop_fields.any({ f => f.0 != "" })
+    let need_fields: bool = w.keep_fields.any({ f => f.0 == "" }) || w.drop_fields.any({ f => f.0 == "" })
+    let need_clocks: bool = !w.keep_clocks.is_empty() || !w.drop_clocks.is_empty()
+    let need_recs: bool = !w.keep_recordings.is_empty() || !w.drop_recordings.is_empty()
+    if !need_paths && !need_fields && !need_clocks && !need_recs { return }
+    let paths: Set<str> = Set.new()
+    let clocks: Set<str> = Set.new()
+    let fields: Set<str> = Set.new()
+    if need_paths || need_clocks || need_fields {
+        for l in lanes {
+            if l.to.role != READINGS || names[l.to.recording.to_u64()].is_layout { continue }
+            if need_paths && !paths.contains(l.to.path) { let _ = paths.insert(l.to.path.clone()) }
+            if need_clocks { for i in 0..l.to.clocks.to_u64() { if !clocks.contains(l.to.fields[i].name) { let _ = clocks.insert(l.to.fields[i].name.clone()) } } }
+            if need_fields { for i in l.to.first_value()..l.to.fields.len() { if !fields.contains(l.to.fields[i].name) { let _ = fields.insert(l.to.fields[i].name.clone()) } } }
+        }
     }
     for x in [w.keep.view_of(), w.drop.view_of()] { for p in x {
-        let there: bool = false
-        for q in paths { if q == p || (!w.exact && under(q, p)) { there = true; break } }
-        if !there { fail Refused { why: "Nothing is at $p.${perhaps(p, paths)}" } }
+        let there: bool = paths.contains(p)
+        if !there && !w.exact {
+            for q in paths.items_view() { if under(q, p) { there = true; break } }
+        }
+        if !there { fail Refused { why: "Nothing is at $p.${perhaps(p, [q.clone() for q in paths.items_view()])}" } }
     } }
     for x in [w.keep_fields.view_of(), w.drop_fields.view_of()] { for f in x {
-        if f.0 == "" { if !fields.contains(f.1) { fail Refused { why: "No path has a field called ${f.1}.${perhaps(f.1, fields)}" } }; continue }
-        if !paths.contains(f.0) { fail Refused { why: "Nothing is at ${f.0}.${perhaps(f.0, paths)}" } }
-        let here: Vec<str> = []
-        for l in lanes { if l.to.path == f.0 && l.to.role == READINGS { for i in l.to.first_value()..l.to.fields.len() { here.push(l.to.fields[i].name.clone()) } } }
-        if !here.contains(f.1) { fail Refused { why: "${f.0} has no field called ${f.1}.${perhaps(f.1, here)}" } }
+        if f.0 == "" { if !fields.contains(f.1) { fail Refused { why: "No path has a field called ${f.1}.${perhaps(f.1, [q.clone() for q in fields.items_view()])}" } }; continue }
+        if !paths.contains(f.0) { fail Refused { why: "Nothing is at ${f.0}.${perhaps(f.0, [q.clone() for q in paths.items_view()])}" } }
+        let has_field: bool = lanes.any({ l => l.to.path == f.0 && l.to.role == READINGS && l.to.find(f.1).is_some() })
+        if !has_field {
+            let here: Vec<str> = []
+            for l in lanes { if l.to.path == f.0 && l.to.role == READINGS { for i in l.to.first_value()..l.to.fields.len() { here.push(l.to.fields[i].name.clone()) } } }
+            fail Refused { why: "${f.0} has no field called ${f.1}.${perhaps(f.1, here)}" }
+        }
     } }
-    for x in [w.keep_clocks.view_of(), w.drop_clocks.view_of()] { for c in x { if !clocks.contains(c) { fail Refused { why: "There's no clock called $c.${perhaps(c, clocks)}" } } } }
-    for x in [w.keep_recordings.view_of(), w.drop_recordings.view_of()] { for n in x {
-        let (there, all): (bool, Vec<str>) = (false, [])
-        for r in names { if !r.is_layout { if r.name == n || r.app == n { there = true }; all.push(r.name.clone()) } }
-        if !there { fail Refused { why: "There's no recording called $n.${perhaps(n, all)}" } }
-    } }
+    for x in [w.keep_clocks.view_of(), w.drop_clocks.view_of()] { for c in x { if !clocks.contains(c) { fail Refused { why: "There's no clock called $c.${perhaps(c, [q.clone() for q in clocks.items_view()])}" } } } }
+    if need_recs {
+        for x in [w.keep_recordings.view_of(), w.drop_recordings.view_of()] { for n in x {
+            let there: bool = names.any({ r => !r.is_layout && (r.name == n || r.app == n) })
+            if !there {
+                let all: Vec<str> = [r.name.clone() for r in names if !r.is_layout]
+                fail Refused { why: "There's no recording called $n.${perhaps(n, all)}" }
+            }
+        } }
+    }
 }
 
 /// What someone may have meant by `word`, or all there is if that's not much. Empty, or a sentence with a
@@ -217,11 +235,17 @@ fn letters_off(a: str, b: str) -> u64 {
 /// it doesn't count the same thing everywhere.
 pub struct Dial { pub name: str, pub unit: str, pub first: i64, pub last: i64, pub rows: u64, pub mixed: bool }
 
-/// Every clock of the recordings in `lanes`, the busiest first. Rows from before a file starts don't count.
-pub fn dials(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> Vec<Dial> {
+/// Whether a lane's clocks count toward a recording's dials.
+fn Lane.counts_dials(l: Lane, names: Vec<Recording>) -> bool {
+    l.to.role == READINGS && !names[l.to.recording.to_u64()].is_layout && l.to.note(BEFORE).is_none()
+}
+
+/// Every clock of `lanes` (or only those of recording `only`), the busiest first. Rows from before a file starts don't count.
+fn dials_in(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>, only: Option<u64>) -> Vec<Dial> {
     let out: Vec<Dial> = []
     for l in lanes {
-        if l.to.role != READINGS || names[l.to.recording.to_u64()].is_layout || l.to.note(BEFORE).is_some() { continue }
+        if only is .Some(rec) { if l.to.recording.to_u64() != rec { continue } }
+        if !l.counts_dials(names) { continue }
         let o: view Opened = parts[l.part].o
         for c in 0..l.to.clocks.to_u64() {
             let f: view Field = l.to.fields[c]
@@ -241,6 +265,35 @@ pub fn dials(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> Vec<D
     for d in move out { if d.rows > 0 { some.push(move d) } }
     some.sort_by { a, b => if a.rows != b.rows { b.rows.cmp(a.rows) } else { a.name.cmp(b.name) } }
     some
+}
+
+/// Every clock of the recordings in `lanes`, the busiest first. Rows from before a file starts don't count.
+pub fn dials(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> Vec<Dial> {
+    dials_in(parts, names, lanes, .None)
+}
+
+/// The first recording and clock name whose unit differs across `lanes`, if any. Checks units in one
+/// zero-clone pass and only resolves block row counts via `dials_in` for recordings with a conflict.
+pub fn mixed_dial(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> Option<(u64, str)> {
+    let clocks: Vec<Vec<(str, str)>> = [[] for _ in names]
+    let conflict: Vec<bool> = Vec.filled(names.len(), false)
+    for l in lanes {
+        if !l.counts_dials(names) { continue }
+        let rec: u64 = l.to.recording.to_u64()
+        if conflict[rec] { continue }
+        for c in 0..l.to.clocks.to_u64() {
+            let f: view Field = l.to.fields[c]
+            let at: u64 = clocks[rec].len()
+            for i in 0..clocks[rec].len() { if clocks[rec][i].0 == f.name { at = i; break } }
+            if at == clocks[rec].len() { clocks[rec].push((f.name.clone(), f.unit.clone())) }
+            else if clocks[rec][at].1 != f.unit { conflict[rec] = true; break }
+        }
+    }
+    for i in 0..names.len() {
+        if !conflict[i] { continue }
+        for d in dials_in(parts, names, lanes, .Some(i)) { if d.mixed { return .Some((i, d.name.clone())) } }
+    }
+    .None
 }
 
 /// As many files as this is probably a mistake.

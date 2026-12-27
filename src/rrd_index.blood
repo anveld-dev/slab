@@ -20,15 +20,23 @@ struct Told { m: Marks, look: u64, rows: u64, at: u64, size: u64, raw: u64, span
 struct Look { path: str, still: bool, clocks: Vec<slab.Field>, fields: Vec<slab.Field> }
 
 /// The first and last time in a chunk where a column has something.
-fn span(c: slab.Column, valid: Vec<u8>) -> Option<(i64, i64)> {
-    let got: Option<(i64, i64)> = .None
-    for i in 0..c.len() {
-        if valid.len() > 0 && valid[i] == 0 { continue }
+fn span(c: slab.Column, valid: [u8]) -> Option<(i64, i64)> {
+    let n: u64 = c.len()
+    let has_valid: bool = valid.len > 0
+    let plain: bool = c.repr == slab.REPR_PLAIN
+    let d: [u8] = c.data
+    let found: bool = false
+    let lo: i64 = 0
+    let hi: i64 = 0
+    for i in 0..n {
+        if has_valid && valid[i] == 0 { continue }
         // Rerun keeps the very lowest number for itself.
-        let v: i64 = std.num.max(c.bits(i).to_i64(), std.i64.MIN + 1)
-        got = if got is .Some(x) { .Some((std.num.min(x.0, v), std.num.max(x.1, v))) } else { .Some((v, v)) }
+        let raw: i64 = if plain { std.bytes.load_u64_le(d, i * 8).to_i64() } else { c.bits(i).to_i64() }
+        let v: i64 = std.num.max(raw, std.i64.MIN + 1)
+        if !found { lo = v; hi = v; found = true }
+        else { if v < lo { lo = v }; if v > hi { hi = v } }
     }
-    got
+    if found { .Some((lo, hi)) } else { .None }
 }
 
 /// The column of row IDs that every chunk has.
@@ -67,7 +75,8 @@ fn index_name(clock: str, f: Option<slab.Field>, what: str) -> str {
     for p in parts {
         if p == "" { continue }
         if out.len() > 0 { out.push(':') }
-        for i in 0..p.len() { let c: u8 = p.byte(i); out.push(if c == ',' || c == ' ' || c == '-' || c == '.' || c == '\\' { '_' } else { c }) }
+        let pb: [u8] = p
+        for c in pb { out.push(if c == ',' || c == ' ' || c == '-' || c == '.' || c == '\\' { '_' } else { c }) }
     }
     let from: u64 = 0
     while from < out.len() && out[from] == '_' { from += 1 }
@@ -81,11 +90,26 @@ fn index_notes(clock: str, f: Option<slab.Field>) -> Vec<(str, str)> {
     out
 }
 
-/// A column of whole numbers with a value for some of the chunks.
-struct Cells { data: Vec<u8>, valid: Vec<u8> }
-
-fn Cells.new(n: u64) -> Cells { Cells { data: Vec.zeroed_u8(n * 8), valid: Vec.zeroed_u8(n) } }
-fn Cells.set(mut o: Cells, i: u64, v: u64) { std.bytes.store_u64_le(mut o.data.items, i * 8, v); o.valid[i] = 1 }
+/// Packs one-byte-per-row validity into a bitmask in `mask`, returning how many rows are null.
+fn pack_mask(valid: [u8], mut mask: Vec<u8>) -> u64 {
+    let bytes: u64 = (valid.len + 7) / 8
+    mask.clear()
+    mask.resize_u8(bytes, 0)
+    let nulls: u64 = 0
+    let full: u64 = valid.len / 8
+    for g in 0..full {
+        let base: u64 = g * 8
+        let byte: u8 = 0
+        for k in 0u64..8 {
+            if valid[base + k] != 0 { byte |= 1u8 << k.to_u8() } else { nulls += 1 }
+        }
+        mask[g] = byte
+    }
+    for i in full * 8..valid.len {
+        if valid[i] != 0 { mask[i / 8] |= 1u8 << (i % 8).to_u8() } else { nulls += 1 }
+    }
+    nulls
+}
 
 /// A table being put together, column by column.
 struct Table { fields: Vec<slab.Field>, body: Body }
@@ -94,18 +118,17 @@ fn Table.add(mut t: Table, move f: slab.Field, c: slab.Column) fails { slab.Refu
 
 fn named(name: str, kind: slab.Kind, must: bool) -> slab.Field { let f: slab.Field = slab.Field.new(name, "", kind); if must { f.notes.push((REQUIRED, "")) }; f }
 
-/// Adds the two columns that say from when to when.
-fn Table.spans(mut t: Table, clock: slab.Field, f: Option<slab.Field>, move from: Cells, move to: Cells) fails { slab.Refused } {
-    let (Cells { data: a, valid: b }, Cells { data: c, valid: d }) = (move from, move to)
-    let one: slab.Column = slab.Column.of(.I64, move a)
-    one.valid = move b
-    let two: slab.Column = slab.Column.of(.I64, move c)
-    two.valid = move d
+/// Adds the two columns that say from when to when, sharing one validity bitmap.
+fn Table.spans(mut t: Table, n: u64, clock: slab.Field, f: Option<slab.Field>, from_data: [u8], to_data: [u8], valid: [u8], mut mask: Vec<u8>) {
+    let nulls: u64 = pack_mask(valid, mut mask)
     for k in 0..2 {
         let x: slab.Field = slab.Field.new(index_name(clock.name, f, ["start", "end"][k]), "", .I64)
         x.notes = index_notes(clock.name, f)
         if clock.note(TYPE) is .Some(was) { x.notes.push((TYPE, was.clone())) }
-        t.add(move x, if k == 0 { one } else { two })?
+        t.body.nodes.push(n); t.body.nodes.push(nulls)
+        if nulls == 0 { t.body.put([]) } else { t.body.put(mask) }
+        t.body.put(if k == 0 { from_data } else { to_data })
+        t.fields.push(move x)
     }
 }
 
@@ -151,11 +174,11 @@ fn columns(looks: Vec<Look>, told: Vec<Told>) -> Vec<slab.Field> {
             all[i].empty = all[i].empty && p.empty
         }
     }
-    let out: Vec<slab.Field> = []
-    for w in all {
-        let f: slab.Field = w.f.clone()
-        if w.still { f.notes.push(("rerun:is_static", "true")) }
-        if w.empty { f.notes.push(("rerun:is_semantically_empty", "true")) }
+    let out: Vec<slab.Field> = Vec.with_capacity<slab.Field>(all.len())
+    for w in move all {
+        let Wide { f, still, empty } = move w
+        if still { f.notes.push(("rerun:is_static", "true")) }
+        if empty { f.notes.push(("rerun:is_semantically_empty", "true")) }
         if (f.note(COMPONENT) ?? "") == "Clear:is_recursive" && (f.note(ARCHETYPE) ?? "") == "rerun.archetypes.Clear" && (f.note(COMPONENT_TYPE) ?? "") == "rerun.components.ClearIsRecursive" { f.notes.push(("rerun:is_tombstone", "true")) }
         out.push(move f)
     }
@@ -181,9 +204,12 @@ priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
 fn index(store: Vec<u8>, looks: Vec<Look>, told: Vec<Told>) -> Vec<u8> fails { slab.Refused } {
     let n: u64 = told.len()
     let paths: slab.Column = slab.Column.new(.Text)
+    paths.ends.reserve(n * 4)
+    paths.data.reserve(n * 16)
     let ids: slab.Column = slab.Column.blank(row_id())
-    let still: Vec<u8> = []
-    let numbers: [Vec<u8>; 4] = [[], [], [], []]
+    ids.kids[0].data.reserve(n * 16)
+    let still: Vec<u8> = Vec.with_capacity<u8>(n)
+    let numbers: [Vec<u8>; 4] = [Vec.with_capacity<u8>(n * 8), Vec.with_capacity<u8>(n * 8), Vec.with_capacity<u8>(n * 8), Vec.with_capacity<u8>(n * 8)]
     let clocks: Vec<slab.Field> = []
     let ranges: Vec<Vec<Has>> = []
     let knowns: Vec<Known> = []
@@ -234,6 +260,9 @@ fn index(store: Vec<u8>, looks: Vec<Look>, told: Vec<Told>) -> Vec<u8> fails { s
     }
 
     let t: Table = Table { fields: [], body: Body.new() }
+    let bits_n: u64 = (n + 7) / 8 + 64
+    let body_est: u64 = paths.data.len() + n * 4 + n * 16 + bits_n + 4 * n * 8 + knowns.len() * bits_n + clocks.len() * (n * 16 + 2 * bits_n) + pairs.len() * (n * 24 + 2 * bits_n) + 4096
+    t.body.data.reserve(body_est)
     t.add(named("chunk_entity_path", .Text, true), paths)?
     let id: slab.Field = row_id()
     id.name = "chunk_id"
@@ -241,35 +270,64 @@ fn index(store: Vec<u8>, looks: Vec<Look>, told: Vec<Told>) -> Vec<u8> fails { s
     t.add(move id, ids)?
     t.add(named("chunk_is_static", .Bool, true), slab.Column.of(.Bool, move still))?
     let names: [str; 4] = ["chunk_num_rows", "chunk_byte_offset", "chunk_byte_size", "chunk_byte_size_uncompressed"]
-    for k in 0..4 { t.add(named(names[k], .U64, true), slab.Column.of(.U64, numbers[k].clone()))? }
-    for k in knowns {
-        let f: slab.Field = named(index_name("", .Some(k.f.clone()), "has_static_data"), .Bool, true)
-        for x in index_notes("rerun:static", .Some(k.f.clone())) { f.notes.push((x.0.clone(), x.1.clone())) }
-        t.add(move f, slab.Column.of(.Bool, k.still.clone()))?
+    for k in 0..4 { t.add(named(names[k], .U64, true), slab.Column.of(.U64, std.mem.take(mut numbers[k])))? }
+    for k in mut knowns {
+        let who: Option<slab.Field> = .Some(k.f.clone())
+        let f: slab.Field = named(index_name("", who, "has_static_data"), .Bool, true)
+        for x in move index_notes("rerun:static", who) { f.notes.push(move x) }
+        t.add(move f, slab.Column.of(.Bool, std.mem.take(mut k.still)))?
     }
+    let from_data: Vec<u8> = Vec.zeroed_u8(n * 8)
+    let to_data: Vec<u8> = Vec.zeroed_u8(n * 8)
+    let valid: Vec<u8> = Vec.zeroed_u8(n)
+    let mask: Vec<u8> = Vec.with_capacity<u8>((n + 7) / 8)
     for k in 0..clocks.len() {
-        let (from, to): (Cells, Cells) = (Cells.new(n), Cells.new(n))
-        for x in ranges[k] { if told[x.chunk.to_u64()].spans[x.clock.to_u64()] is .Some(v) { from.set(x.chunk.to_u64(), v.0.to_u64()); to.set(x.chunk.to_u64(), v.1.to_u64()) } }
-        t.spans(clocks[k], .None, move from, move to)?
+        for x in ranges[k] {
+            let idx: u64 = x.chunk.to_u64()
+            if told[idx].spans[x.clock.to_u64()] is .Some(v) {
+                std.bytes.store_u64_le(mut from_data.items, idx * 8, v.0.to_u64())
+                std.bytes.store_u64_le(mut to_data.items, idx * 8, v.1.to_u64())
+                valid[idx] = 1
+            }
+        }
+        t.spans(n, clocks[k], .None, from_data, to_data, valid, mut mask)
+        for x in ranges[k] {
+            let idx: u64 = x.chunk.to_u64()
+            std.bytes.store_u64_le(mut from_data.items, idx * 8, 0)
+            std.bytes.store_u64_le(mut to_data.items, idx * 8, 0)
+            valid[idx] = 0
+        }
     }
+    let rows: Vec<u8> = if pairs.is_empty() { [] } else { Vec.zeroed_u8(n * 8) }
     for p in pairs {
-        let who: slab.Field = knowns[p.known].f.clone()
-        let (from, to): (Cells, Cells) = (Cells.new(n), Cells.new(n))
-        let rows: Vec<u8> = Vec.zeroed_u8(n * 8)
+        let who: Option<slab.Field> = .Some(knowns[p.known].f.clone())
         for x in p.at {
-            let c: view Told = told[x.chunk.to_u64()]
+            let idx: u64 = x.chunk.to_u64()
+            let c: view Told = told[idx]
             let own: view Part = c.parts[x.part.to_u64()]
             let v: Option<(i64, i64)> = if own.spans.len() == 0 { c.spans[x.clock.to_u64()] } else { own.spans[x.clock.to_u64()] }
-            if v is .Some(y) { from.set(x.chunk.to_u64(), y.0.to_u64()); to.set(x.chunk.to_u64(), y.1.to_u64()) }
-            std.bytes.store_u64_le(mut rows.items, x.chunk.to_u64() * 8, own.rows)
+            if v is .Some(y) {
+                std.bytes.store_u64_le(mut from_data.items, idx * 8, y.0.to_u64())
+                std.bytes.store_u64_le(mut to_data.items, idx * 8, y.1.to_u64())
+                valid[idx] = 1
+            }
+            std.bytes.store_u64_le(mut rows.items, idx * 8, own.rows)
         }
-        t.spans(clocks[p.clock], .Some(who.clone()), move from, move to)?
-        let f: slab.Field = named(index_name(clocks[p.clock].name, .Some(who.clone()), "num_rows"), .U64, false)
-        f.notes = index_notes(clocks[p.clock].name, .Some(move who))
-        t.add(move f, slab.Column.of(.U64, move rows))?
+        t.spans(n, clocks[p.clock], who, from_data, to_data, valid, mut mask)
+        let f: slab.Field = named(index_name(clocks[p.clock].name, who, "num_rows"), .U64, false)
+        f.notes = index_notes(clocks[p.clock].name, who)
+        t.body.nodes.push(n); t.body.nodes.push(0); t.body.put([]); t.body.put(rows)
+        t.fields.push(move f)
+        for x in p.at {
+            let idx: u64 = x.chunk.to_u64()
+            std.bytes.store_u64_le(mut from_data.items, idx * 8, 0)
+            std.bytes.store_u64_le(mut to_data.items, idx * 8, 0)
+            valid[idx] = 0
+            std.bytes.store_u64_le(mut rows.items, idx * 8, 0)
+        }
     }
     let Table { fields, body } = move t
-    let raw: Vec<u8> = []
+    let raw: Vec<u8> = Vec.with_capacity<u8>(body.data.len() + 4096)
     put_schema(mut raw, fields, [])?
     put_values(mut raw, n, move body)
 

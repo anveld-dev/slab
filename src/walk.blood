@@ -10,7 +10,7 @@ pub fn Part.all_here(p: Part) needs { std.os.Libc, Mem } fails { std.os.Errno, D
     if !p.front.on() || !p.fd.on() { return }
     // The spare and the packs have check values of their own, which reading doesn't look at.
     if !p.intact_end() { fail Damaged { at: p.front.stop } }
-    for x in p.front.packs { if std.hash.crc32c(p.fd.fetch(x.at, x.len)?) != x.crc { fail Damaged { at: x.at } } }
+    if p.front.verify_packs(p.fd, [])? is .Some(at) { fail Damaged { at } }
 }
 
 /// What's in a block, going by its directory.
@@ -38,16 +38,28 @@ fn Part.what_stayed(p: Part, b: [u8], k: Block) -> Vec<ColumnInfo> fails { Damag
 
 /// Columns `a..b` of a block. Only their bytes are read.
 pub fn Part.columns(p: Part, k: Block, a: u64, b: u64, mut shelf: Shelf) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    // A small block isn't worth reading in parts.
-    let all: bool = k.end() - k.at <= GAP
+    // A small block, or reading every column of an uncut block, isn't worth reading in parts.
+    let full: bool = p.cut.len() == 0 && k.channel.to_u64() < p.o.schemas.len() && a == 0 && b == p.o.schemas[k.channel.to_u64()].fields.len()
+    let all: bool = full || k.end() - k.at <= GAP
+    if all && !p.fd.on() {
+        let len: u64 = k.end() - k.at
+        if k.at > p.data.len() || len > p.data.len() - k.at { fail Damaged { at: k.at } }
+        let slice: [u8] = p.data[k.at..k.at + len]
+        let cols: Vec<ColumnInfo> = p.listed_in(slice, k)?
+        let shop: Shop = Shop.new()
+        let out: Vec<Column> = Vec.with_capacity<Column>(if b > a { b - a } else { 0 })
+        for i in a..b { out.push(decode_column_with(slice, k.at, cols[i], mut shop) catch { Damaged { .. } => { fail Damaged { at: cols[i].from } } }) }
+        return out
+    }
     let have: u64 = if all { k.end() - k.at } else { HEADER + k.dir.to_u64() }
     let f: Vec<u8> = Vec.zeroed_u8(have)
+    if all && p.fd.far { p.ensure(k.at, k.end())? }
     p.read_into(mut shelf, mut f.view_of_mut(), k.at)?
     let cols: Vec<ColumnInfo> = p.listed_in(f, k)?
     // Where they are in the file, to say so if one is damaged.
     let at: Vec<u64> = []
-    for c in cols { at.push(c.from) }
     if !all {
+        for i in a..b { at.push(cols[i].from) }
         // Short runs are together, and so are big ones, both in the order of the columns.
         let runs: [(u64, u64); 2] = [(std.u64.MAX, 0), (std.u64.MAX, 0)]
         for i in a..b { cols[i].reach(mut runs) }
@@ -58,8 +70,12 @@ pub fn Part.columns(p: Part, k: Block, a: u64, b: u64, mut shelf: Shelf) -> Vec<
         p.read_into(mut shelf, mut f.slice_mut(have + small, have + small + big), runs[1].0)?
         for i in a..b { cols[i].moved((runs[0].0, k.at + have), (runs[1].0, k.at + have + small)) }
     }
-    let out: Vec<Column> = []
-    for i in a..b { out.push(decode_column(f, k.at, cols[i]) catch { Damaged { .. } => { fail Damaged { at: at[i] } } }) }
+    let shop: Shop = Shop.new()
+    let out: Vec<Column> = Vec.with_capacity<Column>(if b > a { b - a } else { 0 })
+    for i in a..b {
+        let orig: u64 = if !all { at[i - a] } else { cols[i].from }
+        out.push(decode_column_with(f, k.at, cols[i], mut shop) catch { Damaged { .. } => { fail Damaged { at: orig } } })
+    }
     out
 }
 

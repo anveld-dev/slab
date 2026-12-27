@@ -34,9 +34,12 @@ fn settle_order(parts: Vec<Part>, mut lanes: Vec<Lane>, kits: Kits, kin: Kin, al
         let ahead: Ahead = times_ahead(parts, lanes, kits, kin, all, left, now)?
         for x in move got_all(std.tasks.par_map_dynamic(now, 1) { s => order_or(parts, lanes, kits, kin, all, left, ahead, s) })? { done.push(move x) }
     }
-    for n in 0..some.len() {
-        for m in done[n].moved { left[m.0] = .Some(m.1.clone()) }
-        for i in some[n].lanes { for clock in done[n].doubted { add_doubt(mut notes, i, clock) }; if !notes.contains(i) { notes.insert(i, []) } }
+    let n: u64 = 0
+    for d in move done {
+        let Ordered { moved: dm, doubted: dd } = move d
+        for m in move dm { let (take, runs) = move m; left[take] = .Some(move runs) }
+        for i in some[n].lanes { for clock in dd { add_doubt(mut notes, i, clock) }; if !notes.contains(i) { notes.insert(i, []) } }
+        n += 1
     }
     // What nobody looked at is as it was.
     for i in rest { if notes.contains(i) { for clock in lanes[i].source(parts).in_doubt() { add_doubt(mut notes, i, clock) } } }
@@ -44,7 +47,7 @@ fn settle_order(parts: Vec<Part>, mut lanes: Vec<Lane>, kits: Kits, kin: Kin, al
         if !notes.contains(x.0) { for clock in lanes[x.0].source(parts).in_doubt() { add_doubt(mut notes, x.0, clock) } }
         add_doubt(mut notes, x.0, x.1)
     }
-    for e in notes.entries() { lanes[e.0].to.note_doubt(e.1) }
+    for e in move notes.into_entries() { let (lane, clocks) = move e; lanes[lane].to.note_doubt(clocks) }
 }
 
 fn add_name(mut to: Vec<str>, s: str) { if !to.contains(s) { to.push(s.clone()) } }
@@ -127,7 +130,9 @@ fn with_common_fields(lanes: Vec<Lane>, ranked: Vec<bool>) -> Vec<u64> {
             if first.lookup(key) is .Some(n) { all.join(n, i) } else { first.insert(move key, i) }
         }
     }
-    [all.root(i) for i in 0..lanes.len()]
+    let roots: Vec<u64> = Vec.with_capacity<u64>(lanes.len())
+    for i in 0..lanes.len() { roots.push(all.find(i)) }
+    roots
 }
 
 fn order_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, left: Vec<Option<Vec<(u64, u64)>>>, ahead: Ahead, s: Meeting) -> Tried<Ordered> needs { std.os.Libc, Mem } {
@@ -145,12 +150,18 @@ fn order_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<T
     } catch { std.os.Errno { code } => { return .Failed(code) }, Damaged { at } => { return .Bad(at) } }
     // Whatever was in doubt in a file still is, if anything of it is left.
     add_name(mut clocks, "")
+    let checked_lanes: Set<u64> = Set.new()
     for i in s.takes {
         if !parts[all[i].part].blurred { continue }
-        if now.lookup(i) is .Some(x) { if x.is_empty() { continue } }
-        for clock in clocks { if lanes[all[i].lane].source(parts).doubted(clock) { add_name(mut bad, clock) } }
+        if now.get_view(i) is .Some(x) { if x.is_empty() { continue } }
+        let lane: u64 = all[i].lane
+        if !checked_lanes.insert(lane) { continue }
+        let src: view Schema = lanes[lane].source(parts)
+        for clock in clocks { if !bad.contains(clock) && src.doubted(clock) { bad.push(clock.clone()) } }
     }
-    .Yes(Ordered { moved: [(i, now.lookup(i) ?? []) for i in s.takes if moved.contains(i)], doubted: move bad })
+    let moved_out: Vec<(u64, Vec<(u64, u64)>)> = []
+    for i in s.takes { if moved.contains(i) { moved_out.push((i, now.remove(i) ?? [])) } }
+    .Yes(Ordered { moved: move moved_out, doubted: move bad })
 }
 
 /// Every clock one of them has, with "" for those that have none.
@@ -208,28 +219,56 @@ fn Lane.span_of(l: Lane, parts: Vec<Part>, t: Take, clock: str) -> Option<(i64, 
     .Some((r.1.to_i64(), r.2.to_i64()))
 }
 
+fn is_kept_now(now: Map<u64, Vec<(u64, u64)>>, i: u64) -> bool {
+    if now.get_view(i) is .Some(v) { !v.is_empty() } else { true }
+}
+
 /// The moments at which rows of several files are kept and their IDs don't say which is last, in order.
 fn shared_moments(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, clock: str, some: Vec<(i64, i64, u64)>, now: Map<u64, Vec<(u64, u64)>>, moved: Set<u64>, ahead: Ahead) -> Vec<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let kept: Vec<(i64, i64, u64)> = [x for x in some if now.lookup(x.2) != .Some([])]
-    let found: Vec<(u64, Vec<i64>)> = []
+    let kept: Vec<(i64, i64, u64)> = [x for x in some if is_kept_now(now, x.2)]
+    let found: Vec<(u64, u64, Option<u64>)> = []
+    let extra: Vec<Vec<i64>> = []
+    let ends: Vec<(i64, i64, u64)> = []
     let near: Vec<Option<(i64, i64)>> = near_others(kin, all, kept)
     for n in 0..kept.len() {
         let .Some(w) = near[n] else { continue }
         let i: u64 = kept[n].2
         let c: u64 = lanes[all[i].lane].to.find_clock(clock) ?? 0
         // A row can have moved to a take, and then it's not among what was read before.
-        if !moved.contains(i) { if ahead.all.lookup((i, c)) is .Some(x) { found.push((i, move x)); continue } }
+        if !moved.contains(i) {
+            if ahead.all.get_view((i, c)) is .Some(x) {
+                if w.0 <= x.0.0 && w.1 >= x.0.1 {
+                    if !x.1.is_empty() {
+                        let e: (i64, i64) = (x.1[0], x.1[0])
+                        for t in x.1 { e = (std.num.min(e.0, t), std.num.max(e.1, t)) }
+                        ends.push((e.0, e.1, found.len()))
+                        found.push((i, c, .None))
+                    }
+                    continue
+                }
+            }
+        }
         let kit: Kit = kits.take()
-        for (_, x) in times_near(parts, lanes, all[i], now.lookup(i) ?? all[i].runs_in(parts), [(c, w)], mut kit)? { found.push((i, x.clone())) }
+        let whole: [(u64, u64); 1] = [(0, parts[all[i].part].o.blocks[all[i].block].rows.to_u64())]
+        let want_one: [(u64, (i64, i64)); 1] = [(c, w)]
+        let got_near: Vec<(u64, Vec<i64>)> = if now.get_view(i) is .Some(v) {
+            times_near(parts, lanes, all[i], v.view_of(), want_one[0..1], mut kit)?
+        } else if all[i].runs.is_empty() {
+            times_near(parts, lanes, all[i], whole[0..1], want_one[0..1], mut kit)?
+        } else {
+            times_near(parts, lanes, all[i], all[i].runs, want_one[0..1], mut kit)?
+        }
         kits.give(move kit)
-    }
-    // Now that repeats are gone, most files have nothing near those of another.
-    found.retain { x => !x.1.is_empty() }
-    let ends: Vec<(i64, i64, u64)> = []
-    for n in 0..found.len() {
-        let e: (i64, i64) = (found[n].1[0], found[n].1[0])
-        for t in found[n].1 { e = (std.num.min(e.0, t), std.num.max(e.1, t)) }
-        ends.push((e.0, e.1, n))
+        for pair in move got_near {
+            let (_, xs) = move pair
+            if xs.is_empty() { continue }
+            let e: (i64, i64) = (xs[0], xs[0])
+            for t in xs { e = (std.num.min(e.0, t), std.num.max(e.1, t)) }
+            let ei: u64 = extra.len()
+            extra.push(move xs)
+            ends.push((e.0, e.1, found.len()))
+            found.push((i, c, .Some(ei)))
+        }
     }
     ends.sort()
     let who: Vec<Take> = [all[x.0].clone() for x in found]
@@ -237,8 +276,14 @@ fn shared_moments(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all:
     let times: Vec<(i64, u64, u64)> = []
     for k in 0..ends.len() {
         let .Some(w) = close[k] else { continue }
-        let t: view Take = who[ends[k].2]
-        for x in found[ends[k].2].1 { if x <= w.0 || x >= w.1 { times.push((x, kin.holders[t.part], kin.books[t.lane])) } }
+        let fi: u64 = ends[k].2
+        let t: view Take = who[fi]
+        let (holder, book): (u64, u64) = (kin.holders[t.part], kin.books[t.lane])
+        if found[fi].2 is .Some(ei) {
+            for x in extra[ei] { if x <= w.0 || x >= w.1 { times.push((x, holder, book)) } }
+        } else if ahead.all.get_view((found[fi].0, found[fi].1)) is .Some(a) {
+            for x in a.1 { if x <= w.0 || x >= w.1 { times.push((x, holder, book)) } }
+        }
     }
     times.sort()
     let out: Vec<i64> = []
@@ -274,13 +319,17 @@ fn near_others(kin: Kin, all: Vec<Take>, some: Vec<(i64, i64, u64)>) -> Vec<Opti
 }
 
 /// Times that were read before they're needed, for some takes and a clock of each. Only those near another file's are here.
-struct Ahead { all: Map<(u64, u64), Vec<i64>> }
+struct Ahead { all: Map<(u64, u64), ((i64, i64), Vec<i64>)> }
+
+fn is_left_kept(left: Vec<Option<Vec<(u64, u64)>>>, i: u64) -> bool {
+    if left[i] is .Some(v) { !v.is_empty() } else { true }
+}
 
 /// Reads them for some meetings, going through each file once.
 fn times_ahead(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, left: Vec<Option<Vec<(u64, u64)>>>, some: Vec<Meeting>) -> Ahead needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
     let want: Map<u64, Vec<(u64, (i64, i64))>> = Map.new()
     for m in some { for clock in m.clocks(lanes) {
-        let spans: Vec<(i64, i64, u64)> = m.spans(parts, lanes, all, clock)
+        let spans: Vec<(i64, i64, u64)> = [x for x in m.spans(parts, lanes, all, clock) if is_left_kept(left, x.2)]
         let near: Vec<Option<(i64, i64)>> = near_others(kin, all, spans)
         for n in 0..spans.len() {
             let .Some(w) = near[n] else { continue }
@@ -290,43 +339,93 @@ fn times_ahead(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Ve
             want.insert(i, move mine)
         }
     } }
-    let takes: Vec<u64> = [e.0 for e in want.entries()]
+    let takes: Vec<u64> = want.keys_view().to_vec()
     let jobs: Vec<Vec<u64>> = neighbours(parts, [(all[i].part, all[i].block) for i in takes])
     let out: Ahead = Ahead { all: Map.new() }
     let got: Vec<Vec<Vec<(u64, Vec<i64>)>>> = got_all(std.tasks.par_map_dynamic(jobs, 1) { j => times_or(parts, lanes, kits, all, left, want, [takes[n] for n in j]) })?
     let k: u64 = 0
-    for x in move got { let n: u64 = 0; for y in move x { for (c, t) in move y { out.all.insert((takes[jobs[k][n]], c), move t) }; n += 1 }; k += 1 }
+    for x in move got {
+        let n: u64 = 0
+        for y in move x {
+            let take_i: u64 = takes[jobs[k][n]]
+            let wi: u64 = 0
+            for pair in move y {
+                let (c, t) = move pair
+                let w: (i64, i64) = if want.get_view(take_i) is .Some(ws) { ws[wi].1 } else { (std.i64.MAX, std.i64.MIN) }
+                out.all.insert((take_i, c), (w, move t))
+                wi += 1
+            }
+            n += 1
+        }
+        k += 1
+    }
     out
+}
+
+fn times_near_for(parts: Vec<Part>, lanes: Vec<Lane>, t: Take, left_i: Option<Vec<(u64, u64)>>, want_i: [(u64, (i64, i64))], mut kit: Kit) -> Vec<(u64, Vec<i64>)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if left_i is .Some(v) { return times_near(parts, lanes, t, v, want_i, mut kit)? }
+    if t.runs.is_empty() { let whole: [(u64, u64); 1] = [(0, parts[t.part].o.blocks[t.block].rows.to_u64())]; return times_near(parts, lanes, t, whole[0..1], want_i, mut kit)? }
+    times_near(parts, lanes, t, t.runs, want_i, mut kit)?
 }
 
 fn times_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, all: Vec<Take>, left: Vec<Option<Vec<(u64, u64)>>>, want: Map<u64, Vec<(u64, (i64, i64))>>, some: Vec<u64>) -> Tried<Vec<Vec<(u64, Vec<i64>)>>> needs { std.os.Libc, Mem } {
     let kit: Kit = kits.take()
     let out: Vec<Vec<(u64, Vec<i64>)>> = []
-    try { for i in some { out.push(times_near(parts, lanes, all[i], left[i].clone() ?? all[i].runs_in(parts), want.lookup(i) ?? [], mut kit)?) } } catch { std.os.Errno { code } => { return .Failed(code) }, Damaged { at } => { return .Bad(at) } }
+    try {
+        for i in some {
+            if want.get_view(i) is .Some(w) { out.push(times_near_for(parts, lanes, all[i], left[i], w.view_of(), mut kit)?) }
+            else { out.push([]) }
+        }
+    } catch { std.os.Errno { code } => { kits.give(move kit); return .Failed(code) }, Damaged { at } => { kits.give(move kit); return .Bad(at) } }
     kits.give(move kit)
     .Yes(move out)
 }
 
+fn push_unique_times(kit: Kit, got: Loaded, k: u64, from_row: u64, to_row: u64, mut mine: Vec<i64>) {
+    for row in from_row..to_row {
+        let at: i64 = kit.bit_u64(got, k, row).to_i64()
+        if mine.is_empty() || mine[mine.len() - 1] != at { mine.push(at) }
+    }
+}
+
 /// The times of some rows of a take on clocks of the copy, each up to one time and from another on. Rows without a clock are
 /// all at one moment.
-fn times_near(parts: Vec<Part>, lanes: Vec<Lane>, t: Take, rows: Vec<(u64, u64)>, want: Vec<(u64, (i64, i64))>, mut kit: Kit) -> Vec<(u64, Vec<i64>)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    if rows.is_empty() { return [(c, []) for (c, _) in want] }
+fn times_near(parts: Vec<Part>, lanes: Vec<Lane>, t: Take, rows: [(u64, u64)], want: [(u64, (i64, i64))], mut kit: Kit) -> Vec<(u64, Vec<i64>)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if rows.len == 0 { return [(c, []) for (c, _) in want] }
     let l: view Lane = lanes[t.lane]
     if l.to.clocks == 0 { return [(c, [0]) for (c, _) in want] }
     let p: view Part = parts[t.part]
-    let g: Page = p.page(p.o.blocks[t.block], false, mut kit)?
+    let blk: Block = p.o.blocks[t.block]
+    let n_rows: u64 = blk.rows.to_u64()
+    let g: Page = p.page(blk, false, mut kit)?
     let columns: Vec<u64> = [if l.fields.is_empty() { c } else { l.fields[c] } for (c, _) in want]
     let got: Loaded = p.pull(mut g, columns, [], false, mut kit)?
     let out: Vec<(u64, Vec<i64>)> = []
-    for k in 0..want.len() {
+    for k in 0..want.len {
         let (c, (upto, from)) = want[k]
-        let all: Column = got.rows_of(kit, got.tops[k], 0, p.o.blocks[t.block].rows.to_u64())
+        let bit: Bit = got.bits[got.tops[k]]
+        let has_nulls: bool = bit.valid.from > 0
         let mine: Vec<i64> = []
-        for r in rows { for row in r.0..r.1 {
-            if all.is_null(row) { continue }
-            let at: i64 = all.bits(row).to_i64()
-            if (at <= upto || at >= from) && (mine.is_empty() || mine[mine.len() - 1] != at) { mine.push(at) }
-        } }
+        if kit.sorted(g, columns[k]) && !has_nulls {
+            let cut_lo: u64 = if upto == std.i64.MAX { n_rows } else { kit.lower_bit(got, k, upto + 1) }
+            let cut_hi: u64 = if from == std.i64.MIN { 0 } else { kit.lower_bit(got, k, from) }
+            for r in rows {
+                if cut_lo >= cut_hi {
+                    push_unique_times(kit, got, k, r.0, r.1, mut mine)
+                } else {
+                    let lo_end: u64 = std.num.min(r.1, cut_lo)
+                    if r.0 < lo_end { push_unique_times(kit, got, k, r.0, lo_end, mut mine) }
+                    let hi_start: u64 = std.num.max(r.0, cut_hi)
+                    if hi_start < r.1 { push_unique_times(kit, got, k, hi_start, r.1, mut mine) }
+                }
+            }
+        } else {
+            for r in rows { for row in r.0..r.1 {
+                if has_nulls && kit.at(bit.valid)[row] == 0 { continue }
+                let at: i64 = kit.bit_u64(got, k, row).to_i64()
+                if (at <= upto || at >= from) && (mine.is_empty() || mine[mine.len() - 1] != at) { mine.push(at) }
+            } }
+        }
         out.push((c, move mine))
     }
     kit.free(got)
@@ -337,25 +436,62 @@ fn times_near(parts: Vec<Part>, lanes: Vec<Lane>, t: Take, rows: Vec<(u64, u64)>
 /// The rows of a take, or just those at some `moments`. With `kept` it leaves out repeats.
 fn hands_of(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, clock: str, i: u64, now: Map<u64, Vec<(u64, u64)>>, kept: bool, moments: Vec<i64>, mut out: Vec<Hand>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let t: view Take = all[i]
+    let whole: [(u64, u64); 1] = [(0, parts[t.part].o.blocks[t.block].rows.to_u64())]
+    let orig: [(u64, u64)] = if t.runs.is_empty() { whole[0..1] } else { t.runs.view_of() }
+    if now.get_view(i) is .Some(v) {
+        if kept { hands_in(parts, lanes, kits, kin, all, clock, i, v.view_of(), v.view_of(), moments, mut out)? }
+        else { hands_in(parts, lanes, kits, kin, all, clock, i, v.view_of(), orig, moments, mut out)? }
+    } else {
+        hands_in(parts, lanes, kits, kin, all, clock, i, orig, orig, moments, mut out)?
+    }
+}
+
+fn hands_in(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, clock: str, i: u64, stays: [(u64, u64)], scan: [(u64, u64)], moments: Vec<i64>, mut out: Vec<Hand>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: view Take = all[i]
     let p: view Part = parts[t.part]
     let c: Option<u64> = lanes[t.lane].column_of(clock)
     if c.is_none() && clock != "" { return }
     let s: view Schema = lanes[t.lane].source(parts)
     let marked: bool = t.before || (p.blurred && s.note(MAYBE).is_some()) || s.note(BEFORE).is_some()
-    let stays: Vec<(u64, u64)> = now.lookup(i) ?? t.runs_in(parts)
+    let blk: Block = p.o.blocks[t.block]
+    let (kind, holder, book): (u64, u64, u64) = (kin.kinds[t.lane], kin.holders[t.part], kin.books[t.lane])
+    let .Some(col) = c else {
+        if !moments.is_empty() && !is_in(moments, 0) { return }
+        let k: u64 = 0
+        for r in scan { for row in r.0..r.1 {
+            while k < stays.len && stays[k].1 <= row { k += 1 }
+            out.push(Hand { take: i, kind, holder, book, marked, row, at: 0, kept: k < stays.len && stays[k].0 <= row })
+        } }
+        return
+    }
     let kit: Kit = kits.take()
-    let g: Page = p.page(p.o.blocks[t.block], false, mut kit)?
-    let want: Vec<u64> = if c is .Some(x) { [x] } else { [] }
-    let got: Loaded = p.pull(mut g, want, [], false, mut kit)?
-    let times: Vec<Column> = if c.is_some() { [got.rows_of(kit, 0, 0, p.o.blocks[t.block].rows.to_u64())] } else { [] }
+    let g: Page = p.page(blk, false, mut kit)?
+    let got: Loaded = p.pull(mut g, [col], [], false, mut kit)?
+    let bit: Bit = got.bits[got.tops[0]]
+    let has_nulls: bool = bit.valid.from > 0
     let k: u64 = 0
-    for r in (if kept { stays.clone() } else { t.runs_in(parts) }) {
-        for row in r.0..r.1 {
-            let at: i64 = 0
-            if !times.is_empty() { if times[0].is_null(row) { continue }; at = times[0].bits(row).to_i64() }
-            if !moments.is_empty() && !is_in(moments, at) { continue }
-            while k < stays.len() && stays[k].1 <= row { k += 1 }
-            out.push(Hand { take: i, kind: kin.kinds[t.lane], holder: kin.holders[t.part], book: kin.books[t.lane], marked, row, at, kept: k < stays.len() && stays[k].0 <= row })
+    if !moments.is_empty() && kit.sorted(g, col) && !has_nulls {
+        let mi: u64 = 0
+        for r in scan {
+            let row: u64 = r.0
+            while row < r.1 && mi < moments.len() {
+                let at: i64 = kit.bit_u64(got, 0, row).to_i64()
+                if at < moments[mi] { row = kit.lower_bit(got, 0, moments[mi]); continue }
+                if at > moments[mi] { mi = first_from(moments, at); continue }
+                while k < stays.len && stays[k].1 <= row { k += 1 }
+                out.push(Hand { take: i, kind, holder, book, marked, row, at, kept: k < stays.len && stays[k].0 <= row })
+                row += 1
+            }
+        }
+    } else {
+        for r in scan {
+            for row in r.0..r.1 {
+                if has_nulls && kit.at(bit.valid)[row] == 0 { continue }
+                let at: i64 = kit.bit_u64(got, 0, row).to_i64()
+                if !moments.is_empty() && !is_in(moments, at) { continue }
+                while k < stays.len && stays[k].1 <= row { k += 1 }
+                out.push(Hand { take: i, kind, holder, book, marked, row, at, kept: k < stays.len && stays[k].0 <= row })
+            }
         }
     }
     kit.free(got)
@@ -380,10 +516,10 @@ fn Meeting.take_whole(s: Meeting, parts: Vec<Part>, lanes: Vec<Lane>, kin: Kin, 
     let sole: Map<(i64, u64), u64> = Map.new()
     for h in hands { if h.kept { sole.insert((h.at, h.kind), if (sole.lookup((h.at, h.kind)) ?? h.holder) == h.holder { h.holder } else { ANYONE }) } }
     let only: Map<i64, u64> = Map.new()
-    for e in sole.entries() { if e.1 != ANYONE { only.insert(e.0.0, if (only.lookup(e.0.0) ?? e.1) == e.1 { e.1 } else { ANYONE }) } }
+    for e in move sole.into_entries() { if e.1 != ANYONE { only.insert(e.0.0, if (only.lookup(e.0.0) ?? e.1) == e.1 { e.1 } else { ANYONE }) } }
     let best: Map<i64, u64> = Map.new()
     if may_move {
-        for e in mine.entries() {
+        for e in move mine.into_entries() {
             let ((at, who), n) = (e.0, e.1)
             if kept.lookup(at) != .Some(n) || unsure.contains(who) || (only.lookup(at) ?? who) != who { continue }
             if best.lookup(at) is .Some(was) { if kin.seats[was] < kin.seats[who] { continue } }
@@ -395,11 +531,13 @@ fn Meeting.take_whole(s: Meeting, parts: Vec<Part>, lanes: Vec<Lane>, kin: Kin, 
         let .Some(who) = best.lookup(h.at) else { continue }
         if h.kept != (h.holder == who && !h.marked) { let x: Vec<u64> = changed.remove(h.take) ?? []; x.push(h.row); changed.insert(h.take, move x) }
     }
-    for e in changed.entries() {
-        now.insert(e.0, flipped(now.lookup(e.0) ?? all[e.0].runs_in(parts), e.1))
-        let _ = moved.insert(e.0)
+    for e in move changed.into_entries() {
+        let (take, rows) = move e
+        let cur: Vec<(u64, u64)> = now.remove(take) ?? all[take].runs_in(parts)
+        now.insert(take, flipped(cur, rows))
+        let _ = moved.insert(take)
     }
-    let open: Vec<i64> = [e.0 for e in kept.entries() if !best.contains(e.0)]
+    let open: Vec<i64> = [k for k in kept.keys_view() if !best.contains(k)]
     open.sort()
     open
 }
@@ -440,7 +578,7 @@ fn Part.words(p: Part, block: u64, runs: Vec<(u64, u64)>, mut kit: Kit) -> Vec<u
         let cols: Vec<Column> = [got.rows_of(kit, c, r.0, r.1) for c in got.tops]
         for row in 0..r.1 - r.0 {
             b.clear()
-            for c in 0..cols.len() { if !cols[c].is_null(row) { b.push_bytes(std.bytes.of_str(s.fields[which[c]].name)); b.push(0); cols[c].spell_listed(row, mut b) } }
+            for c in 0..cols.len() { if !cols[c].is_null(row) { let nb: [u8] = s.fields[which[c]].name; b.push_bytes(nb); b.push(0); cols[c].spell_listed(row, mut b) } }
             out.push(sum(b))
         }
     }
@@ -496,11 +634,12 @@ fn along_of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, left: Vec<Option
     let known: Map<(u64, str), u64> = Map.new()
     // For each channel, which path it's of if that's below one that's cleared.
     let of: Vec<Option<u64>> = []
+    let top_list: [(u64, str)] = tops.items_view()
     for l in lanes {
-        let key: (u64, str) = (l.to.recording.to_u64(), l.to.path.clone())
         if !l.is_ranked(parts) { of.push(.None); continue }
+        let key: (u64, str) = (l.to.recording.to_u64(), l.to.path.clone())
         if known.lookup(key) is .Some(n) { of.push(if n == std.u64.MAX { .None } else { .Some(n) }); continue }
-        if !tops.items().any({ x => x.0 == key.0 && x.1 != key.1 && under(key.1, x.1) }) { known.insert(move key, std.u64.MAX); of.push(.None); continue }
+        if !top_list.any({ x => x.0 == key.0 && x.1 != key.1 && under(key.1, x.1) }) { known.insert(move key, std.u64.MAX); of.push(.None); continue }
         of.push(.Some(out.paths.len()))
         known.insert(key.clone(), out.paths.len())
         out.paths.push(move key)
@@ -587,8 +726,8 @@ fn doubt_carried(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, clock
     }
     // What's left of some takes: rows that surely belong there, and others.
     let split: Map<u64, (Vec<(u64, u64)>, Vec<(u64, u64)>)> = Map.new()
-    for e in by.entries() {
-        let mine: Vec<u64> = e.1.clone()
+    for e in move by.into_entries() {
+        let (_, mine) = move e
         let who: u64 = kin.holders[all[mine[0]].part]
         if !mine.any({ i => kin.holders[all[i].part] != who }) { continue }
         let rows: Vec<Carried> = []
@@ -614,9 +753,23 @@ fn doubt_carried(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, clock
     let out: Vec<Take> = []
     let i: u64 = 0
     for t in move all {
-        if split.lookup(i) is .Some(x) {
-            if !x.0.is_empty() { out.push(Take { runs: x.0.clone(), ..t.clone() }) }
-            if !x.1.is_empty() { out.push(Take { runs: x.1.clone(), maybe: true, ..t.clone() }) }
+        if split.remove(i) is .Some(x) {
+            let (a, b) = move x
+            if !a.is_empty() && !b.is_empty() {
+                let t2: Take = t.clone()
+                t.runs = move a
+                out.push(move t)
+                t2.runs = move b
+                t2.maybe = true
+                out.push(move t2)
+            } else if !a.is_empty() {
+                t.runs = move a
+                out.push(move t)
+            } else if !b.is_empty() {
+                t.runs = move b
+                t.maybe = true
+                out.push(move t)
+            }
         } else { out.push(move t) }
         i += 1
     }

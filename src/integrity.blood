@@ -53,25 +53,43 @@ pub fn Part.unbroken(p: Part, mut at: u64, mut seq: u64) -> bool needs { std.os.
 /// Lists only blocks that are still what they were, whatever the index says. An index part also has the blocks before
 /// it that were damaged since, so with it the list would depend on whether it was there yet.
 pub fn Part.list_by_blocks(mut p: Part) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
-    let o: Opened = if p.sealed { p.o.clone() } else {
+    if p.sealed {
+        let kept: Vec<Block> = Vec.with_capacity<Block>(p.o.blocks.len())
+        if p.fd.on() {
+            let shelf: Shelf = Shelf.new()
+            let buf: Vec<u8> = []
+            for k in p.o.blocks {
+                let n: u64 = HEADER + k.dir.to_u64()
+                p.ensure(k.at, k.at + n)?
+                if buf.len() < n { buf.resize_u8(n, 0) }
+                p.front.read(p.fd, mut shelf, mut buf.slice_mut(0, n), k.at)?
+                if p.o.index_is_right(buf[0..n], k) { kept.push(k) }
+            }
+        } else {
+            for k in p.o.blocks {
+                let n: u64 = HEADER + k.dir.to_u64()
+                if k.at > p.data.len() || n > p.data.len() - k.at { fail Damaged { at: k.at } }
+                if p.o.index_is_right(p.data[k.at..k.at + n], k) { kept.push(k) }
+            }
+        }
+        // Claims are settled again below, by what's left.
+        p.o.recordings = std.mem.take(mut p.told)
+        p.o.lost_blocks += p.o.blocks.len() - kept.len()
+        p.o.blocks = move kept
+    } else {
         let x: Opening = Opening.over_all(p.long, p.o.id, p.o.good_header)
         p.walk_blocks(mut x)?
-        Opening.done(move x)
+        let o: Opened = Opening.done(move x)
+        o.clean = p.o.clean
+        p.o = move o
     }
-    if p.sealed {
-        // Claims are settled again below, by what's left.
-        o.recordings = p.told.clone()
-        o.blocks = [k for k in p.o.blocks if p.o.index_is_right(p.bytes(k.at, k.head())?, k)]
-        o.lost_blocks += p.o.blocks.len() - o.blocks.len()
-    }
-    o.clean = p.o.clean
-    let (told, by_channel, clears) = o.prepare_index(.None)
+    let (told, by_channel, clears) = p.o.prepare_index(.None)
     p.told = move told
     p.by_channel = move by_channel
     p.clears = clears
-    p.blurred = o.blurred()
+    p.blurred = p.o.blurred()
     p.known_lost = 0
-    p.o = move o
+    p.reindex_paths()
 }
 
 /// Verifies the identity of the opened source, even if the name is briefly

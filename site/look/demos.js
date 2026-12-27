@@ -77,10 +77,10 @@ function pack(box, columns) {
 const [WRONG, GONE, CAUGHT, FINE] = [0, 1, 2, 3], HOW = [[RED, 1], [RED, 1], [MID, .72], [DIM, .36]]
 function differ(a, b) { if (typeof a === 'number' && typeof b !== 'number') return [`−${+a.toPrecision(4)}`.replace('−-', '−').replace(/^−(?=\d)/, a < 0 ? '−' : ''), b === '[]' ? 'nothing' : 'a list of numbers']; if (typeof a !== 'number' || typeof b !== 'number') return [String(a), String(b)]; for (let p = 4; p <= 12; p++) { const x = +a.toPrecision(p), y = +b.toPrecision(p); if (x !== y) return [x, y].map(v => { const s = Math.abs(v) >= 1e7 || v && Math.abs(v) < 1e-4 ? v.toExponential(2) : String(v); return s.replace('-', '−') }) } return [String(+a.toPrecision(6)).replace('-', '−'), 'a tiny bit different'] }
 function flip(box, flips) {
-  const COLS = 50, all = {}, wipe = {}; let shown = false
+  const COLS = 50, ROWS = Math.ceil(Math.max(flips.rrd.rows.length, flips.slab.rows.length) / COLS), all = {}, wipe = {}; let shown = false
   const tell = (head, text) => $('.picked', box).replaceChildren(...words(head, text))
   for (const f of $$('figure', box)) {
-    const who = f.dataset.who, { rows, said } = flips[who], c = $(':scope > canvas', f), F = new Field(c, COLS, 40), color = new Uint8Array(F.n), big = new Float32Array(F.n).fill(1), order = new Float32Array(F.n); let on = -1
+    const who = f.dataset.who, { rows, said } = flips[who], c = $(':scope > canvas', f), F = new Field(c, COLS, ROWS), color = new Uint8Array(F.n), big = new Float32Array(F.n).fill(1), order = new Float32Array(F.n); let on = -1
     rows.forEach((r, i) => { [color[i], big[i]] = HOW[r[1]]; order[i] = i / rows.length * .9 }); $('.size', f).textContent = `${count(rows.length)} tests`
     F.to(new Uint8Array(F.n).map((_, i) => i < rows.length ? FAINT : 0), new Float32Array(F.n).fill(.72), 0)
     F.mark = () => { if (on >= 0) { const x = on % COLS * F.cell, y = (on / COLS | 0) * F.cell, w = F.cell - F.hole; F.ctx.strokeStyle = PAL[PALE]; F.ctx.lineWidth = Math.max(1, F.hole); F.ctx.strokeRect(x - .5, y - .5, w + 1, w + 1) } }

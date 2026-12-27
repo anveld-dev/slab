@@ -72,7 +72,7 @@ struct Brick { part: u64, block: u64, chan: u64, twin: u64 }
 struct Sum { a: u64, b: u64, n: u64 }
 
 /// Both sides next to each other. Files before number `split` are the first side.
-struct Sheet { split: u64, recs: Vec<Recording>, topics: Vec<Topic>, chans: Vec<Chan>, bricks: Vec<Brick>, facts: Vec<Saying> }
+struct Sheet { split: u64, recs: Vec<Recording>, topics: Vec<Topic>, chans: Vec<Chan>, bricks: Vec<Brick>, facts: Vec<Saying>, fact_at: Map<(u64, str, str), u64>, rises: Vec<Vec<bool>> }
 
 /// Something said about a recording, a path or a field, by each side.
 struct Saying { who: str, what: str, topic: u64, said: Vec<Vec<str>> }
@@ -84,7 +84,7 @@ priv const BLANK: u64 = 0x3D81_F6A2_0C95_7EB3
 priv const ALWAYS: u64 = 0x61C2_84E9_57F0_3AAD
 priv const ROW: u64 = 0xB7E1_5162_8AED_2A6B
 /// About how much unpacked data is looked at at once.
-priv const A_ROUND: u64 = 100_663_296
+priv const A_ROUND: u64 = 536_870_912
 /// How many values are lined up at once, by each thread.
 priv const LINED_UP: u64 = 262_144
 priv const KEEP: u64 = 200
@@ -113,11 +113,10 @@ fn Kind.nan(k: Kind) -> u64 { match k { .F64 => 0x7FF8_0000_0000_0000, .F32 => 0
 
 /// Whether there's a NaN among some numbers.
 fn any_nan(d: [u8], w: u64) -> bool {
-    let n: u64 = 0
-    if w == 8 { for i in 0..d.len / 8 { if u64_at(d, i) & 0x7FFF_FFFF_FFFF_FFFF > 0x7FF0_0000_0000_0000 { n += 1 } } }
-    else if w == 4 { for i in 0..d.len / 4 { if u32_at(d, i) & 0x7FFF_FFFF > 0x7F80_0000 { n += 1 } } }
-    else { for i in 0..d.len / 2 { if is_nan(bits_at(d, i, 2), 2) { n += 1 } } }
-    n > 0
+    if w == 8 { for i in 0..d.len / 8 { if u64_at(d, i) & 0x7FFF_FFFF_FFFF_FFFF > 0x7FF0_0000_0000_0000 { return true } } }
+    else if w == 4 { for i in 0..d.len / 4 { if u32_at(d, i) & 0x7FFF_FFFF > 0x7F80_0000 { return true } } }
+    else { for i in 0..d.len / 2 { if is_nan(bits_at(d, i, 2), 2) { return true } } }
+    false
 }
 
 fn fill_up(mut out: Vec<u64>, n: u64, v: u64) { for _ in 0..n { out.push(v) } }
@@ -166,7 +165,31 @@ fn Kit.words(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<u64>) {
     (if r == 0 { 0 } else { u32_at(e, r - 1).to_u64() }, u32_at(e, r).to_u64())
 }
 
-/// The same for lists and vectors. Plain numbers are hashed where they are, all at once.
+/// Hashes contiguous scalar bytes row-by-row, normalizing any NaNs without copying NaN-free rows.
+@overflow(wrap)
+fn hash_flat_rows(kit: Kit, x: Bit, d: [u8], from: u64, scale: u64, w: u64, nan: u64, a: u64, b: u64, mut out: Vec<u64>) {
+    let step: u64 = scale * w
+    if nan == 0 {
+        for r in a..b { let (p, q) = kit.ends_of(x, r); out.push(word_of(d[(p - from) * step..(q - from) * step])) }
+        return
+    }
+    let mine: Vec<u8> = []
+    for r in a..b {
+        let (p, q) = kit.ends_of(x, r)
+        let row: [u8] = d[(p - from) * step..(q - from) * step]
+        if !any_nan(row, w) { out.push(word_of(row)) }
+        else {
+            mine.clear()
+            let m: u64 = (q - p) * scale
+            if w == 8 { for j in 0..m { let v: u64 = u64_at(row, j); mine.push_u64_le(if is_nan(v, 8) { nan } else { v }) } }
+            else if w == 4 { for j in 0..m { let v: u64 = u32_at(row, j).to_u64(); mine.push_u32_le((if is_nan(v, 4) { nan } else { v }).to_u32()) } }
+            else { for j in 0..m { let v: u64 = bits_at(row, j, 2); mine.push_u16_le((if is_nan(v, 2) { nan } else { v }).to_u16()) } }
+            out.push(word_of(mine))
+        }
+    }
+}
+
+/// The same for lists and vectors. Plain numbers (and fixed vectors of them) are hashed where they are.
 @overflow(wrap)
 fn Kit.words_in_lists(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<u64>) {
     let x: Bit = l.bits[i]
@@ -175,9 +198,39 @@ fn Kit.words_in_lists(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<
     let (from, to) = (kit.ends_of(x, a).0, kit.ends_of(x, b - 1).1)
     if from == to { fill_up(mut out, b - a, BLANK); return }
     if w > 0 && kid.repr == REPR_PLAIN && kid.valid.from == 0 {
-        let d: [u8] = kit.slice(kid, from * w, to * w)
-        if kid.kind.nan() == 0 || !any_nan(d, w) {
-            for r in a..b { let (p, q) = kit.ends_of(x, r); out.push(word_of(d[(p - from) * w..(q - from) * w])) }
+        hash_flat_rows(kit, x, kit.slice(kid, from * w, to * w), from, 1, w, kid.kind.nan(), a, b, mut out)
+        return
+    }
+    if kid.kind is .Fixed {
+        let grand: Bit = l.bits[i + 2]
+        let gw: u64 = grand.kind.width()
+        if gw > 0 {
+            let n: u64 = kid.size.to_u64()
+            if kid.valid.from == 0 && grand.valid.from == 0 && grand.repr == REPR_PLAIN {
+                hash_flat_rows(kit, x, kit.slice(grand, from * n * gw, to * n * gw), from, n, gw, grand.kind.nan(), a, b, mut out)
+                return
+            }
+            let some: Vec<u64> = []
+            kit.words(l, i + 2, from * n, to * n, mut some)
+            let (kv, gv) = (kit.at(kid.valid), kit.at(grand.valid))
+            let (mine, items): (Vec<u8>, Vec<u64>) = ([], [])
+            for r in a..b {
+                let (p, q) = kit.ends_of(x, r)
+                if p == q { out.push(BLANK); continue }
+                let flat: bool = true
+                if kv.len > 0 { for j in p..q { if kv[j] == 0 { flat = false; break } } }
+                if flat && gv.len > 0 { for j in p * n..q * n { if gv[j] == 0 { flat = false; break } } }
+                if flat {
+                    mine.clear()
+                    for j in p * n..q * n { push_low(mut mine, some[j - from * n], gw) }
+                    out.push(word_of(mine))
+                } else {
+                    kit.words(l, i + 1, p, q, mut items)
+                    let h: u64 = knead(NOTHING, q - p)
+                    for wv in items { h = knead(h, wv) }
+                    out.push(h)
+                }
+            }
             return
         }
     }
@@ -189,7 +242,7 @@ fn Kit.words_in_lists(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<
         let (p, q) = kit.ends_of(x, r)
         // A list has to come to the same whichever way it was done.
         let flat: bool = w > 0
-        if flat && v.len > 0 { for j in p..q { if v[j] == 0 { flat = false } } }
+        if flat && v.len > 0 { for j in p..q { if v[j] == 0 { flat = false; break } } }
         if p == q { out.push(BLANK) }
         else if flat { mine.clear(); for j in p..q { push_low(mut mine, some[j - from], w) }; out.push(word_of(mine)) }
         else { let h: u64 = knead(NOTHING, q - p); for j in p..q { h = knead(h, some[j - from]) }; out.push(h) }
@@ -211,7 +264,13 @@ fn Field.sort_of(f: Field) -> str {
 }
 
 fn Sheet.tell(mut s: Sheet, who: str, what: str, topic: u64, side: u64, said: str) {
-    for f in mut s.facts { if f.topic == topic && f.who == who && f.what == what { if !f.said[side].contains(said) { f.said[side].push(said.clone()) }; return } }
+    let key: (u64, str, str) = (topic, who.clone(), what.clone())
+    if s.fact_at.lookup(key) is .Some(i) {
+        if !s.facts[i].said[side].contains(said) { s.facts[i].said[side].push(said.clone()) }
+        return
+    }
+    let i: u64 = s.facts.len()
+    s.fact_at.insert(move key, i)
     let f: Saying = Saying { who: who.clone(), what: what.clone(), topic, said: [[], []] }
     f.said[side].push(said.clone())
     s.facts.push(move f)
@@ -236,11 +295,15 @@ fn Trait.saw(mut x: Trait, side: u64, f: Field) {
     if !hollow(f) && !x.kinds[side].contains(sort) { x.kinds[side].push(move sort) }
 }
 
-/// Whether a column has anything in it, in any of these blocks.
-fn said_in(o: Opened, blocks: Vec<u64>, col: u64) -> bool { for b in blocks { if !o.all_null(o.blocks[b], col) { return true } }; false }
-
 /// Which columns of a block have nothing in them, going by the index.
-fn Opened.nulls_in(o: Opened, k: Block, mut all: Vec<bool>) { let i: u64 = 0; for x in o.briefs(k) { if o.ranges[x.0] & 64 == 0 { all[i] = false }; i += 1 } }
+fn Opened.nulls_in(o: Opened, k: Block, mut all: Vec<bool>) {
+    let at: u64 = k.ranges
+    for i in 0..o.schemas[k.channel.to_u64()].fields.len() {
+        let (next, all_null, _, _, _) = o.range_step(at, i == 0 && !k.still)
+        if !all_null { all[i] = false }
+        at = next
+    }
+}
 
 /// Finds which of the first side's recordings is which of the second's. Gives the number of each file's.
 fn pair_up(parts: Vec<Part>, split: u64, terms: Terms, mut s: Sheet, mut v: Verdict) -> Vec<Vec<u64>> {
@@ -286,16 +349,20 @@ fn letter(side: u64) -> str { if side == 0 { "A" } else { "B" } }
 
 /// Puts the channels of both sides together by path, and settles what can be from the indexes alone.
 fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet {
-    let s: Sheet = Sheet { split, recs: [], topics: [], chans: [], bricks: [], facts: [] }
+    let s: Sheet = Sheet { split, recs: [], topics: [], chans: [], bricks: [], facts: [], fact_at: Map.new(), rises: [] }
     let of: Vec<Vec<u64>> = pair_up(parts, split, terms, mut s, mut v)
     let known: Map<str, u64> = Map.new()
     let shapes: Map<str, u64> = Map.new()
     let chan_of: Vec<Vec<u64>> = []
+    let topic_of: Vec<Vec<u64>> = []
+    let empties: Vec<Vec<Vec<bool>>> = []
     // First what there is, then what to do with it.
     for p in 0..parts.len() {
         let o: view Opened = parts[p].o
         let side: u64 = s.side(p)
         chan_of.push(Vec.filled(o.schemas.len(), NONE))
+        topic_of.push(Vec.filled(o.schemas.len(), NONE))
+        empties.push([[] for _ in o.schemas])
         for c in 0..o.schemas.len() {
             let x: view Schema = o.schemas[c]
             let blocks: view Vec<u64> = parts[p].by_channel[c]
@@ -310,6 +377,7 @@ fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet
             let key: str = "$rec|${x.role}|$path"
             let t: u64 = known.lookup(key) ?? s.topics.len()
             if t == s.topics.len() { known.insert(move key, t); s.topics.push(Topic { of: rec, path: move path, role: x.role, lump: true, once: x.role == DEFINITIONS, moved: [], clocks: [], fields: [], bricks: [[], []], rows: [0, 0], sums: [] }) }
+            topic_of[p][c] = t
             if x.role == READINGS && x.message.is_none() { s.topics[t].lump = false }
             let who: str = s.name_of(t)
             let empty: Vec<bool> = Vec.filled(x.fields.len(), true)
@@ -329,6 +397,7 @@ fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet
                 s.topics[t].fields[q].saw(side, f)
                 for n in terms.no_fields { if n.1 == f.name && (n.0 == "" || n.0 == x.path) { s.topics[t].fields[q].skip = true } }
             }
+            empties[p][c] = move empty
             if x.message is .Some(m) {
                 s.tell(who, "kind of message", t, side, "${m.encoding}, definition ${m.definition}")
                 s.tell(who, "rules its messages were unpacked by", t, side, "${m.rules}")
@@ -342,13 +411,9 @@ fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet
         let o: view Opened = parts[p].o
         let side: u64 = s.side(p)
         for c in 0..o.schemas.len() {
+            let t: u64 = topic_of[p][c]
+            if t == NONE || !s.topics[t].on_both() { continue }
             let x: view Schema = o.schemas[c]
-            let blocks: view Vec<u64> = parts[p].by_channel[c]
-            if blocks.len() == 0 { continue }
-            let rec: u64 = if x.role == DEFINITIONS { 0 } else { of[p][x.recording.to_u64()] }
-            let t: u64 = known.lookup("$rec|${x.role}|${if x.role == DEFINITIONS { "" } else { x.path }}") ?? NONE
-            if t == NONE || rec == NONE { continue }
-            if !s.topics[t].on_both() { continue }
             let shape: str = "$t ${x.ids}"
             let h: Chan = Chan { topic: t, clocks: [], cols: [], ids: if x.ids { .Some(x.clocks.to_u64()) } else { .None }, shape: 0 }
             for i in 0..x.clocks.to_u64() { let q: u64 = trait_of(mut s.topics[t].clocks, x.fields[i].name); h.clocks.push(Taken { col: i, slot: q, key: s.topics[t].clocks[q].key, tag: 0 }); shape.push(" @$q") }
@@ -366,7 +431,7 @@ fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet
                 named.push(q)
                 let (key, skip) = (y.key, y.skip || (!y.on[0] && !y.on[1]))
                 if y.on[0] || y.on[1] { h.cols.push(Taken { col: i, slot: q, key: if again == 0 { key } else { knead(key, again) }, tag }) }
-                if !skip && !hollow(f) && said_in(o, blocks, i) { let who: str = "The field ${f.name} on ${s.name_of(t)}"; s.tell_field(who, "", t, side, f) }
+                if !skip && !hollow(f) && !empties[p][c][i] { let who: str = "The field ${f.name} on ${s.name_of(t)}"; s.tell_field(who, "", t, side, f) }
             }
             let n: u64 = shapes.len()
             h.shape = shapes.lookup(shape) ?? n
@@ -382,6 +447,7 @@ fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet
         }
     }
     for t in mut s.topics { t.sums = [Vec.filled(t.fields.len() + 1, Sum { a: 0, b: 0, n: 0 }), Vec.filled(t.fields.len() + 1, Sum { a: 0, b: 0, n: 0 })] }
+    s.rises = [[] for _ in s.bricks]
     s
 }
 
@@ -491,21 +557,41 @@ pub fn compare_parts(parts: Vec<Part>, split: u64, terms: Terms) -> Verdict need
 /// about that has the same answer in both, so there's no telling. If both are in doubt about the same things they're the same.
 fn Verdict.weigh_doubts(mut v: Verdict, parts: Vec<Part>, split: u64, terms: Terms) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if terms.no_order { return }
+    let any_blur: bool = parts.any({ p => p.blurred })
+    if !any_blur && split <= 1 && parts.len() - split <= 1 { return }
     let kit: Kit = Kit.new()
     let sides: Vec<Vec<(Name, str, Blur)>> = []
     for some in [(0u64, split), (split, parts.len())] {
         let all: Vec<(Name, str, Blur)> = []
-        for x in blurs_in(parts, some, mut kit)? {
+        for x in move blurs_in(parts, some, mut kit)? {
             if terms.no_clocks.contains(x.1) || (terms.no_layouts && x.0.is_layout) || terms.no_paths.any({ q => under(x.0.path, q) }) || terms.no_fields.any({ f => f.1 == x.0.field && (f.0 == "" || f.0 == x.0.path) }) { continue }
-            all.push(x.clone())
+            all.push(move x)
         }
         sides.push(move all)
     }
-    let alike: bool = sides[0].len() == sides[1].len() && !sides[0].any({ x => !sides[1].any({ y => x.0.path == y.0.path && x.0.field == y.0.field && x.1 == y.1 && x.2.spans == y.2.spans }) })
+    let alike: bool = sides[0].len() == sides[1].len()
+    if alike && !sides[0].is_empty() {
+        let by: Map<(str, str, str), Vec<u64>> = Map.new()
+        for idx in 0..sides[1].len() {
+            let key: (str, str, str) = (sides[1][idx].0.path.clone(), sides[1][idx].0.field.clone(), sides[1][idx].1.clone())
+            let mine: Vec<u64> = by.remove(key) ?? []
+            mine.push(idx)
+            by.insert(move key, move mine)
+        }
+        for x in sides[0] {
+            let key: (str, str, str) = (x.0.path.clone(), x.0.field.clone(), x.1.clone())
+            let matched: bool = false
+            if by.get_view(key) is .Some(idxs) {
+                for idx in idxs.view_of() { if sides[1][idx].2.spans == x.2.spans { matched = true; break } }
+            }
+            if !matched { alike = false; break }
+        }
+    }
+    let as_notes: bool = alike || (v.found.any({ f => f.what != .Order }) && !parts.any({ p => p.o.schemas.any({ s => s.note(MAYBE).is_some() }) }))
     for side in 0..2 { for x in sides[side] {
         let why: str = x.2.why("${x.0.path}:${x.0.field}${if x.1 == "" { "" } else { " on the clock ${x.1}" }} in ${letter(side)}")
         // A difference that isn't about the order is one either way, unless some rows might not be there.
-        if alike || (v.found.any({ f => f.what != .Order }) && !parts.any({ p => p.o.schemas.any({ s => s.note(MAYBE).is_some() }) })) { v.notes.push(move why) } else { v.unsure.push(move why) }
+        if as_notes { v.notes.push(move why) } else { v.unsure.push(move why) }
     } }
     // Rows that say the same can be in doubt too, and then it's only their order that's another.
     if v.unsure.is_empty() && v.count(.Order) > 0 && !v.found.any({ f => f.what != .Order }) {
@@ -552,7 +638,7 @@ fn Sheet.run(s: Sheet, parts: Vec<Part>, terms: Terms, aims: Vec<Aim>, kits: Kit
         sizes.push(most + std.num.min(rows * (s.topics[a.topic].fields.len() + 4), LINED_UP) * 120)
     }
     for x in rounds(sizes, A_ROUND) {
-        let some: Vec<Haul> = got_all(std.tasks.par_map_dynamic(jobs.slice(x.0, x.1), 1) { a => line_up_or(s, parts, terms, a, kits) })?
+        let some: Vec<Haul> = got_all(std.tasks.par_map_dynamic(jobs[x.0..x.1], 1) { a => line_up_or(s, parts, terms, a, kits) })?
         let j: u64 = x.0
         for h in move some { out[jobs[j].topic].add(h); j += 1 }
     }
@@ -637,7 +723,7 @@ fn Sheet.find_moved(mut s: Sheet, parts: Vec<Part>, terms: Terms, mut aims: Vec<
     }
     let sizes: Vec<u64> = [parts[s.bricks[j.1].part].o.blocks[s.bricks[j.1].block].cost() for j in jobs]
     for x in rounds(sizes, A_ROUND) {
-        let some: Vec<Vec<u64>> = got_all(std.tasks.par_map_dynamic(jobs.slice(x.0, x.1), 1) { j => clocks_or(s, parts, terms, aims[j.0], j.1, kits) })?
+        let some: Vec<Vec<u64>> = got_all(std.tasks.par_map_dynamic(jobs[x.0..x.1], 1) { j => clocks_or(s, parts, terms, aims[j.0], j.1, kits) })?
         for k in 0..some.len() { let (i, b) = jobs[x.0 + k]; let side: u64 = s.side(s.bricks[b].part); for c in 0..some[k].len() { sums[i][side][c] += some[k][c] } }
     }
     for i in 0..aims.len() {
@@ -691,12 +777,20 @@ fn Haul.rows_of(h: Haul, what: What) -> u64 {
 fn Sheet.order_aims(s: Sheet, parts: Vec<Part>, terms: Terms, hauls: Vec<Haul>, kits: Kits) -> Vec<Aim> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
     let out: Vec<Aim> = []
     let ask: Vec<(u64, u64)> = []
+    let pending: Vec<(u64, u64)> = []
     let clears: bool = false
     for p in parts { if p.clears { clears = true } }
+    let clearing: Vec<u64> = []
+    if clears {
+        for i in 0..s.topics.len() {
+            let x: view Topic = s.topics[i]
+            if x.role == READINGS && x.on_both() && x.fields.any({ f => f.name == CLEAR && !f.skip }) { clearing.push(i) }
+        }
+    }
     for i in 0..s.topics.len() {
         let t: view Topic = s.topics[i]
         if !t.on_both() || t.once || hauls[i].any() { continue }
-        let wipes: Vec<u64> = if clears && t.role == READINGS { s.wipers(i) } else { [] }
+        let wipes: Vec<u64> = if !clearing.is_empty() && t.role == READINGS { s.wipers(i, clearing) } else { [] }
         let all: Vec<u64> = s.both(i)
         for w in wipes { all.push(w) }
         if s.in_order(parts, i, all) || (terms.no_order && !s.has_ids(parts, all)) { continue }
@@ -713,7 +807,10 @@ fn Sheet.order_aims(s: Sheet, parts: Vec<Part>, terms: Terms, hauls: Vec<Haul>, 
                 timed[j] = true
                 if s.chans[s.bricks[all[j]].chan].topic == i { a.bricks.push(all[j]) } else { a.wipes.push(all[j]) }
             }
-            for b in a.bricks { ask.push((b, c.key)) }
+            if a.wipes.len() == 0 {
+                let out_i: u64 = out.len()
+                a.bricks = s.filter_crowded(parts, a, out_i, mut ask, mut pending)
+            }
             out.push(move a)
         }
         let a: Aim = Aim.whole(i)
@@ -726,42 +823,53 @@ fn Sheet.order_aims(s: Sheet, parts: Vec<Part>, terms: Terms, hauls: Vec<Haul>, 
         }
         if a.bricks.len() > 0 { out.push(move a) }
     }
-    // Blocks in which time only goes up, and that have their time to themselves, have nothing to settle.
-    let up: Vec<bool> = got_all(std.tasks.par_map_dynamic(ask, 1) { x => rises_or(s, parts, x.0, x.1, kits) })?
-    let k: u64 = 0
-    for a in mut out {
-        if a.clock == NONE { continue }
-        let rises: Vec<bool> = up.slice(k, k + a.bricks.len())
-        k += a.bricks.len()
-        if a.wipes.len() == 0 { a.bricks = s.crowded(parts, a, rises) }
+    if !ask.is_empty() {
+        // Blocks in which time only goes up, and that have their time to themselves, have nothing to settle.
+        let up: Vec<bool> = got_all(std.tasks.par_map_dynamic(ask, 1) { x => rises_or(s, parts, x.0, x.1, kits) })?
+        for k in 0..up.len() { if !up[k] { out[pending[k].0].bricks.push(pending[k].1) } }
     }
     [a.clone() for a in out if a.bricks.len() > 0]
 }
 
-/// Which blocks of a job could have rows at the same time as another one on their side.
-fn Sheet.crowded(s: Sheet, parts: Vec<Part>, a: Aim, rises: Vec<bool>) -> Vec<u64> {
-    let out: Vec<u64> = []
+/// Which blocks of a wiper-free timed job could share a moment with another row on their side.
+/// Uses overlap checks, row counts, and monotonicity recorded during `Sheet.weigh` before queuing `rises_or`.
+fn Sheet.filter_crowded(s: Sheet, parts: Vec<Part>, a: Aim, out_i: u64, mut ask: Vec<(u64, u64)>, mut pending: Vec<(u64, u64)>) -> Vec<u64> {
+    let kept: Vec<u64> = []
     for side in 0..2 {
-        let all: Vec<(i64, i64, u64, bool)> = []
-        for j in 0..a.bricks.len() { if s.side(s.bricks[a.bricks[j]].part) == side { let r: (i64, i64) = s.reach(parts, a.bricks[j], a.clock); all.push((r.0, r.1, a.bricks[j], rises[j])) } }
+        let all: Vec<(i64, i64, u64)> = []
+        for b in a.bricks { if s.side(s.bricks[b].part) == side { let r: (i64, i64) = s.reach(parts, b, a.clock); all.push((r.0, r.1, b)) } }
         all.sort_by { x, y => x.0.cmp(y.0) }
         let most: i64 = std.i64.MIN
         for j in 0..all.len() {
-            let x: (i64, i64, u64, bool) = all[j]
-            if !x.3 || (j > 0 && x.0 <= most) || (j + 1 < all.len() && all[j + 1].0 <= x.1) { out.push(x.2) }
+            let x: (i64, i64, u64) = all[j]
+            let overlaps: bool = (j > 0 && x.0 <= most) || (j + 1 < all.len() && all[j + 1].0 <= x.1)
             most = std.num.max(most, x.1)
+            if overlaps { kept.push(x.2); continue }
+            let br: Brick = s.bricks[x.2]
+            let rows: u64 = parts[br.part].o.blocks[br.block].rows.to_u64()
+            if rows <= 1 { continue }
+            if x.0 <= x.1 && x.1.to_u64().wrapping_sub(x.0.to_u64()) < rows - 1 { kept.push(x.2); continue }
+            if !s.rises[x.2].is_empty() {
+                let up: bool = false
+                let clks: view Vec<Taken> = s.chans[br.chan].clocks
+                for ci in 0..clks.len() { if clks[ci].key == a.clock { up = s.rises[x.2][ci] } }
+                if !up { kept.push(x.2) }
+                continue
+            }
+            ask.push((x.2, a.clock))
+            pending.push((out_i, x.2))
         }
     }
-    out
+    kept
 }
 
 /// Blocks with clears on a path above, which end what's said on this one.
-fn Sheet.wipers(s: Sheet, t: u64) -> Vec<u64> {
+fn Sheet.wipers(s: Sheet, t: u64, clearing: Vec<u64>) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..s.topics.len() {
+    for i in clearing {
         let x: view Topic = s.topics[i]
-        if i == t || x.of != s.topics[t].of || x.role != READINGS || !x.on_both() || !under(s.topics[t].path, x.path) { continue }
-        for f in x.fields { if f.name == CLEAR && !f.skip { for b in s.both(i) { out.push(b) } } }
+        if i == t || x.of != s.topics[t].of || !under(s.topics[t].path, x.path) { continue }
+        for b in s.both(i) { out.push(b) }
     }
     out
 }

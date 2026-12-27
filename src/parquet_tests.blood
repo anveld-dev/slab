@@ -249,3 +249,24 @@ test "a folder is replaced in one go, but only if it's from an earlier export" {
         assert refused(one, to)? && std.sys.Fs.read(to)? == now && std.sys.Fs.list(d.path())?.len() == 1
     }
 }
+
+test "a 100k-row F64 column with 10k distinct values still gets dictionary-encoded" {
+    provide { std.tasks.PoolTasks } {
+        let seed: u64 = 17
+        let vals: Vec<u64> = []
+        for i in 0u64..10_000 { vals.push(0x3FF0_0000_0000_0000 | (i << 36) | (next_rand(mut seed) & 0x000F_FFFF_FFFF)) }
+        let c: Column = Column.new(.F64)
+        for i in 0u64..100_000 {
+            let v: u64 = if i < 10_000 { vals[i] } else { vals[next_rand(mut seed) % 10_000] }
+            c.push_bits(v)
+        }
+        let l: slab.parquet.Leaf = slab.parquet.Leaf { path: ["v"], f: Field.new("v", "", .F64), values: c.clone(), def: [], rep: [], most_def: 0, most_rep: 0 }
+        let .Some((book, which)) = slab.parquet.codes(l) else { assert false; return }
+        assert book.len() == 10_000 && which.len() == 100_000
+        for i in 0u64..100_000 { assert book.bits(which[i].to_u64()) == c.bits(i) }
+        let zpool: slab.Pool<std.compress.zstd.CompressScratch> = slab.Pool.new<std.compress.zstd.CompressScratch>()
+        defer slab.Pool.done(move zpool)
+        let (_, chunk) = slab.parquet.column(l, zpool)
+        assert chunk.ways[0] == slab.parquet.BY_CODE && chunk.book.is_some() && chunk.size < 400_000
+    }
+}

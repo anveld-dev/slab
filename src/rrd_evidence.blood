@@ -39,11 +39,27 @@ struct Timed { rows: u64, sum: u64 }
     let out: Timed = Timed { rows: if s.clocks == 0 || cols.len() == 0 { 0 } else { cols[0].len() }, sum: 0 }
     if out.rows == 0 { return out }
     for c in 0..s.clocks.to_u64() {
-        let key: u64 = slab.sum(std.bytes.of_str("$path ${s.fields[c].name}"))
-        for i in 0..out.rows {
-            let x: u64 = (cols[c].bits(i) ^ key) * 0x9E37_79B9_7F4A_7C15
+        let label: str = "$path ${s.fields[c].name}"
+        let lb: [u8] = label
+        let key: u64 = slab.sum(lb)
+        let col: view slab.Column = cols[c]
+        if col.repr == slab.REPR_CONST {
+            let x: u64 = (col.repr_a ^ key) * 0x9E37_79B9_7F4A_7C15
             x = (x ^ (x >> 32)) * 0xD6E8_FEB8_6659_FD93
-            out.sum += x ^ (x >> 32)
+            out.sum += (x ^ (x >> 32)) * out.rows
+        } else if col.repr == slab.REPR_PLAIN {
+            let d: [u8] = col.data
+            for i in 0..out.rows {
+                let x: u64 = (std.bytes.load_u64_le(d, i * 8) ^ key) * 0x9E37_79B9_7F4A_7C15
+                x = (x ^ (x >> 32)) * 0xD6E8_FEB8_6659_FD93
+                out.sum += x ^ (x >> 32)
+            }
+        } else {
+            for i in 0..out.rows {
+                let x: u64 = (col.bits(i) ^ key) * 0x9E37_79B9_7F4A_7C15
+                x = (x ^ (x >> 32)) * 0xD6E8_FEB8_6659_FD93
+                out.sum += x ^ (x >> 32)
+            }
         }
     }
     out
@@ -58,9 +74,10 @@ fn Timed.text(t: Timed) -> str { "${t.rows} ${hex_number(t.sum)}" }
 
 /// Where a claim goes. Values that only differ in punctuation share a path, and none that we write do.
 fn Claim.path(c: Claim) -> str {
-    let words: str = if c.file == "" { "${c.note}:${c.value}" } else { "${c.note}:${c.file}:${hex_number(slab.sum(std.bytes.of_str(c.value)))}" }
+    let words: str = if c.file == "" { "${c.note}:${c.value}" } else { let vb: [u8] = c.value; "${c.note}:${c.file}:${hex_number(slab.sum(vb))}" }
     let out: Vec<u8> = std.bytes.of_str(PROPERTIES)
-    for x in std.bytes.of_str(words) { out.push(if (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') { x } else { '_' }) }
+    let wb: [u8] = words
+    for x in wb { out.push(if (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') { x } else { '_' }) }
     std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "${PROPERTIES}autopsy_evidence" }
 }
 
@@ -106,20 +123,14 @@ fn Export.warn(mut e: Export, store: u64, hi: u64, id: u64, r: slab.Recording) f
     }
 }
 
-/// Seals what each file's receipts are for. `numbers` are which stores the recordings of each part are.
-fn Export.seal(mut e: Export, parts: Vec<slab.Part>, numbers: Vec<Vec<u64>>, hi: u64) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
-    let shelf: slab.Shelf = slab.Shelf.new()
+/// Seals what each file's receipts are for. `numbers` are which stores the recordings of each part are,
+/// and `timed` holds the row totals accumulated while exporting each part's chunks.
+fn Export.seal(mut e: Export, parts: Vec<slab.Part>, numbers: Vec<Vec<u64>>, timed: Vec<Vec<Timed>>, hi: u64) fails { slab.Refused } {
     for p in 0..parts.len() {
         let o: view slab.Opened = parts[p].o
         for i in 0..o.recordings.len() {
             if !o.recordings[i].claims() { continue }
-            let t: Timed = Timed { rows: 0, sum: 0 }
-            for b in o.blocks {
-                let s: view slab.Schema = o.schemas[b.channel.to_u64()]
-                if s.recording.to_u64() != i || s.role != slab.READINGS || s.clocks == 0 { continue }
-                t.add(Timed.of(path_of(s), s, parts[p].columns(b, 0, s.clocks.to_u64(), mut shelf)?))
-            }
-            let c: Claim = Claim { note: SEAL, value: t.text(), file: hex_number(o.id) }
+            let c: Claim = Claim { note: SEAL, value: timed[p][i].text(), file: hex_number(o.id) }
             if e.warned.contains((numbers[p][i], c.clone())) { continue }
             e.claim(numbers[p][i], hi, c)?
             e.warned.push((numbers[p][i], move c))

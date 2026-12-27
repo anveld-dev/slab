@@ -47,9 +47,11 @@ fn turn(v: u32, n: u32) -> u32 { (v << n) | (v >> (32 - n)) }
 fn store_bytes(r: slab.Recording) -> Vec<u8> {
     let b: Vec<u8> = []
     put_number(mut b, 1, if r.is_layout { 2 } else { 1 })
-    put_inside(mut b, 2, std.bytes.of_str(r.name))
+    let nb: [u8] = r.name
+    put_inside(mut b, 2, nb)
     let app: Vec<u8> = []
-    put_inside(mut app, 1, std.bytes.of_str(r.app))
+    let ab: [u8] = r.app
+    put_inside(mut app, 1, ab)
     put_inside(mut b, 3, app)
     b
 }
@@ -86,10 +88,11 @@ fn Flat.put(mut o: Flat, v: u64, w: u64) -> u64 {
 fn Flat.link(mut o: Flat, to: u64) -> u64 { o.pad(4, 4); let v: u64 = o.b.len() + 4 - to; o.put(v, 4) }
 
 fn Flat.text(mut o: Flat, s: str) -> u64 {
-    o.pad(s.len() + 1, 4)
+    let b: [u8] = s
+    o.pad(b.len + 1, 4)
     o.b.push(0)
-    for i in 0..s.len() { o.b.push(s.byte(s.len() - 1 - i)) }
-    o.put(s.len(), 4)
+    for i in 0..b.len { o.b.push(b[b.len - 1 - i]) }
+    o.put(b.len, 4)
 }
 
 fn Flat.links(mut o: Flat, to: Vec<u64>) -> u64 {
@@ -174,10 +177,11 @@ fn unit_of(was: str) -> u64 fails { slab.Refused } {
 
 /// The whole numbers in a text.
 fn counts(s: str) -> Vec<u64> {
+    let b: [u8] = s
     let out: Vec<u64> = []
     let open: bool = false
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
+    for i in 0..b.len {
+        let c: u8 = b[i]
         if c < 48 || c > 57 { open = false; continue }
         if !open { out.push(0); open = true }
         let k: u64 = out.len() - 1
@@ -319,31 +323,46 @@ fn Body.new() -> Body { Body { nodes: [], bufs: [], extra: [], data: [] } }
 
 fn Body.put(mut o: Body, b: [u8]) { line_up(mut o.data, 64); o.bufs.push(o.data.len()); o.bufs.push(b.len); o.data.push_bytes(b) }
 
-/// One bit each, lowest first.
-fn squeeze(b: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.zeroed_u8((b.len + 7) / 8)
-    for i in 0..b.len { if b[i] != 0 { out[i / 8] |= 1u8 << (i % 8).to_u8() } }
-    out
+/// One bit each, lowest first, straight into `o.data`.
+fn Body.put_bits(mut o: Body, b: [u8]) {
+    line_up(mut o.data, 64)
+    let from: u64 = o.data.len()
+    let bytes: u64 = (b.len + 7) / 8
+    o.bufs.push(from); o.bufs.push(bytes)
+    o.data.resize_u8(from + bytes, 0)
+    let full: u64 = b.len / 8
+    for g in 0..full {
+        let base: u64 = g * 8
+        let byte: u8 = 0
+        for k in 0u64..8 { if b[base + k] != 0 { byte |= 1u8 << k.to_u8() } }
+        o.data[from + g] = byte
+    }
+    for i in full * 8..b.len { if b[i] != 0 { o.data[from + i / 8] |= 1u8 << (i % 8).to_u8() } }
 }
 
 /// A column's length, its nulls, and which ones they are.
-fn Body.start(mut o: Body, n: u64, valid: Vec<u8>) {
+fn Body.start(mut o: Body, n: u64, valid: [u8]) {
     let nulls: u64 = 0
     for x in valid { if x == 0 { nulls += 1 } }
     o.nodes.push(n); o.nodes.push(nulls)
-    if nulls == 0 { o.put([]) } else { o.put(squeeze(valid)) }
+    if nulls == 0 { o.put([]) } else { o.put_bits(valid) }
 }
 
 /// Where each value ends, as Arrow has it: starting from 0, in 32 or 64 bits.
-fn Body.put_ends(mut o: Body, ends: Vec<u8>, large: bool) fails { slab.Refused } {
-    let n: u64 = ends.len() / 4
-    let out: Vec<u8> = Vec.with_capacity<u8>((n + 1) * (if large { 8 } else { 4 }))
-    if large { out.push_u64_le(0); for i in 0..n { out.push_u64_le(std.bytes.load_u32_le(ends, i * 4).to_u64()) } }
-    else {
-        if n > 0 && std.bytes.load_u32_le(ends, n * 4 - 4) > 0x7FFF_FFFF { fail slab.Refused { why: "over 2 GB in one column of one chunk" } }
-        out.push_u32_le(0); out.push_bytes(ends)
+fn Body.put_ends(mut o: Body, ends: [u8], large: bool) fails { slab.Refused } {
+    let n: u64 = ends.len / 4
+    if !large && n > 0 && std.bytes.load_u32_le(ends, n * 4 - 4) > 0x7FFF_FFFF { fail slab.Refused { why: "over 2 GB in one column of one chunk" } }
+    line_up(mut o.data, 64)
+    let len: u64 = (n + 1) * (if large { 8 } else { 4 })
+    o.bufs.push(o.data.len()); o.bufs.push(len)
+    o.data.reserve(len)
+    if large {
+        o.data.push_u64_le(0)
+        for i in 0..n { o.data.push_u64_le(std.bytes.load_u32_le(ends, i * 4).to_u64()) }
+    } else {
+        o.data.push_u32_le(0)
+        o.data.push_bytes(ends)
     }
-    o.put(out)
 }
 
 /// Adds a column. `c` has no shorthand left in it.
@@ -354,7 +373,7 @@ fn Body.add(mut o: Body, f: slab.Field, c: slab.Column) fails { slab.Refused } {
         .Nothing => { o.nodes.push(n); o.nodes.push(n) },
         .Void => { o.start(n, c.valid); if x.code == 16 { o.nodes.push(0); o.nodes.push(0) } },
         .Plain | .Coded => { o.start(n, c.valid); o.put(c.data) },
-        .Bits => { o.start(n, c.valid); o.put(squeeze(c.data)) },
+        .Bits => { o.start(n, c.valid); o.put_bits(c.data) },
         .Small | .Large => { o.start(n, c.valid); o.put_ends(c.ends, x.layout is .Large)?; o.put(c.data) },
         .View => {
             o.start(n, c.valid)
@@ -400,10 +419,11 @@ fn Body.add(mut o: Body, f: slab.Field, c: slab.Column) fails { slab.Refused } {
 
 /// A path as Rerun writes them, with anything but letters, digits and `_-.` marked as meant.
 fn escaped(path: str) -> str {
-    let out: Vec<u8> = []
+    let b: [u8] = path
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len + 1)
     if !path.starts_with("/") { out.push('/') }
-    for i in 0..path.len() {
-        let c: u8 = path.byte(i)
+    for i in 0..b.len {
+        let c: u8 = b[i]
         let plain: bool = c >= 128 || c == '/' || c == '_' || c == '-' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
         if c == '\n' { out.push_str("\\n") } else if c == '\r' { out.push_str("\\r") } else if c == '\t' { out.push_str("\\t") } else if plain { out.push(c) } else if c < 32 || c == 127 { out.push('_') } else { out.push('\\'); out.push(c) }
     }
@@ -431,17 +451,53 @@ fn in_lists(f: slab.Field, move c: slab.Column) -> (slab.Field, slab.Column) {
     let n: u64 = c.len()
     let out: slab.Column = slab.Column.new(.List)
     if c.valid.len() == 0 { out.ends = ones(n); out.kids.push(move c); return (move g, move out) }
+    let valid: Vec<u8> = std.mem.take(mut c.valid)
     let kid: slab.Column = c.like()
-    for i in 0..n { if c.valid[i] != 0 { kid.append(c, i, i + 1) }; out.ends.push_u32_le(kid.len().to_u32()) }
+    out.ends = Vec.with_capacity<u8>(n * 4)
+    let had: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if valid[i] == 0 {
+            out.ends.push_u32_le(had.to_u32())
+            i += 1
+            continue
+        }
+        let from: u64 = i
+        while i < n && valid[i] != 0 {
+            had += 1
+            out.ends.push_u32_le(had.to_u32())
+            i += 1
+        }
+        kid.append(c, from, i)
+    }
     kid.materialize()
-    out.valid = std.mem.take(mut c.valid)
+    out.valid = move valid
     out.kids.push(move kid)
     (move g, move out)
 }
 
-fn rising(c: slab.Column) -> bool { for i in 1..c.len() { if c.bits(i).to_i64() < c.bits(i - 1).to_i64() { return false } }; true }
+/// Whether a clock column never goes down, and its first and last times, in one pass.
+fn clock_scan(c: slab.Column) -> (bool, Option<(i64, i64)>) {
+    let n: u64 = c.len()
+    if n == 0 { return (true, .None) }
+    let plain: bool = c.repr == slab.REPR_PLAIN
+    let d: [u8] = c.data
+    let prev: i64 = if plain { std.bytes.load_u64_le(d, 0).to_i64() } else { c.bits(0).to_i64() }
+    let lo: i64 = std.num.max(prev, std.i64.MIN + 1)
+    let hi: i64 = lo
+    let sorted: bool = true
+    for i in 1..n {
+        let raw: i64 = if plain { std.bytes.load_u64_le(d, i * 8).to_i64() } else { c.bits(i).to_i64() }
+        if raw < prev { sorted = false }
+        prev = raw
+        let v: i64 = std.num.max(raw, std.i64.MIN + 1)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    (sorted, .Some((lo, hi)))
+}
 
-fn big_endian(mut out: Vec<u8>, v: u64) { for k in 0..8 { out.push(((v >> ((7 - k) * 8)) & 255).to_u8()) } }
+@inline fn big_endian(mut out: Vec<u8>, v: u64) { out.push_u64_le(bswap64(v)) }
 
 /// What a chunk's own IDs are made of.
 @derive(Copy)
@@ -455,18 +511,33 @@ fn arrow(s: slab.Schema, move cols: Vec<slab.Column>, m: Marks) -> (Vec<u8>, Loo
     let clocks: u64 = s.clocks.to_u64()
     let fields: Vec<slab.Field> = []
     let o: Body = Body.new()
+    let est: u64 = n * 16 + 1024
+    for i in 0..cols.len() {
+        if s.ids && (i == clocks || i == clocks + 1) { continue }
+        est += cols[i].bytes() + 128 + (if !theirs && i >= clocks { n * 4 } else { 0 })
+    }
+    o.data.reserve(est)
     let look: Look = Look { path: path_of(s), still: clocks == 0, clocks: [], fields: [] }
     let said: Told = Told { m, look: 0, rows: n, at: 0, size: 0, raw: 0, spans: [], parts: [] }
     // Row IDs first.
     let id: slab.Field = row_id()
     let ids: slab.Column = slab.Column.blank(id)
+    ids.kids[0].data.reserve(n * 16)
     let ordered: bool = true
-    let before: (u64, u64) = (0, 0)
-    for i in 0..n {
-        let v: (u64, u64) = if s.ids { (cols[clocks].bits(i), cols[clocks + 1].bits(i)) } else { (m.hi, m.first_row + i) }
-        if v.0 < before.0 || (v.0 == before.0 && v.1 < before.1) { ordered = false }
-        before = v
-        big_endian(mut ids.kids[0].data, v.0); big_endian(mut ids.kids[0].data, v.1)
+    if s.ids {
+        let before: (u64, u64) = (0, 0)
+        for i in 0..n {
+            let v: (u64, u64) = (cols[clocks].bits(i), cols[clocks + 1].bits(i))
+            if v.0 < before.0 || (v.0 == before.0 && v.1 < before.1) { ordered = false }
+            before = v
+            big_endian(mut ids.kids[0].data, v.0); big_endian(mut ids.kids[0].data, v.1)
+        }
+    } else {
+        let hi_be: u64 = bswap64(m.hi)
+        for i in 0..n {
+            ids.kids[0].data.push_u64_le(hi_be)
+            ids.kids[0].data.push_u64_le(bswap64(m.first_row + i))
+        }
     }
     if ordered { id.notes.push(("rerun:is_sorted", "true")) }
     o.add(id, ids)?
@@ -477,13 +548,14 @@ fn arrow(s: slab.Schema, move cols: Vec<slab.Column>, m: Marks) -> (Vec<u8>, Loo
         if i < clocks {
             let c: view slab.Column = cols[i]
             f.notes.push(("rerun:index_name", f.name.clone())); f.notes.push(("rerun:kind", "index"))
-            if rising(c) { f.notes.push(("rerun:is_sorted", "true")) }
+            let (is_sorted, range) = clock_scan(c)
+            if is_sorted { f.notes.push(("rerun:is_sorted", "true")) }
             if f.note(TYPE).is_none() && f.unit == slab.UNIX { f.notes.push((TYPE, "timestamp[ns]")) }
             if f.note(TYPE).is_none() && f.unit == slab.ELAPSED { f.notes.push((TYPE, "duration[ns]")) }
             f.unit = ""
             o.add(f, c)?
             look.clocks.push(f.clone())
-            said.spans.push(span(c, []))
+            said.spans.push(range)
             fields.push(move f)
             continue
         }
@@ -516,22 +588,41 @@ fn arrow(s: slab.Schema, move cols: Vec<slab.Column>, m: Marks) -> (Vec<u8>, Loo
     (move out, move look, move said)
 }
 
-fn hex_number(v: u64) -> str { let b: Vec<u8> = []; big_endian(mut b, v); hex(b) }
+fn hex_number(v: u64) -> str {
+    let out: [u8; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = HEX[(v >> ((15 - i) * 4)) & 15] }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// Reusable LZ4 scratch and output buffer for `.rrd` chunk compression.
+struct Lz4Work { scratch: slab.lz4.CompressScratch, out: Vec<u8> }
+fn Lz4Work.new() -> Lz4Work { Lz4Work { scratch: slab.lz4.CompressScratch.new(), out: [] } }
+fn give_lz4(p: slab.Pool<Lz4Work>, move x: Lz4Work) { if x.out.len() > 8_388_608 { x.out = [] }; p.push(move x) }
+
+/// Packs `raw` with LZ4 into `w.out`, returning how many bytes if that saved enough to bother.
+fn squeezed_with(raw: [u8], mut w: Lz4Work) -> Option<u64> {
+    let need: u64 = raw.len + raw.len / 255 + 16
+    if w.out.len() < need { w.out.resize_u8(need, 0) }
+    let size: u64 = slab.lz4.compress_block_slice_accel(raw, mut w.out.slice_mut(0, need), 1, mut w.scratch) catch { _ => raw.len }
+    if size >= raw.len - raw.len / 16 { return .None }
+    .Some(size)
+}
 
 /// Packs it with LZ4, and says whether that saved enough to bother.
 fn squeezed(raw: Vec<u8>) -> (bool, Vec<u8>) {
-    let small: Vec<u8> = Vec.zeroed_u8(raw.len() + raw.len() / 255 + 16)
-    let work: slab.lz4.CompressScratch = slab.lz4.CompressScratch.new()
-    let size: u64 = slab.lz4.compress_block_slice_accel(raw, mut small, 1, mut work) catch { _ => raw.len() }
-    if size >= raw.len() - raw.len() / 16 { return (false, []) }
-    small.truncate(size)
-    (true, move small)
+    let work: Lz4Work = Lz4Work.new()
+    if squeezed_with(raw, mut work) is .Some(size) {
+        work.out.truncate(size)
+        return (true, move work.out)
+    }
+    (false, [])
 }
 
-fn arrow_message(s: slab.Schema, move cols: Vec<slab.Column>, store: Vec<u8>, m: Marks) -> (Vec<u8>, Look, Told) fails { slab.Refused } {
+fn arrow_message_with(s: slab.Schema, move cols: Vec<slab.Column>, store: [u8], m: Marks, mut work: Lz4Work) -> (Vec<u8>, Look, Told) fails { slab.Refused } {
     let (raw, look, said) = arrow(s, move cols, m)?
-    let (packed, small) = squeezed(raw)
-    let load: [u8] = if packed { small[0..small.len()] } else { raw[0..raw.len()] }
+    let got: Option<u64> = squeezed_with(raw, mut work)
+    let packed: bool = got.is_some()
+    let load: [u8] = if got is .Some(size) { work.out[0..size] } else { raw[0..raw.len()] }
     let b: Vec<u8> = []
     put_inside(mut b, 1, store)
     put_inside(mut b, 6, tuid(m.hi, m.lo))
@@ -547,11 +638,17 @@ fn arrow_message(s: slab.Schema, move cols: Vec<slab.Column>, store: Vec<u8>, m:
     (move out, move look, move said)
 }
 
+fn arrow_message(s: slab.Schema, move cols: Vec<slab.Column>, store: Vec<u8>, m: Marks) -> (Vec<u8>, Look, Told) fails { slab.Refused } {
+    let work: Lz4Work = Lz4Work.new()
+    arrow_message_with(s, move cols, store, m, mut work)?
+}
+
 fn unhex(s: str) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len / 2)
     let v: u8 = 0
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
+    for i in 0..b.len {
+        let c: u8 = b[i]
         v = (v << 4) | (if c >= 'a' { c - 'a' + 10 } else { c - '0' })
         if i % 2 == 1 { out.push(v); v = 0 }
     }
@@ -587,7 +684,7 @@ struct Export {
 
 fn Export.new(to: str, move doubts: slab.Doubts) -> Export needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
     let e: Export = Export { d: slab.Draft.new(to)?, done: [], stores: [], looks: [], shows: [], warned: [], doubts: move doubts, told: Exported.none() }
-    let head: Vec<u8> = std.bytes.of_str(RRF2)
+    let head: Vec<u8> = RRF2_MAGIC.to_vec()
     head.push_bytes(RERUN); head.push_bytes([1, 2, 0, 0])
     e.push(move head)
     e
@@ -655,6 +752,7 @@ fn Export.put(mut e: Export, store: u64, move b: Vec<u8>, move l: Look, move sai
         let more: Vec<slab.Field> = []
         for p in mut said.parts {
             let f: view slab.Field = l.fields[p.f]
+            if p.f < known.fields.len() && known.fields[p.f].name == f.name { continue }
             let k: u64 = 0
             while k < known.fields.len() && known.fields[k].name != f.name { k += 1 }
             if k == known.fields.len() { k += more.len(); more.push(l.fields[p.f].clone()) }
@@ -666,20 +764,29 @@ fn Export.put(mut e: Export, store: u64, move b: Vec<u8>, move l: Look, move sai
     e.stores[store].1.push(move said)
 }
 
-enum Done { Yes(Vec<u8>, Look, Told), No(str), Bad(u64), Failed(i32), Not }
+enum Done { Yes(Vec<u8>, Look, Told, Timed), No(str), Bad(u64), Failed(i32), Not }
 
 /// `all` are the file's channels as they go in.
-fn one_chunk(p: slab.Part, all: Vec<slab.Schema>, i: u64, store: Vec<u8>, m: Marks) -> Done needs { std.os.Libc, slab.Mem } {
+fn one_chunk(p: slab.Part, all: Vec<slab.Schema>, i: u64, store: [u8], m: Marks, need_timed: bool, shelves: slab.Shelves, lz4: slab.Pool<Lz4Work>) -> Done needs { std.os.Libc, slab.Mem } {
     let k: slab.Block = p.o.blocks[i]
     let s: view slab.Schema = all[k.channel.to_u64()]
     if s.role != slab.READINGS { return .Not }
-    try {
-        let shelf: slab.Shelf = slab.Shelf.new()
+    let shelf: slab.Shelf = shelves.take()
+    let work: Lz4Work = lz4.pop() ?? Lz4Work.new()
+    let out: Done = try {
         let cols: Vec<slab.Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
-        for c in mut cols { c.materialize() }
-        let (b, look, said) = arrow_message(s, move cols, store, m)?
-        .Yes(move b, move look, move said)
+        let timed: Timed = if need_timed && s.clocks > 0 { Timed.of(path_of(s), s, cols) } else { Timed { rows: 0, sum: 0 } }
+        let clocks: u64 = s.clocks.to_u64()
+        for j in 0..cols.len() {
+            if s.ids && (j == clocks || j == clocks + 1) { continue }
+            cols[j].materialize()
+        }
+        let (b, look, said) = arrow_message_with(s, move cols, store, m, mut work)?
+        .Yes(move b, move look, move said, timed)
     } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+    shelves.give(move shelf)
+    give_lz4(lz4, move work)
+    out
 }
 
 /// Blocks are done in rounds of about this many bytes, unpacked. The result doesn't depend on it.
@@ -729,10 +836,10 @@ fn numbers_clash(parts: Vec<slab.Part>) -> Vec<Vec<Vec<str>>> needs { std.os.Lib
     out
 }
 
-/// Adds everything in a file, and gives back which number each of its recordings has, and the time its IDs
-/// start with. Stops at the first damaged one. While a round is built, the one before
-/// is written.
-fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (Vec<u64>, u64) needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+/// Adds everything in a file, and gives back which number each of its recordings has, the time its IDs
+/// start with, and the timed-row totals for recordings with claims. Stops at the first damaged one.
+/// While a round is built, the one before is written.
+fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64, shelves: slab.Shelves, lz4: slab.Pool<Lz4Work>) -> (Vec<u64>, u64, Vec<Timed>) needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     // Something could be missing, and nobody would notice it in the `.rrd`.
     p.all_here()?
     let o: view slab.Opened = p.o
@@ -741,11 +848,13 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (
     let hi: u64 = 0
     for k in o.blocks { if hi == 0 && !k.still && k.first_time > 0 && o.schemas[k.channel.to_u64()].fields[0].unit == slab.UNIX { hi = k.first_time.to_u64() } }
     let stores: Vec<u64> = e.name(o, hi)?
+    let claims: Vec<bool> = [r.claims() for r in o.recordings]
+    let timed: Vec<Timed> = Vec.filled(o.recordings.len(), Timed { rows: 0, sum: 0 })
     // Room for every row's number after the file's own ID, so two files never use the same.
     let row: u64 = o.id >> 1
     let firsts: Vec<u64> = []
     for k in o.blocks { firsts.push(row); row += k.rows.to_u64() }
-    e.units(p, stores, hi, firsts)?
+    e.units(p, stores, hi, firsts, shelves, lz4)?
     let wide: Vec<u64> = []
     for s in o.schemas { let n: u64 = 0; for f in s.fields { n += least(f) }; wide.push(n) }
     let looks: Vec<Option<u64>> = Vec.filled(o.schemas.len(), Option<u64>.None)
@@ -762,7 +871,10 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (
         let ready: Vec<Vec<u8>> = std.mem.take(mut e.done)
         let (put, made) = scope {
             let a = fork { write_all(e.d, ready) }
-            let b: Vec<Done> = std.tasks.par_map_dynamic(turn, 1) { i => one_chunk(p, every, i, e.stores[stores[o.schemas[o.blocks[i].channel.to_u64()].recording.to_u64()]].0, Marks { hi, lo: o.id.wrapping_add(i), first_row: firsts[i] }) }
+            let b: Vec<Done> = std.tasks.par_map_dynamic(turn, 1) { i =>
+                let rec: u64 = o.schemas[o.blocks[i].channel.to_u64()].recording.to_u64()
+                one_chunk(p, every, i, e.stores[stores[rec]].0, Marks { hi, lo: o.id.wrapping_add(i), first_row: firsts[i] }, claims[rec], shelves, lz4)
+            }
             (std.tasks.Task.join_ok(move a), move b)
         }
         if put != 0 { fail std.os.Errno { code: put } }
@@ -771,10 +883,12 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (
             let c: u64 = o.blocks[turn[i]].channel.to_u64()
             i += 1
             match move x {
-                .Yes(b, look, said) => {
+                .Yes(b, look, said, t) => {
+                    let rec: u64 = o.schemas[c].recording.to_u64()
+                    if t.rows > 0 { timed[rec].add(t) }
                     e.told.chunks += 1
                     e.told.rows += said.rows
-                    e.put(stores[o.schemas[c].recording.to_u64()], move b, move look, move said, mut looks[c])
+                    e.put(stores[rec], move b, move look, move said, mut looks[c])
                 },
                 .No(why) => { fail slab.Refused { why } },
                 .Bad(at) => { fail slab.Damaged { at } },
@@ -786,6 +900,7 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (
     // Channels nobody wrote a row to still say what they'd hold.
     let used: Vec<u8> = Vec.zeroed_u8(o.schemas.len())
     for k in o.blocks { used[k.channel.to_u64()] = 1 }
+    let work: Lz4Work = lz4.pop() ?? Lz4Work.new()
     for i in 0..used.len() {
         let s: view slab.Schema = every[i]
         if used[i] != 0 || s.role != slab.READINGS { continue }
@@ -793,11 +908,12 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (
         for x in s.fields { cols.push(slab.Column.blank(x)) }
         let store: u64 = stores[s.recording.to_u64()]
         let m: Marks = Marks { hi, lo: o.id.wrapping_add(o.blocks.len() + i), first_row: row }
-        let (b, look, said) = arrow_message(s, move cols, e.stores[store].0, m)?
+        let (b, look, said) = arrow_message_with(s, move cols, e.stores[store].0, m, mut work)?
         e.told.chunks += 1
         e.put(store, move b, move look, move said, mut looks[i])
     }
-    (move stores, hi)
+    give_lz4(lz4, move work)
+    (move stores, hi, move timed)
 }
 
 /// Adds what comes last: which layouts to show, and the index.
@@ -819,11 +935,16 @@ pub fn export(parts: Vec<slab.Part>, to: str) -> Exported needs { std.tasks.Task
 fn export_by(parts: Vec<slab.Part>, to: str, round: u64) -> Exported needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let e: Export = Export.new(to, slab.doubts_in(parts))?
     defer Export.close(move e)
+    let shelves: slab.Shelves = slab.Shelves.new()
+    defer slab.Shelves.done(move shelves)
+    let lz4: slab.Pool<Lz4Work> = slab.Pool.new<Lz4Work>()
+    defer slab.Pool.done(move lz4)
     let numbers: Vec<Vec<u64>> = []
+    let timed: Vec<Vec<Timed>> = []
     let hi: u64 = 0
     let lost: Vec<Vec<Vec<str>>> = numbers_clash(parts)?
-    for i in 0..parts.len() { let (n, t) = e.add(parts[i], lost[i], round)?; numbers.push(move n); hi = std.num.max(hi, t) }
-    e.seal(parts, numbers, hi)?
+    for i in 0..parts.len() { let (n, t, part_timed) = e.add(parts[i], lost[i], round, shelves, lz4)?; numbers.push(move n); timed.push(move part_timed); hi = std.num.max(hi, t) }
+    e.seal(parts, numbers, timed, hi)?
     e.finish()?
     let put: i32 = write_all(e.d, e.done)
     if put != 0 { fail std.os.Errno { code: put } }

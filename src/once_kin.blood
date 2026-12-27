@@ -47,8 +47,17 @@ fn numbered<T: Eq + Hash + Clone>(all: Vec<T>) -> Vec<u64> {
 /// Things that turn out to be the same, one pair at a time. Each points at another, or at itself.
 struct Joined { up: Vec<u64> }
 
+fn Joined.find(mut j: Joined, i: u64) -> u64 {
+    let at: u64 = i
+    while j.up[at] != at {
+        let p: u64 = j.up[at]
+        j.up[at] = j.up[p]
+        at = j.up[at]
+    }
+    at
+}
 fn Joined.root(j: Joined, i: u64) -> u64 { let at: u64 = i; while j.up[at] != at { at = j.up[at] }; at }
-fn Joined.join(mut j: Joined, a: u64, b: u64) { let (x, y): (u64, u64) = (j.root(a), j.root(b)); if x < y { j.up[y] = x } else { j.up[x] = y } }
+fn Joined.join(mut j: Joined, a: u64, b: u64) { let (x, y): (u64, u64) = (j.find(a), j.find(b)); if x < y { j.up[y] = x } else { j.up[x] = y } }
 
 fn Kin.of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, copies: bool) -> Kin needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
     let twins: Vec<Option<u64>> = if copies { copied(parts)? } else { Vec.filled(parts.len(), Option<u64>.None) }
@@ -69,11 +78,13 @@ fn Kin.of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, copies: bool) -> K
         }
         ties.push(if mine is .Some(n) { n + 2 } else { ALONE })
     }
-    for i in 0..ties.len() { if ties[i] != ALONE { ties[i] = joined.root(ties[i] - 2) + 2 } }
+    for i in 0..ties.len() { if ties[i] != ALONE { ties[i] = joined.find(ties[i] - 2) + 2 } }
     let kinds: Vec<u64> = numbered([l.kind(parts, listed) for l in lanes])
     let groups: Vec<u64> = [if lanes[i].needs_no_reason(parts) { EVERYONE } else { ties[i] } for i in 0..lanes.len()]
     let holders: Vec<u64> = holders_of(parts, copies)
-    let seats: Vec<u64> = seats_of(parts, lanes, all, holders, [by_file.root(p) for p in 0..parts.len()])
+    let file_roots: Vec<u64> = Vec.with_capacity<u64>(parts.len())
+    for p in 0..parts.len() { file_roots.push(by_file.find(p)) }
+    let seats: Vec<u64> = seats_of(parts, lanes, all, holders, file_roots)
     let named: Vec<str> = [""]
     for l in lanes { named.push(l.source(parts).book()) }
     let books: Vec<u64> = numbered(named).slice(1, named.len())
@@ -87,7 +98,8 @@ fn reasons(parts: Vec<Part>, lanes: Vec<Lane>, paths: Vec<u64>, twins: Vec<Optio
     // Files that were never cut don't share anything because of their ID alone.
     let cut: Set<(u64, u64)> = Set.new()
     for i in 0..lanes.len() { if lanes[i].source(parts).began() is .Some(n) { let _ = cut.insert((paths[i], n)) } }
-    let slips: Map<(u64, u32, u64), Option<Receipt>> = Map.new()
+    let slips: Map<(u64, u32, u64), Receipt> = Map.new()
+    let tried: Set<(u64, u32, u64)> = Set.new()
     let (out, old): (Vec<Vec<str>>, Vec<bool>) = ([], [])
     for i in 0..lanes.len() {
         let (l, why): (view Lane, Vec<str>) = (lanes[i], [])
@@ -98,8 +110,10 @@ fn reasons(parts: Vec<Part>, lanes: Vec<Lane>, paths: Vec<u64>, twins: Vec<Optio
         if twins[l.part] is .Some(n) { why.push("copy $n") }
         if s.counts_for().is_some() || s.note(BEFORE).is_some() {
             let key: (u64, u32, u64) = (l.part, s.recording, if s.derived() is .Some(d) { d.number } else { SENT })
-            if !slips.contains(key) { slips.insert(key, parts[l.part].o.recordings[s.recording.to_u64()].receipt_for(key.2)) }
-            if (slips.lookup(key) ?? .None) is .Some(x) { if !x.spans.is_empty() && s.find_clock(x.clock).is_some() { why.push("${x.capture} ${x.level} ${x.of} ${x.clock}") } }
+            if tried.insert(key) {
+                if parts[l.part].o.recordings[s.recording.to_u64()].receipt_for(key.2) is .Some(r) { slips.insert(key, move r) }
+            }
+            if slips.get_view(key) is .Some(x) { if !x.spans.is_empty() && s.find_clock(x.clock).is_some() { why.push("${x.capture} ${x.level} ${x.of} ${x.clock}") } }
         }
         out.push(move why)
     }
@@ -172,7 +186,8 @@ fn holders_of(parts: Vec<Part>, copies: bool) -> Vec<u64> {
 fn seats_of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, holders: Vec<u64>, related: Vec<u64>) -> Vec<u64> {
     let (rows, last, doubted): (Vec<u64>, Vec<u64>, Vec<bool>) = (Vec.filled(parts.len(), 0u64), Vec.filled(parts.len(), 0u64), Vec.filled(parts.len(), false))
     let own: Vec<u64> = Vec.filled(parts.len(), 0u64)
-    for t in all { if !t.before && lanes[t.lane].source(parts).note(BEFORE).is_none() && t.part < parts.len() { own[t.part] += t.size(parts) } }
+    let lane_before: Vec<bool> = [l.source(parts).note(BEFORE).is_some() for l in lanes]
+    for t in all { if !t.before && !lane_before[t.lane] && t.part < parts.len() { own[t.part] += t.size(parts) } }
     for p in 0..parts.len() {
         rows[holders[p]] = std.num.max(rows[holders[p]], own[p])
         last[related[p]] = std.num.max(last[related[p]], p)
