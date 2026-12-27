@@ -1,6 +1,6 @@
 # What the `slab` program does
 
-Getting data in and out, the tools for recordings, and reading from cloud storage. The commands themselves are in [the main README](../README.md#run-it).
+Getting data in and out, the tools for recordings, and reading from cloud storage. The commands themselves are in [the main README](../README.md#commands).
 
 ## In and out
 
