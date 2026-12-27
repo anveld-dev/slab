@@ -94,24 +94,7 @@ function recorder(box, d) {
   $('.disk', box).replaceChildren(el('b', {}, 'Power-safe'), ' forces rows to disk every 100 ms. It’s what Slab does unless you turn it off. The other bars leave that to the operating system.')
 }
 
-// --- where Slab loses or draws
-function losses(box, d) {
-  const all = (m, o, how) => Object.entries(d.against[m]).filter(([, w]) => w[o]?.[0] === how).map(([n, w]) => [n, w[o]])
-  const row = (what, to, ...by) => el('tr', {}, el('th', { scope: 'row' }, what), el('td', {}, THEM[to]), el('td', {}, ...by))
-  // How much by at most, and how often
-  const most = (m, to, what, each = 'recordings') => { const l = all(m, to, 'lose'); return l.length ? row(what, to, 'Up to ', el('strong', {}, times(Math.max(...l.map(x => x[1][1])))), `, on ${l.length === Object.keys(d.against[m]).length ? 'all' : `${l.length} of`} ${Object.keys(d.against[m]).length} ${each}`) : null }
-  const logged = (k, o) => ['row', 'batch'].map(h => d.against[`${h} ${k}`].log[o]), lean = logged('memory', 'mcap'), fast = logged('rows/s', 'plain')[0], rate = x => `${M['row rows/s'].print(x)}M`
-  const size = d.numbers.size, grown = Object.values(size).map(w => w['mcap plain'] / w.slab)
-  $('.lost tbody', box).replaceChildren(...[
-    ...[['value half', 'Reading one value'], ['everything', 'Reading everything'], ['one field', 'Reading one field'], ['tables', 'Three tables'], ['jump half', 'Video jumps', 'videos'], ['size', 'File size']]
-      .flatMap(([m, what, each]) => Object.keys(THEM).map(o => most(m, o, what, each))),
-    lean.every(x => x[0] === 'lose') ? row('Memory while recording', 'mcap', ...lean.flatMap((x, i) => [i ? ', or ' : '', el('strong', {}, `${M['row memory'].print(x[3])} MB`), ` against ${M['row memory'].print(x[2])}`]), ' in batches') : null,
-    fast[0] === 'win' ? null : row('Recording single rows', 'plain', fast[0] === 'same' ? 'A draw' : `${rate(fast[3])} rows a second against ${rate(fast[2])}`),
-  ].filter(Boolean))
-  $('.point', box).replaceChildren('Uncompressed MCAP is faster at some reads, but its files are ', el('mark', {}, `${Math.min(...grown).toFixed(1)} to ${Math.max(...grown).toFixed(1)} times`), ' the size of Slab’s.')
-}
-
 export async function bench() {
   const d = await (await fetch(new URL('../data/results.json', import.meta.url))).json()
-  score($('#score'), d); recordings($('#bars'), d); recorder($('#write'), d); losses($('#loses'), d)
+  score($('#score'), d); recordings($('#bars'), d); recorder($('#write'), d)
 }
