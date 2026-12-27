@@ -91,8 +91,7 @@ function recorder(box, d) {
   // Slab against the quickest of the others, whichever that is
   const next = how => ['rrd', 'mcap', 'plain', 'lz4'].map(o => [o, ...d.against[`${how} rows/s`].log[o]]).sort((a, b) => b[4] - a[4])[0], [who, verdict, by] = next('row'), [, , far] = next('batch')
   $('.point', box).replaceChildren('In batches, Slab records ', el('mark', {}, `${times(far)} faster`), ` than the next best. One row at a time, it’s ${verdict === 'same' ? 'a draw with' : `${times(by)} ${verdict === 'win' ? 'faster' : 'slower'} than`} ${SAID[who]}.`)
-  const [, slow, worst] = d.numbers['batch rows/s'].log['slab forced to disk'], n = M['batch rows/s'].print
-  $('.disk', box).replaceChildren(el('b', {}, 'Power-safe'), ` forces rows to disk every 100 ms. It’s what Slab does unless you turn it off. The other bars leave that to the operating system. A busy disk makes it cost more: batches got ${n(slow)}M instead of ${n(d.numbers['batch rows/s'].log['slab to the OS'][1])}M in the middle round, and ${n(worst)}M in the worst.`)
+  $('.disk', box).replaceChildren(el('b', {}, 'Power-safe'), ' forces rows to disk every 100 ms. It’s what Slab does unless you turn it off. The other bars leave that to the operating system.')
 }
 
 // --- where Slab loses or draws
@@ -107,7 +106,7 @@ function losses(box, d) {
     ...[['value half', 'Reading one value'], ['everything', 'Reading everything'], ['one field', 'Reading one field'], ['tables', 'Three tables'], ['jump half', 'Video jumps', 'videos'], ['size', 'File size']]
       .flatMap(([m, what, each]) => Object.keys(THEM).map(o => most(m, o, what, each))),
     lean.every(x => x[0] === 'lose') ? row('Memory while recording', 'mcap', ...lean.flatMap((x, i) => [i ? ', or ' : '', el('strong', {}, `${M['row memory'].print(x[3])} MB`), ` against ${M['row memory'].print(x[2])}`]), ' in batches') : null,
-    fast[0] === 'win' ? null : row('Recording single rows', 'plain', fast[0] === 'same' ? 'A draw to disk. MCAP wins when writing to memory' : `${rate(fast[3])} rows a second against ${rate(fast[2])}`),
+    fast[0] === 'win' ? null : row('Recording single rows', 'plain', fast[0] === 'same' ? 'A draw' : `${rate(fast[3])} rows a second against ${rate(fast[2])}`),
   ].filter(Boolean))
   $('.point', box).replaceChildren('Uncompressed MCAP is faster at some reads, but its files are ', el('mark', {}, `${Math.min(...grown).toFixed(1)} to ${Math.max(...grown).toFixed(1)} times`), ' the size of Slab’s.')
 }
