@@ -1,0 +1,91 @@
+/// The smallest and largest of a run of numbers, several at a time. Every number that's recorded goes through this.
+namespace slab
+
+/// As raw bits, for numbers without nulls, or `.Some(.None)` if they're all NaN. Nothing for kinds that it has no way for.
+fn bounds(kind: Kind, xs: [u8], n: u64) -> Option<Option<(u64, u64)>> {
+    match kind {
+        .F32 => .Some(bounds_f32(xs[0..n * 4], n)),
+        .F64 => .Some(bounds_f64(xs[0..n * 8], n)),
+        .I64 => .Some(.Some(bounds_of(xs[0..n * 8], n, 8, 1u64 << 63))),
+        .U64 => .Some(.Some(bounds_of(xs[0..n * 8], n, 8, 0))),
+        .I32 => { let (lo, hi) = bounds_u32(xs[0..n * 4], n, 0x8000_0000); .Some(.Some((widen(kind, lo), widen(kind, hi)))) },
+        .U32 => .Some(.Some(bounds_u32(xs[0..n * 4], n, 0))),
+        .U8 => .Some(.Some(bounds_u8(xs[0..n], n, 255))),
+        .Bool => .Some(.Some(bounds_u8(xs[0..n], n, 1))),
+        _ => .None,
+    }
+}
+
+fn bounds_u8(xs: [u8], n: u64, top: u8) -> (u64, u64) {
+    let (lo, hi): (simd<u8, 32>, simd<u8, 32>) = (std.simd.u8x32.splat(255), std.simd.u8x32.splat(0))
+    let (zero, cap): (simd<u8, 32>, simd<u8, 32>) = (std.simd.u8x32.splat(0), std.simd.u8x32.splat(top))
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v: simd<u8, 32> = std.simd.u8x32.load(xs, i)
+        lo = std.simd.u8x32.min(lo, v)
+        hi = std.simd.u8x32.max(hi, v)
+        i += 32
+        // Compressed video and images hit both ends almost immediately.
+        if i & 1023 == 0 && (lo == zero).any() && (hi == cap).any() { return (0, top.to_u64()) }
+    }
+    let (la, ha) = (std.simd.u8x32.to_array(lo), std.simd.u8x32.to_array(hi))
+    let (a, b): (u8, u8) = (255, 0)
+    if i > 0 { for k in 0..32 { if la[k] < a { a = la[k] }; if ha[k] > b { b = ha[k] } } }
+    while i < n { let x: u8 = xs[i]; if x < a { a = x }; if x > b { b = x }; i += 1 }
+    (a.to_u64(), b.to_u64())
+}
+
+fn bounds_u32(xs: [u8], n: u64, sign: u32) -> (u64, u64) {
+    let flip: simd<u32, 8> = std.simd.u32x8.splat(sign)
+    let (lo, hi): (simd<u32, 8>, simd<u32, 8>) = (std.simd.u32x8.splat(std.u32.MAX), std.simd.u32x8.splat(0))
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v: simd<u32, 8> = std.simd.u32x8.load(xs, i * 4) ^ flip
+        lo = std.simd.u32x8.min(lo, v)
+        hi = std.simd.u32x8.max(hi, v)
+        i += 8
+    }
+    let (a, b): (u32, u32) = (std.simd.u32x8.reduce_min(lo), std.simd.u32x8.reduce_max(hi))
+    while i < n { let x: u32 = u32_at(xs, i) ^ sign; if x < a { a = x }; if x > b { b = x }; i += 1 }
+    ((a ^ sign).to_u64(), (b ^ sign).to_u64())
+}
+
+/// With the sign turned over, signed numbers are in the same order as unsigned ones.
+@inline(always)
+fn bounds_of(xs: [u8], n: u64, w: u64, sign: u64) -> (u64, u64) {
+    let (lo, hi): (u64, u64) = (std.u64.MAX, 0)
+    for i in 0..n {
+        let x: u64 = (if w == 8 { std.bytes.load_u64_le(xs, i * 8) } else { std.bytes.load_u32_le(xs, i * 4).to_u64() }) ^ sign
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+    }
+    (lo ^ sign, hi ^ sign)
+}
+
+fn bounds_f32(xs: [u8], n: u64) -> Option<(u64, u64)> {
+    let (lo, hi): (simd<f32, 8>, simd<f32, 8>) = (std.simd.f32x8.splat(std.f32.INFINITY), std.simd.f32x8.splat(std.f32.NEG_INFINITY))
+    let i: u64 = 0
+    // NaN comes first in these, so that the other one wins.
+    while i + 8 <= n { let v: simd<f32, 8> = std.simd.f32x8.load(xs, i * 4); lo = std.simd.f32x8.min(v, lo); hi = std.simd.f32x8.max(v, hi); i += 8 }
+    let (a, b): (f32, f32) = (std.simd.f32x8.reduce_min(lo), std.simd.f32x8.reduce_max(hi))
+    while i < n { let x: f32 = std.f32.from_bits(u32_at(xs, i)); if x < a { a = x }; if x > b { b = x }; i += 1 }
+    if a > b { return .None }
+    .Some((if a == 0.0 { first_zero(xs, n, 4) } else { std.f32.to_bits(a).to_u64() }, if b == 0.0 { first_zero(xs, n, 4) } else { std.f32.to_bits(b).to_u64() }))
+}
+
+fn bounds_f64(xs: [u8], n: u64) -> Option<(u64, u64)> {
+    let (lo, hi): (simd<f64, 4>, simd<f64, 4>) = (std.simd.f64x4.splat(std.f64.INFINITY), std.simd.f64x4.splat(std.f64.NEG_INFINITY))
+    let i: u64 = 0
+    while i + 4 <= n { let v: simd<f64, 4> = std.simd.f64x4.load(xs, i * 8); lo = std.simd.f64x4.min(v, lo); hi = std.simd.f64x4.max(v, hi); i += 4 }
+    let (a, b): (f64, f64) = (std.simd.f64x4.reduce_min(lo), std.simd.f64x4.reduce_max(hi))
+    while i < n { let x: f64 = std.f64.from_bits(u64_at(xs, i)); if x < a { a = x }; if x > b { b = x }; i += 1 }
+    if a > b { return .None }
+    .Some((if a == 0.0 { first_zero(xs, n, 8) } else { std.f64.to_bits(a) }, if b == 0.0 { first_zero(xs, n, 8) } else { std.f64.to_bits(b) }))
+}
+
+/// 0 and -0 are equal, so of those the first one counts.
+fn first_zero(xs: [u8], n: u64, w: u64) -> u64 {
+    let sign: u64 = 1u64 << (w * 8 - 1)
+    for i in 0..n { let x: u64 = bits_at(xs, i, w); if x & ~sign == 0 { return x } }
+    0
+}

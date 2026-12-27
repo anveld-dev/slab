@@ -1,0 +1,69 @@
+/// `-` in what's typed: standard input where a file is read, and standard output where one is made.
+namespace slab.bench.pipes
+
+const HALF: str = "What came in stops before the end of the recording, or is damaged, so whatever sent it probably failed. If that's all there is of it, save it in a file first and use that."
+
+/// The files someone named, with standard input ready to be read if it's one of them. `any` is for a command that's
+/// there to look at damaged files. Everyone else gets either all of it, or an error.
+pub fn inputs(files: Vec<str>, any: bool) -> Vec<str> needs { std.sys.Env, std.os.Libc, std.sys.Random, std.tasks.Tasks, slab.Mem } fails { std.os.Errno, slab.Refused } {
+    let n: u64 = 0
+    for f in files { if f == "-" { n += 1 } }
+    if n == 0 { return files.clone() }
+    if n > 1 { fail slab.Refused { why: "Standard input can only be used once, so there can only be one `-`." } }
+    if slab.take_in(std.sys.temp_dir())? && !any && !slab.all_came()? { fail slab.Refused { why: HALF } }
+    [if f == "-" { slab.IN.clone() } else { f.clone() } for f in files]
+}
+
+/// For commands that go through a recording from start to end. Over a network that would take forever.
+pub fn on_disk(path: str) fails { slab.Refused } {
+    if slab.is_web(path) { fail slab.Refused { why: "This needs the whole recording, so download it first. `slab info`, `ask`, `table` and `clips` can use an address as it is." } }
+}
+
+/// Where someone wants a new file.
+pub fn output(to: str) -> str needs { std.sys.Env, slab.Mem } fails { slab.Refused } {
+    if to == "-" { return slab.out_by(std.sys.temp_dir())? }
+    if slab.is_web(to) { fail slab.Refused { why: "This can't save to a web address. Save it in a file, then upload that." } }
+    // That's how standard output is spelled inside.
+    if slab.is_out(to) { "${to[0..to.len() - 2]}-" } else { to.clone() }
+}
+
+/// The same for commands that go by the order of what's typed. Nothing if that isn't possible, and then it has
+/// said why.
+pub fn hook_up(a: Vec<str>) -> Option<Vec<str>> needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Random, std.tasks.Tasks, slab.Mem } {
+    let n: u64 = a.len()
+    // How many files are read, and whether one is made after them.
+    let (reads, makes) = match if n > 1 { a[0] } else { "" } {
+        "import" | "mcap-import" | "tidy" | "repair" => (1u64, n > 2),
+        "export" | "mcap-export" => (n - 2, true),
+        "parquet" => (n - 2, false),
+        "info" | "check" => (1u64, false),
+        _ => return .Some(a.clone()),
+    }
+    try {
+        let out: Vec<str> = [a[0].clone()]
+        if a[0] != "info" { for x in a.slice(1, 1 + reads) { on_disk(x)? } }
+        let to: Option<str> = if makes { .Some(output(a[1 + reads])?) } else { .None }
+        for x in inputs(a.slice(1, 1 + reads), a[0] == "check" || a[0] == "repair")? { out.push(x.clone()) }
+        if to is .Some(x) { out.push(x.clone()) }
+        for i in out.len()..n { out.push(a[i].clone()) }
+        .Some(move out)
+    } catch {
+        slab.Refused { why } => { std.sys.Stdio.eprintln(why); .None },
+        std.os.Errno { code } => { std.sys.Stdio.eprintln("Standard input can't be read: ${std.os.Errno { code }.message()}."); .None },
+    }
+}
+
+/// Says something, but never in the middle of a recording.
+pub fn tell(to: str, s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { if slab.is_out(to) { std.sys.Stdio.eprintln(s) } else { std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))? } }
+
+/// What went wrong with the system, if it has to do with this. `a` is what was typed, or what `hook_up` made of it.
+pub fn what_failed(a: Vec<str>, code: i32) -> Option<str> needs { std.sys.Env } {
+    if code == std.os.EPIPE { return .Some("Whatever was reading this stopped before the end, so it didn't get all of it.") }
+    if code != std.os.ENOSPC { for x in a { if slab.is_web(x) { return slab.far_trouble(code) } }; return .None }
+    for i in 0..a.len() {
+        if slab.is_out(a[i]) || a[i] == "--out=-" || (i > 0 && a[i] == "-" && (a[i - 1] == "-o" || a[i - 1] == "--out")) {
+            return .Some("The disk is full. If that's the one with ${std.sys.temp_dir()}, where part of it is kept while it's made: set TMPDIR to a folder with more room.")
+        }
+    }
+    .None
+}

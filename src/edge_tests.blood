@@ -1,0 +1,336 @@
+/// Several threads, damage in big runs, fetching from far away, and the logger.
+namespace slab
+
+fn same_in_threads(parts: Vec<Part>, a: Ask, mut pool: ParPool) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
+    let want: Table = table(parts, a.clone())?
+    for threads in [2u64, 3] {
+        let laid: LaidPar = lay_par(parts, a.clone(), threads, mut pool)?
+        let got: Table = laid.copied()
+        laid.release(mut pool)
+        assert got.times == want.times && got.fields.len() == want.fields.len() && got.others.len() == want.others.len()
+        for k in 0..got.fields.len() { assert got.fields[k].mixed == want.fields[k].mixed && got.fields[k].spread().same(want.fields[k].spread()) }
+        for k in 0..got.others.len() { assert got.others[k].same(want.others[k]) }
+    }
+}
+
+test "several threads give the same tables as one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let pool: ParPool = ParPool.new()
+        // Clears, values with no clock, and the very last moment there is.
+        let p: Vec<Part> = []
+        defer close_all(move p)
+        p.push(part_of([("/a", "x", .Some(10), 1, 1), ("/a", "x", .Some(30), 3, 2), ("/b", "y", .Some(20), 7, 4), ("/s", "x", .None, 9, 5), ("/b", "y", .Some(std.i64.MAX), 2, 6)], 1)?)
+        p.push(part_of([("/a", CLEAR, .Some(40), 0, 7), ("/", CLEAR, .Some(50), 1, 8), ("/b", "y", .Some(60), 6, 9), ("/s", CLEAR, .Some(25), 0, 4)], 2)?)
+        let fields: Vec<(str, str)> = [("/a", "x"), ("/b", "y"), ("/s", "x")]
+        for fill in [false, true] { for k in 0u64..3 {
+            same_in_threads(p, ask_for(fields, fill, .Given(k)), mut pool)?
+            same_in_threads(p, ask_for(fields, fill, .Shown(k)), mut pool)?
+            same_in_threads(p, ask_for(fields, fill, .All), mut pool)?
+        } }
+        let seed: u64 = 4711
+        for round in 0u64..40 {
+            let shapes: Vec<Field> = [Field.new("x", "", .U32), any_field(2, mut seed), any_field(1, mut seed)]
+            shapes[1].name = "y"; shapes[2].name = "z"
+            let q: Vec<Part> = []
+            defer close_all(move q)
+            for i in 0..1 + round % 2 { q.push(Part.new(any_part(i + 1, shapes, mut seed)?)?) }
+            for fill in [false, true] { for keep in 0..3 {
+                let which: u64 = next_rand(mut seed) % 5
+                let a: Ask = ask_for([("/a", "x"), ("/a/b", "y"), ("/c", "x"), ("/a", "z"), ("/a", "x")], fill, if keep == 0 { .All } else if keep == 1 { .Given(which) } else { .Shown(which) })
+                a.from_above = round % 3 == 0
+                if round % 4 == 0 { a.others.push("u") }
+                same_in_threads(q, a, mut pool)?
+                a.from = (next_rand(mut seed) % 20).to_i64()
+                a.to = a.from + (next_rand(mut seed) % 30).to_i64()
+                same_in_threads(q, a, mut pool)?
+                a.at = .Some([5, 17, -3, 39, 5])
+                same_in_threads(q, a, mut pool)?
+            } }
+        }
+    }
+}
+
+test "damage in big runs is noticed, however they're read" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let seed: u64 = 616
+        let n: u64 = 40_000
+        let names: Vec<str> = ["raw", "steady", "words"]
+        let s: Schema = on_t("/a")
+        for k in 0..3 { s.field(names[k], "", [Kind.U64, Kind.U64, Kind.Text][k]) }
+        let (t, raw, steady): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        let words: Column = Column.new(.Text)
+        for i in 0..n { t.push(i); raw.push(next_rand(mut seed)); steady.push(i * 3 + next_rand(mut seed) % 100_000); words.push_blob(std.bytes.of_str("row ${next_rand(mut seed) % 9999}")) }
+        let right: Vec<Column> = [col(.U64, raw), col(.U64, steady), move words]
+        // Four blocks, so that threads have something to share.
+        let blocks: Vec<(Schema, Vec<Column>)> = []
+        for b in 0u64..4 {
+            let cols: Vec<Column> = [col(.I64, t[b * 10_000..b * 10_000 + 10_000])]
+            for x in right { let c: Column = Column.new(x.kind); c.append(x, b * 10_000, b * 10_000 + 10_000); cols.push(move c) }
+            blocks.push((s.clone(), move cols))
+        }
+        let f: Vec<u8> = file_of(blocks)?
+        let few: Ask = ask_for([("/a", "raw"), ("/a", "steady"), ("/a", "words")], false, .All)
+        let moments: Vec<i64> = []
+        for j in 0i64..40 { moments.push(j * 1000 + 500) }
+        few.at = .Some(move moments)
+        let pool: ParPool = ParPool.new()
+        let kit: Kit = Kit.new()
+        let (noticed, bad_scans, parts_seen): (u64, u64, u64) = (0, 0, 0)
+        for go in 0u64..60 {
+            let g: Vec<u8> = f.clone()
+            // The first one's left alone.
+            if go > 0 {
+                let at: u64 = FILE_HEADER + next_rand(mut seed) % (f.len() - FILE_HEADER)
+                // Every third time it's one of the few values the table below wants.
+                if go % 3 == 0 {
+                    let v: u64 = right[0].bits(go % 40 * 1000 + 500)
+                    at = FILE_HEADER
+                    while at + 8 < f.len() && std.bytes.load_u64_le(f, at) != v { at += 1 }
+                    assert at + 8 < f.len()
+                }
+                g[at] ^= (1 + next_rand(mut seed) % 255).to_u8()
+            }
+            let q: Option<Part> = try Part.new(move g)
+            let .Some(one) = q else { noticed += 1; continue }
+            // Opening says so if it had to leave the block out.
+            let fine: bool = one.o.clean
+            let p: Vec<Part> = []
+            defer close_all(move p)
+            p.push(move one)
+            // It's the same file as last time as far as anyone can tell, so blocks kept from then would do.
+            kit.shut()
+            if !fine { noticed += 1; continue }
+            let hurt: bool = false
+            for k in 0..3 {
+                let name: Name = Name { app: "app", recording: "run", path: "/a", field: names[k].clone(), is_layout: false }
+                // All of it, then a few rows from each part of it.
+                for j in 0u64..41 {
+                    let (a, b): (u64, u64) = if j == 0 { (0, n) } else { ((j - 1) * 1000 + 500, (j - 1) * 1000 + 503) }
+                    let r: Option<Option<Rows>> = try between_in(p, mut kit, name, "t", a.to_i64(), b.to_i64())
+                    let .Some(x) = r else { hurt = true; continue }
+                    let .Some(rows) = x else { assert false; return }
+                    let want: Column = Column.new(right[k].kind)
+                    want.append(right[k], a, b)
+                    assert rows.n == b - a && rows.cols[1].same(want)
+                }
+            }
+            // A table of a few moments reads only the parts it needs.
+            let some: Option<Table> = try table(p, few.clone())
+            if some is .Some(x) {
+                for k in 0..3 { for j in 0u64..40 {
+                    let (got, want): (Column, Column) = (Column.new(right[k].kind), Column.new(right[k].kind))
+                    got.append(x.fields[k].values, x.fields[k].rows[j].to_u64(), x.fields[k].rows[j].to_u64() + 1); want.append(right[k], j * 1000 + 500, j * 1000 + 501)
+                    assert got.same(want)
+                } }
+            } else { assert hurt; parts_seen += 1 }
+            for threads in [1u64, 3] {
+                let r: Option<(u64, Vec<ScanWorker>)> = try scan_par(p[0], threads, false, mut pool)
+                if move r is .Some(x) { release_scan(move x.1, mut pool); assert !hurt } else { assert go > 0; bad_scans += 1 }
+            }
+            if hurt { noticed += 1 }
+        }
+        assert noticed > 40 && bad_scans > 40 && parts_seen > 10
+    }
+}
+
+/// Blocks far too big to come with the first read: the finished file and nothing else.
+fn big_file() -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(77, 4)
+    let c: u32 = { let s: Schema = on_t("/big"); s.field("v", "", .U8); w.describe(s)? }
+    let seed: u64 = 5
+    for i in 0u64..40 {
+        let (t, v): (Vec<u8>, Vec<u8>) = ([], [])
+        for j in 0..60_000u64 { t.push_u64_le(i * 60_000 + j); v.push((next_rand(mut seed) % 256).to_u8()) }
+        let _ = w.add(c, [Column.of(.I64, move t), Column.of(.U8, move v)])?
+    }
+    w.close()?
+    w.take()
+}
+
+test "from far away, all that's needed is asked for, and from the right place" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = big_file()?
+        let packed: Vec<u8> = seal_front(data)?
+        let f: Front = front_of(packed)?
+        let o: Opened = open(data)?
+        let (seed, later): (u64, u64) = (31, 0)
+        assert f.have < packed.len()
+        for go in 0u64..400 {
+            // Often right where two pieces meet.
+            let h: Extent = f.spans[next_rand(mut seed) % f.spans.len()]
+            let a: u64 = if go % 2 == 0 { h.lo } else { h.lo + next_rand(mut seed) % (h.hi - h.lo) }
+            // Only blocks are kept, so that's how far it can go.
+            let k: Block = [k for k in o.blocks if k.at <= a && a < k.end()][0]
+            let b: u64 = std.num.min(k.end(), a + 1 + next_rand(mut seed) % 200_000)
+            let asked: Vec<(u64, u64)> = []
+            f.plan(a, b, mut asked)
+            for k in 0u64..40 {
+                let x: u64 = if k == 0 { a } else if k == 1 { b - 1 } else { a + next_rand(mut seed) % (b - a) }
+                let i: u64 = f.locate(x)
+                assert f.spans[i].lo <= x && x < f.spans[i].hi
+                if f.spans[i].at < f.soft { continue }
+                let at: u64 = f.place(x)
+                assert packed[at] == data[x]
+                let got: bool = at < f.have
+                if !got { later += 1 }
+                for r in asked { got = got || (at >= r.0 && at < r.1) }
+                assert got
+            }
+        }
+        assert later > 1000
+    }
+}
+
+/// Every row of a channel, in the order it's in the file.
+fn as_written(p: Part, channel: u32) -> (Vec<u64>, Vec<u64>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let (t, v): (Vec<u64>, Vec<u64>) = ([], [])
+    for k in p.o.blocks { if k.channel == channel { let c: Vec<Column> = p.everything(k)?; for i in 0..k.rows.to_u64() { t.push(c[0].bits(i)); v.push(c[1].bits(i)) } } }
+    (move t, move v)
+}
+
+test "the logger keeps every row in order, and only promises what's in the file" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("log.slab")?
+        let (a, b): (Schema, Schema) = (on_t("/a"), on_t("/b"))
+        a.field("x", "", .U32); b.field("y", "", .F64)
+        let fd: std.os.Fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 420)?
+        defer std.os.close_quiet(move fd)
+        let l: Logger = Logger.start(fd, path, 5, [a.clone(), b.clone()], 2)?
+        let (t, v): (Vec<Vec<u64>>, Vec<Vec<u64>>) = ([[], []], [[], []])
+        for i in 0u64..9000 {
+            let c: u64 = if i % 3 == 0 { 1 } else { 0 }
+            let bits: u64 = if c == 1 { (i.to_f64() / 7.0).to_bits() } else { i % 977 }
+            // Now and then a few rows come as columns instead.
+            if i % 1000 == 700 {
+                l.columns(fd, c.to_u32(), [col(.I64, [i * 2, i * 2 + 1]), col(if c == 1 { .F64 } else { .U32 }, [bits, bits])])?
+                for k in 0u64..2 { t[c].push(i * 2 + k); v[c].push(bits) }
+            } else { l.row(fd, c, [i * 2, bits])?; t[c].push(i * 2); v[c].push(bits) }
+            if i == 10 { assert l.saved == 0; l.tick(fd, l.began + SAVE_EVERY - 1)?; assert l.saved == 0; l.tick(fd, l.began + SAVE_EVERY)?; assert l.saved == 11 }
+            if i % 2500 == 2499 || i == 10 {
+                l.flush(fd, false)?
+                assert l.saved == t[0].len() + t[1].len()
+                let p: Part = Part.load(path)?
+                defer Part.close(move p)
+                for k in 0..2 { let (x, y) = as_written(p, k.to_u32())?; assert x == t[k] && y == v[k] }
+            }
+        }
+        for wrong in [(2u64, 2u64), (0, 1)] { let r: Option<()> = try l.row(fd, wrong.0, [1u64, 2][0..wrong.1]); assert r.is_none() }
+        l.flush(fd, true)?
+        assert l.stats().rows == t[0].len() + t[1].len() && l.stats().saved == l.stats().rows
+        let p: Part = Part.load(path)?
+        defer Part.close(move p)
+        assert p.o.clean
+        for k in 0..2 { let (x, y) = as_written(p, k.to_u32())?; assert x == t[k] && y == v[k] }
+    }
+}
+
+test "batches all arrive in order through the writing thread, and a full disk stops it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let s: Schema = on_t("/a")
+        s.field("x", "", .U32)
+        for full in [false, true] {
+            let path: str = if full { "/dev/full" } else { d.join("batch.slab")? }
+            let fd: std.os.Fd = std.os.open(path, if full { std.os.O_WRONLY } else { std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC }, 420)?
+            defer std.os.close_quiet(move fd)
+            // Room for a few batches at a time, so the sender has to wait.
+            let b: Batches = Batches.new(20_000)
+            defer Batches.release(move b)
+            let (t, v): (Vec<u64>, Vec<u64>) = ([], [])
+            let refused: bool = false
+            scope {
+                let writer = fork { b.run(fd, path, 6, [s.clone()], 1, false) }
+                for i in 0u64..200 {
+                    let (x, y): (Vec<u64>, Vec<u64>) = ([], [])
+                    for j in 0u64..300 { x.push(i * 300 + j); y.push((i * j) % 1009) }
+                    if !b.columns(0, [col(.I64, x), col(.U32, y)]) { refused = true; break }
+                    for j in 0..300 { t.push(x[j]); v.push(y[j]) }
+                }
+                b.close()
+                match std.tasks.Task.join(move writer) {
+                    .Ok(r) => { if full { assert r.error == 28 && r.saved == 0 && refused } else { assert r.error == 0 && r.why == "" && r.rows == 60_000 && r.saved == 60_000 && !refused } },
+                    .Err(_) => { assert false },
+                }
+            }
+            if full { continue }
+            let p: Part = Part.load(path)?
+            defer Part.close(move p)
+            let (x, y) = as_written(p, 0)?
+            assert p.o.clean && x == t && y == v
+        }
+    }
+}
+
+/// A finished file like any other from the same robot, except for its values.
+fn plain_part(id: u64, plus: u64) -> Part fails { Refused, Damaged, Unsupported } {
+    let s: Schema = on_t("/a")
+    s.field("x", "", .U32)
+    let w: Writer = Writer.new(id, 2)
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    for b in 0u64..4 {
+        let (t, x): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in 0u64..100 { t.push(b * 100 + i); x.push(b * 100 + i + plus) }
+        let _ = w.add(w.describe(s)?, [col(.I64, t), col(.U32, x)])?
+    }
+    w.close()?
+    Part.new(w.take())?
+}
+
+fn seen_at(mut m: Memory, n: Name, t: i64) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let f: u64 = m.find(n, "t", false)?
+    let .Some(v) = m.at(f, t) else { fail Damaged { at: 0 } }
+    m.value(v).bits(0)
+}
+
+test "memory kept from one recording never answers for the next" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let kit: Kit = Kit.new()
+        let pool: ParPool = ParPool.new()
+        let n: Name = Name { app: "app", recording: "run", path: "/a", field: "x", is_layout: false }
+        for go in 1u64..5 {
+            let plus: u64 = go * 1000
+            let p: Vec<Part> = []
+            defer close_all(move p)
+            p.push(plain_part(go, plus)?)
+            let .Some(f) = latest_in(p, mut kit, n, "t", 50, false)? else { assert false; return }
+            assert f.value.bits(0) == 50 + plus
+            let .Some(r) = between_in(p, mut kit, n, "t", 0, 400)? else { assert false; return }
+            assert r.n == 400 && r.cols[1].bits(350) == 350 + plus
+            let .Some(s) = series(p, n, "t", 0, 400, mut kit)? else { assert false; return }
+            assert s.rows(kit).cols[1].bits(250) == 250 + plus
+            Series.done(move s, mut kit)
+            for threads in [1u64, 3] {
+                let laid: LaidPar = lay_par(p, ask_for([("/a", "x")], false, .All), threads, mut pool)?
+                let got: Table = laid.copied()
+                laid.release(mut pool)
+                assert got.times.len() == 400 && got.fields[0].values.bits(got.fields[0].rows[150].to_u64()) == 150 + plus
+            }
+            let m: Memory = Memory.load_with([plain_part(go, plus)?], std.mem.replace(mut kit, Kit.new()))?
+            let got: Option<u64> = try seen_at(mut m, n, 77)
+            kit = Memory.close(move m)
+            assert got == .Some(77 + plus)
+        }
+        for go in 1u64..6 {
+            // Films with keyframes in other places.
+            let f: Vec<u8> = a_film([true, go % 2 == 0, go % 3 == 0, false], [], true)?
+            let w: Writer = Writer.new(go * 7919, 2)
+            let film: Vec<u8> = []
+            tidy(f, open(f)?, true, mut w)?
+            w.close()?
+            film.push_bytes(w.take())
+            let p: Vec<Part> = []
+            defer close_all(move p)
+            p.push(Part.new(move film)?)
+            let cam: Name = Name { app: "app", recording: "run", path: "/cam", field: "", is_layout: false }
+            let .Some(want) = clip(p, cam, "t", 40, true)? else { assert false; return }
+            match video_at(p, cam, "t", 40, true, mut kit)? {
+                .InPlace(x) => { assert alike(x.frames.rows(kit), want.rows); Series.done(move x.frames, mut kit) },
+                .Copied(c) => { assert alike(c.rows, want.rows) },
+                .Empty => { assert false },
+            }
+        }
+    }
+}

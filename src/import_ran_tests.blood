@@ -1,0 +1,41 @@
+namespace slab
+
+const S: i64 = 1_000_000_000
+
+/// The stretches of some rows of one signal, in seconds from the start of `at`.
+fn stretched(rows: Vec<i64>) -> str {
+    let all: Vec<Burst> = []
+    let (from, to, n): (i64, i64, u64) = (rows[0], rows[0], 1)
+    for i in 1..rows.len() { if rows[i] - to <= S { to = rows[i]; n += 1 } else { all.push(Burst.of(from, to, n)); from = rows[i]; to = rows[i]; n = 1 } }
+    all.push(Burst.of(from, to, n))
+    std.text.join(["${(x.0 - rows[0]) / S}-${(x.1 - rows[0]) / S}" for x in stretches_of(all)], " ")
+}
+
+/// `n` rows, `every` so many nanoseconds, from `at` seconds on.
+fn rows_from(at: i64, n: i64, every: i64) -> Vec<i64> { [1_700_000_000 * S + at * S + i * every for i in 0..n] }
+
+fn one_after_another(all: Vec<Vec<i64>>) -> Vec<i64> { let out: Vec<i64> = []; for x in all { out.append_cloned(x) }; out }
+
+test "import ran: a silence is a pause unless it's how the recording is" {
+    let all: Vec<(str, Vec<i64>, str)> = [
+        ("100 a second", rows_from(0, 1000, S / 100), "0-9"),
+        ("a pause of 20 s in that", one_after_another([rows_from(0, 1000, S / 100), rows_from(30, 1000, S / 100)]), "0-9 30-39"),
+        ("a battery once a minute", rows_from(0, 10, 60 * S), "0-540"),
+        ("only three of those silences", rows_from(0, 4, 60 * S), "0-0 60-60 120-120 180-180"),
+        ("a battery that stopped for four minutes", one_after_another([rows_from(0, 10, 60 * S), rows_from(780, 10, 60 * S)]), "0-540 780-1320"),
+        ("silences of over five minutes", rows_from(0, 10, 301 * S), "0-0 301-301 602-602 903-903 1204-1204 1505-1505 1806-1806 2107-2107 2408-2408 2709-2709"),
+        ("a second at each trigger", one_after_another([rows_from(60 * i, 100, S / 100) for i in 0..6i64]), "0-0 60-60 120-120 180-180 240-240 300-300"),
+        ("a few messages at a time", one_after_another([rows_from(60 * i, 8, S / 10) for i in 0..6i64]), "0-300"),
+    ]
+    for (name, rows, want) in all { std.r#test.assert_eq(name, stretched(rows), want) }
+    // Rows from 1970 are from before the clock was set. If there's nothing else, that's when it ran.
+    std.r#test.assert_eq("set late", stretched(one_after_another([[5 * S], rows_from(0, 100, S / 10)])), "1699999995-1700000004")
+    std.r#test.assert_eq("never set", stretched([5 * S, 5 * S + 1]), "0-0")
+}
+
+test "import ran: what two clocks share is only when both ran" {
+    let (a, b): (Ran, Ran) = (Ran { clock: "a", all: [(0, 10), (20, 30), (40, 50)] }, Ran { clock: "b", all: [(5, 25), (30, 30), (51, 60)] })
+    assert a.shared(b).all == [(5, 10), (20, 25), (30, 30)] && b.shared(a).all == a.shared(b).all
+    assert a.shared(Ran { clock: "", all: [] }).all.is_empty() && a.shared(a).all == a.all
+    assert a.has_all(20, 30) && !a.has_all(10, 20) && !a.has_all(31, 31) && a.has_none(11, 19) && !a.has_none(11, 20) && a.has_none(-5, -1)
+}

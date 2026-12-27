@@ -1,0 +1,332 @@
+/// Units have to survive a rewrite by Rerun, which drops every note it doesn't know, and only go to their own rows.
+namespace slab
+
+const RIG: (str, str) = ("rig", "run")
+
+/// Rows on the path `/a` of a recording, with a value `v` in this unit from `from` on. Every `id` has rows of its own.
+fn in_unit(id: u64, name: (str, str), unit: str, from: u64) -> Vec<u8> fails { Refused } {
+    let s: Schema = Schema.new("/a")
+    s.clock("t")
+    s.field("v", unit, .F64)
+    of_one(id, name, s, [col(.I64, [from, from + 1, from + 2]), floats([1.5, 2.5, 3.5])])?
+}
+
+fn floats(v: [f64]) -> Column { let c: Column = Column.new(.F64); for x in v { c.push_bits(x.to_bits()) }; c }
+
+fn of_one(id: u64, name: (str, str), s: Schema, cols: Vec<Column>) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    let _ = w.record(Recording { app: name.0.clone(), name: name.1.clone(), is_layout: false, notes: [] }, .None)?
+    let _ = w.add(w.describe(s)?, cols)?
+    w.close()?
+    w.take()
+}
+
+/// A chunk as Rerun has it in memory.
+struct Theirs { store: Vec<u8>, s: Schema, cols: Vec<Column> }
+
+/// What `rerun rrd optimize` makes of an `.rrd`: its columns only keep Rerun's own notes, chunks of one path become one,
+/// and they're in the order of their IDs. The recordings come first.
+fn optimized(f: Vec<u8>) -> Vec<u8> fails { Refused } {
+    let out: Vec<u8> = f[0..12].to_vec()
+    let all: Vec<Theirs> = []
+    let same: Vec<(str, Vec<u8>)> = []
+    for y in slab.rrd.scan(f, 0, f.len(), false, 1 << 40).all {
+        let raw: Vec<u8> = f[y.from - 16..y.to].to_vec()
+        match slab.rrd.open_up(f, y, 0) {
+            .Chunk(id, _, s, cols, _, _) => {
+                let store: Vec<u8> = slab.rrd.store_bytes(Recording { app: id.app.clone(), name: id.name.clone(), is_layout: false, notes: [] })
+                let t: Schema = bare(s)
+                let k: u64 = 0
+                while k < all.len() && !(all[k].store == store && joins(all[k].s, t)) { k += 1 }
+                if k == all.len() { all.push(Theirs { store: move store, s: move t, cols: cols.clone() }) } else { all[k].join(t, cols) }
+            },
+            .Note(_, _, _) => out.push_bytes(raw),
+            .Units(_, _) => same.push(("0", move raw)),
+            _ => same.push(("1", move raw)),
+        }
+    }
+    same.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    for x in same { if x.0 == "0" { out.push_bytes(x.1) } }
+    let n: u64 = 0
+    for x in all { n += 1; out.push_bytes(slab.rrd.arrow_message(x.s, x.cols.clone(), x.store, slab.rrd.Marks { hi: 1 << 60, lo: n, first_row: 0 })?.0) }
+    for x in same { if x.0 == "1" { out.push_bytes(x.1) } }
+    // An end without an index. Without one the file would be cut off.
+    slab.rrd.put_message(mut out, 0, [])
+    out
+}
+
+/// Without what Rerun forgets: any note on a column that isn't its own, and all of those on the items of its list.
+fn bare(s: Schema) -> Schema {
+    let t: Schema = s.clone()
+    // Real optimize drops our schema-level provenance as well as field units.
+    t.notes = [x.clone() for x in t.notes if x.0 != DERIVED]
+    for i in t.first_value()..t.fields.len() {
+        t.fields[i].unit = ""
+        t.fields[i].notes = [n.clone() for n in t.fields[i].notes if n.0.starts_with("rerun:") || n.0.starts_with("arrow:")]
+        if t.fields[i].kids.len() == 1 { t.fields[i].kids[0].unit = ""; t.fields[i].kids[0].notes = [] }
+    }
+    t
+}
+
+/// Rerun joins chunks of one path with the same timelines, if the columns in both are of the same type.
+fn joins(a: Schema, b: Schema) -> bool {
+    if a.path != b.path || a.clocks != b.clocks { return false }
+    for i in 0..a.clocks.to_u64() { if a.fields[i] != b.fields[i] { return false } }
+    for f in b.fields { if a.find(f.name) is .Some(k) { if a.fields[k] != f { return false } } }
+    true
+}
+
+fn Theirs.join(mut x: Theirs, s: Schema, cols: Vec<Column>) {
+    let (had, more): (u64, u64) = (x.cols[0].len(), cols[0].len())
+    for i in 0..s.fields.len() {
+        let k: Option<u64> = if i < s.first_value() { .Some(i) } else { x.s.find(s.fields[i].name) }
+        if k is .Some(j) { x.cols[j].append(cols[i], 0, more); continue }
+        let c: Column = cols[i].like()
+        for _ in 0..had { c.push_null() }
+        c.append(cols[i], 0, more)
+        x.s.fields.push(s.fields[i].clone())
+        x.cols.push(move c)
+    }
+    for c in mut x.cols { while c.len() < had + more { c.push_null() } }
+}
+
+/// Every value in a file, with its unit: `run /a v 0 1.5 V`. A list says the unit of its items after a `/`.
+fn values_in(f: Vec<u8>) -> Vec<str> fails { Damaged, Unsupported } {
+    let o: Opened = open(f)?
+    let out: Vec<str> = []
+    for i in 0..o.blocks.len() {
+        let s: view Schema = o.schemas[o.blocks[i].channel.to_u64()]
+        let cols: Vec<Column> = all_columns(f, o, i)?
+        for k in s.first_value()..s.fields.len() {
+            let field: view Field = s.fields[k]
+            let unit: str = if field.kids.len() == 1 && field.kids[0].unit != "" { "${field.unit}/${field.kids[0].unit}" } else { field.unit.clone() }
+            for j in 0..cols[k].len() {
+                if cols[k].is_null(j) { continue }
+                let (a, b) = if cols[k].kind is .List { cols[k].range_at(j) } else { (0u64, 0u64) }
+                for q in a..b { out.push("${o.recordings[s.recording.to_u64()].name} ${s.path} ${field.name} ${cols[0].bits(j)} ${plot_value(cols[k].kids[0].kind, cols[k].kids[0].bits(q))} $unit") }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The unit of every channel's `v`.
+fn units_of_v(f: Vec<u8>) -> Vec<str> fails { Damaged, Unsupported } {
+    let out: Vec<str> = []
+    for s in open(f)?.schemas { if s.find("v") is .Some(i) { out.push(s.fields[i].unit.clone()) } }
+    out.sort()
+    out
+}
+
+test "rrd units: they come back after Rerun has dropped them, and again after a second trip" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let first: Vec<u8> = to_rrd(in_unit(70, RIG, "V", 0)?)?
+        let there: Vec<u8> = optimized(first)?
+        // The notes are really gone.
+        for y in slab.rrd.scan(there, 0, there.len(), false, 1 << 40).all { if slab.rrd.open_up(there, y, 0) is .Chunk(_, _, s, _, _, _) { assert !s.fields.any({ f => f.unit == "V" }) } }
+        let back: Vec<u8> = from_rrd(there, 70)?
+        assert values_in(back)? == ["run /a v 0 1.5 V", "run /a v 1 2.5 V", "run /a v 2 3.5 V"]
+        // The property is for us, and isn't one of the recording's readings.
+        assert open(back)?.schemas.len() == 1
+        // From there it goes the same way as before.
+        assert values_in(from_rrd(optimized(to_rrd(back)?)?, 71)?)? == values_in(back)?
+        // Nothing changes for a file that Rerun hasn't written.
+        let own: Vec<u8> = from_rrd(first, 70)?
+        assert to_rrd(own)? == first && units_of_v(own)? == ["V"]
+    }
+}
+
+test "rrd units: a recording without any gets nothing extra, and an older file without them stays without" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let f: Vec<u8> = to_rrd(in_unit(70, RIG, "", 0)?)?
+        for y in slab.rrd.scan(f, 0, f.len(), false, 1 << 40).all { assert !(slab.rrd.open_up(f, y, 0) is .Units(_, _)) }
+        assert units_of_v(from_rrd(optimized(f)?, 9)?)? == [""]
+        let old: Vec<u8> = no_property(to_rrd(in_unit(70, RIG, "V", 0)?)?)
+        assert units_of_v(from_rrd(old, 9)?)? == ["V"]
+        assert units_of_v(from_rrd(optimized(old)?, 9)?)? == [""]
+    }
+}
+
+test "rrd units: merged calculations on a path never claim the other rows there" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let rec: Recording = Recording { app: "rig", name: "run", is_layout: false, notes: [] }
+        let w: Writer = Writer.new(706, 8)
+        let _ = w.record(rec, .None)?
+        for k in 0u64..3 {
+            let s: Schema = Schema.new("/shared")
+            s.clock("t")
+            s.field("v", "", .F64)
+            if k != 1 { s.derive_from(slab.ground_of([rec.clone()], [], 0), 100 + k, false) }
+            let _ = w.add(w.describe(s)?, [col(.I64, [k, k + 3]), floats([12.0, 24.0])])?
+        }
+        w.close()?
+        let there = optimized(to_rrd(w.take())?)?
+        let back = from_rrd(there, 801)?
+        let o = open(back)?
+        let marks: Vec<str> = []
+        for i in 0..o.blocks.len() {
+            let s: view Schema = o.schemas[o.blocks[i].channel.to_u64()]
+            let cols = all_columns(back, o, i)?
+            for j in 0..cols[0].len() { marks.push("${cols[0].bits(j)} ${s.note(DERIVED) ?? "raw"}") }
+        }
+        marks.sort()
+        assert marks == ["0 100 -", "1 raw", "2 102 -", "3 100 -", "4 raw", "5 102 -"]
+        let legacy = from_rrd(no_property(there), 802)?
+        assert !open(legacy)?.schemas.any({ s => s.is_derived() })
+    }
+}
+
+/// An `.rrd` without the property for units, as older versions wrote it.
+fn no_property(f: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = f[0..12].to_vec()
+    for y in slab.rrd.scan(f, 0, f.len(), false, 1 << 40).all { if !(slab.rrd.open_up(f, y, 0) is .Units(_, _)) { out.push_bytes(f[y.from - 16..y.to]) } }
+    out
+}
+
+test "rrd units: files about one recording keep their own, even if Rerun puts their rows in one chunk" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        // The second unit, how many files say theirs, and what the channels are in after that.
+        let cases: Vec<(str, bool, Vec<str>)> = [("V", false, ["V"]), ("mV", false, ["V", "mV"]), ("", false, ["", "V"]), ("mV", true, ["", "V"])]
+        for (unit, silent, want) in cases {
+            let (a, b): (Vec<u8>, Vec<u8>) = (to_rrd(in_unit(1_000, RIG, "V", 0)?)?, to_rrd(in_unit(5_000, RIG, unit, 10)?)?)
+            if silent { b = no_property(b) }
+            let u: str = if silent { "" } else { unit.clone() }
+            for both in [end_to_end([a.clone(), b.clone()]), end_to_end([b.clone(), a.clone()])] {
+                let there: Vec<u8> = optimized(both)?
+                let back: Vec<u8> = from_rrd(there, 9)?
+                assert units_of_v(back)? == want
+                let all: Vec<str> = ["run /a v 0 1.5 V", "run /a v 1 2.5 V", "run /a v 2 3.5 V", "run /a v 10 1.5 $u", "run /a v 11 2.5 $u", "run /a v 12 3.5 $u"]
+                all.sort()
+                assert values_in(back)? == all
+            }
+        }
+    }
+}
+
+test "rrd units: the same path in another recording or app has its own" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        // The rows have the same IDs in all three, so only the recording tells them apart.
+        let all: Vec<Vec<u8>> = [to_rrd(in_unit(70, RIG, "V", 0)?)?, to_rrd(in_unit(70, ("rig", "other"), "mV", 0)?)?, to_rrd(in_unit(70, ("bench", "run"), "", 0)?)?]
+        let back: Opened = open(from_rrd(optimized(end_to_end(all))?, 9)?)?
+        let got: Vec<str> = []
+        for s in back.schemas { let r: view Recording = back.recordings[s.recording.to_u64()]; got.push("${r.app} ${r.name} ${s.fields[s.first_value()].unit}") }
+        got.sort()
+        assert got == ["bench run ", "rig other mV", "rig run V"]
+    }
+}
+
+test "rrd units: what's on a column counts for more than a property, and two that disagree count for nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        // The same rows in both.
+        let (volts, milli): (Vec<u8>, Vec<u8>) = (to_rrd(in_unit(70, RIG, "V", 0)?)?, to_rrd(in_unit(70, RIG, "mV", 0)?)?)
+        let property: Vec<u8> = just_property(milli)
+        assert units_of_v(from_rrd(end_to_end([property.clone(), no_property(volts)]), 9)?)? == ["V"]
+        assert units_of_v(from_rrd(end_to_end([property.clone(), optimized(no_property(volts))?]), 9)?)? == ["mV"]
+        for both in [end_to_end([property.clone(), optimized(volts)?]), end_to_end([just_property(volts), optimized(milli)?])] { assert units_of_v(from_rrd(both, 9)?)? == [""] }
+        // Too late to be of use, which isn't a reason to guess.
+        assert units_of_v(from_rrd(end_to_end([optimized(no_property(milli))?, property]), 9)?)? == [""]
+    }
+}
+
+/// Only the property for units, as a file of its own.
+fn just_property(f: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = f[0..12].to_vec()
+    for y in slab.rrd.scan(f, 0, f.len(), false, 1 << 40).all { if slab.rrd.open_up(f, y, 0) is .Units(_, _) { out.push_bytes(f[y.from - 16..y.to]) } }
+    out
+}
+
+test "rrd units: of a path with different columns, each gets its own, and a list's items keep theirs" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let w: Writer = Writer.new(80, 4)
+        let _ = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: [] }, .None)?
+        let volts: Schema = Schema.new("/a b")
+        volts.clock("t")
+        volts.field("v", "V", .F64)
+        volts.field("plain", "", .F64)
+        let amps: Schema = Schema.new("/a b")
+        amps.clock("t")
+        amps.field("w", "A", .U8)
+        for kind in [Kind.F32, .U8] {
+            let l: Field = Field.new("list ${kind.width()}", "", .List)
+            l.kids.push(Field.new("", "m", kind))
+            amps.fields.push(move l)
+        }
+        let deep: Field = Field.new("deep", "", .Struct)
+        deep.kids = [Field.new("x", "rad", .F64)]
+        amps.fields.push(move deep)
+        let (x, y): (u32, u32) = (w.describe(volts)?, w.describe(amps)?)
+        for t in 0u64..2 {
+            let _ = w.add(x, [col(.I64, [t * 4, t * 4 + 1]), floats([1.0, 2.0]), floats([3.0, 4.0])])?
+            let (list, bytes, group): (Column, Column, Column) = (Column.blank(amps.fields[2]), Column.blank(amps.fields[3]), Column.blank(amps.fields[4]))
+            for v in [1.0f32, 2.0] { list.kids[0].push_bits(v.to_bits().to_u64()) }
+            list.ends.push_u32_le(2)
+            for v in [7u64, 8] { bytes.kids[0].push_bits(v) }
+            bytes.ends.push_u32_le(2)
+            group.kids[0] = floats([0.5])
+            let _ = w.add(y, [col(.I64, [t * 4 + 2]), col(.U8, [9]), move list, move bytes, move group])?
+        }
+        w.close()?
+        let f: Vec<u8> = to_rrd(w.take())?
+        let back: Opened = open(from_rrd(optimized(f)?, 9)?)?
+        // One chunk of both, and it stays one: a row that has no value isn't in another unit.
+        assert back.schemas.len() == 1 && back.blocks.len() == 1
+        for kept in [move back, open(from_rrd(f, 9)?)?] {
+            let got: Vec<str> = []
+            for s in kept.schemas { for i in s.first_value()..s.fields.len() {
+                let g: view Field = s.fields[i]
+                got.push("${g.name}=${g.unit}/${if g.kids.len() == 0 { "" } else if g.kids[0].kids.len() == 1 { g.kids[0].kids[0].unit.clone() } else { g.kids[0].unit.clone() }}")
+            } }
+            got.sort()
+            assert got == ["deep=/rad", "list 1=/m", "list 4=/m", "plain=/", "v=V/", "w=A/"]
+        }
+    }
+}
+
+test "rrd units: any rows of a recording are enough, and rows from elsewhere get none" {
+    let m: slab.rrd.Measures = slab.rrd.Measures.new("/a")
+    let volts: u64 = m.table([slab.rrd.Measure { component: "v", unit: "V", item: "" }, slab.rrd.Measure { component: "w", unit: "A", item: "" }])
+    let milli: u64 = m.table([slab.rrd.Measure { component: "v", unit: "mV", item: "" }, slab.rrd.Measure { component: "w", unit: "A", item: "" }])
+    assert m.table([m.tables[0][0].clone(), m.tables[0][1].clone()]) == volts
+    for r in [(9u64, 50u64, 10u64, milli), (0, 100, 5, volts), (0, 105, 5, volts), (9, 55, 10, volts), (0, 110, 1, milli), (0, 200, 1, volts)] { m.add(slab.rrd.Run { hi: r.0, lo: r.1, n: r.2, table: r.3 }) }
+    m.settle()
+    let near: u64 = 0
+    assert m.runs.len() == 4
+    for (hi, lo, v, w) in [(0u64, 99u64, "nobody", "nobody"), (0, 100, "V", "A"), (0, 109, "V", "A"), (0, 110, "mV", "A"), (0, 111, "nobody", "nobody"), (0, 200, "V", "A"), (1, 100, "nobody", "nobody"), (9, 49, "nobody", "nobody"), (9, 50, "", "A"), (9, 64, "", "A"), (9, 65, "nobody", "nobody"), (std.u64.MAX, std.u64.MAX, "nobody", "nobody")] {
+        let t: u64 = m.find(hi, lo, mut near)
+        let got: (str, str) = if t == slab.rrd.NOBODY { ("nobody", "nobody") } else { (slab.rrd.unit_in(m.tables[t], "v").0, slab.rrd.unit_in(m.tables[t], "w").0) }
+        assert got.0 == v && got.1 == w
+    }
+}
+
+test "rrd units: a property that makes no sense is a reading like any other, and says nothing about units" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let there: Vec<u8> = optimized(no_property(to_rrd(in_unit(70, RIG, "V", 0)?)?))?
+        let m: slab.rrd.Measures = slab.rrd.Measures.new("/a")
+        let t: u64 = m.table([slab.rrd.Measure { component: "v", unit: "V", item: "" }])
+        m.add(slab.rrd.Run { hi: 0, lo: 35, n: 3, table: t })
+        let store: Vec<u8> = slab.rrd.store_bytes(Recording { app: "rig", name: "run", is_layout: false, notes: [] })
+        for what in 0..8 {
+            let (s, cols) = slab.rrd.units_property([m.clone()])
+            // Columns: path, component, unit, item_unit, set, rows.
+            match what {
+                0 => {},
+                1 => { let _ = s.fields.remove(2)?; let _ = cols.remove(2)? },
+                2 => cols[5].kids[0].data.truncate(24),
+                3 => std.bytes.store_u64_le(mut cols[5].kids[0].data.items, 0, 7),
+                4 => std.bytes.store_u64_le(mut cols[5].kids[0].data.items, 24, std.u64.MAX),
+                5 => std.bytes.store_u64_le(mut cols[5].kids[0].data.items, 24, 0),
+                6 => std.bytes.store_u64_le(mut cols[4].kids[0].data.items, 0, 3),
+                _ => { for k in 0..6 { let c: Column = cols[k].clone(); cols[k].append(c, 0, 1) } },
+            }
+            if what == 2 { cols[5].ends = []; cols[5].ends.push_u32_le(3) }
+            let one: Vec<u8> = slab.rrd.arrow_message(s, move cols, store, slab.rrd.Marks { hi: 0, lo: 1, first_row: 1 })?.0
+            let f: Vec<u8> = there[0..12].to_vec()
+            f.push_bytes(one)
+            f.push_bytes(there[12..there.len()])
+            let back: Vec<u8> = from_rrd(f, 9)?
+            assert units_of_v(back)? == (if what == 0 { ["V"] } else { [""] })
+            assert open(back)?.schemas.len() == (if what == 0 { 1 } else { 2 })
+        }
+    }
+}

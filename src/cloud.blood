@@ -1,0 +1,173 @@
+/// Questions about a recording on a web server. `web.blood` fetches the bytes. This says which ones a
+/// question will need, so they can all be asked for at once.
+namespace slab
+
+/// Asks for these bytes if they're far away, without waiting for them.
+fn Part.ensure(p: Part, a: u64, b: u64) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    if !p.fd.far { return }
+    let spans: Vec<(u64, u64)> = []
+    p.front.plan(a, b, mut spans)
+    if spans.len() > 0 { p.fd.ask(spans)? }
+}
+
+/// The same for everything a question might read. Only a guess: what's missing is asked for later.
+fn Kit.send(mut kit: Kit, p: Part, ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    if !p.fd.far { return }
+    let spans: Vec<(u64, u64)> = []
+    // A table can touch one block for dozens of fields.
+    for r in joined(ranges.clone()) { p.front.plan(r.0, r.1, mut spans) }
+    if spans.len() == 0 { return }
+    p.fd.ask(spans)?
+    // Touch the memory it goes to while waiting for the first bytes.
+    let bytes: u64 = 0
+    for r in spans { bytes += r.1 - r.0 }
+    if bytes >= 4_194_304 { kit.warm(std.num.min(bytes + ranges.len() * 4096, 33_554_432)) }
+}
+
+fn candidates(parts: Vec<Part>, n: Name, clock: str, at: Option<i64>, mut kit: Kit, mut ranges: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let ps: Vec<Place> = places(parts, n, clock)
+    let best: i64 = std.i64.MIN
+    if at is .Some(t) {
+        for x in ps { if x.still { best = std.i64.MAX } else if x.lo <= t { best = std.num.max(best, std.num.min(x.hi, t)) } }
+    }
+    for x in ps {
+        if at is .Some(t) { if !x.still && (x.lo > t || std.num.min(x.hi, t) < best) { continue } }
+        let p: view Part = parts[x.part]
+        let k: Block = p.o.blocks[x.block]
+        // Where each column is, is known if the start of the block came with the first read.
+        if at.is_none() && p.front.is_here(k.at, k.at + HEADER + k.dir.to_u64()) {
+            let cols: Vec<ColumnInfo> = p.listing(k, mut kit.shelf)?
+            ranges.push((k.at, k.at + k.head()))
+            let big: Vec<(u64, u64, u64)> = []
+            if !x.still && x.clock != x.column { cols[x.clock].bigs(mut big) }
+            cols[x.column].bigs(mut big)
+            for b in big { ranges.push((b.0, b.0 + b.1)) }
+            continue
+        }
+        let end: u64 = if at.is_some() && k.body > 131072 { k.at + k.head() } else { k.end() }
+        ranges.push((k.at, end))
+    }
+}
+
+fn far_one(parts: Vec<Part>, mode: str, line: str, mut kit: Kit, audit: bool, mut answer: Vec<u8>, mut slow: u64) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    // Small files come in whole when they're opened, and then there's nothing to plan.
+    let more: bool = !parts[0].fd.all_here()
+    let plan: Vec<(u64, u64)> = []
+    if mode == "all" {
+        if more { for k in parts[0].o.blocks { plan.push((k.at, k.end())) } }
+        kit.send(parts[0], plan)?
+        let n: u64 = 0
+        for k in parts[0].o.blocks { let (g, l) = parts[0].whole(k, mut kit)?; n += k.rows.to_u64(); kit.done(move g, move l) }
+        return n
+    }
+    if mode == "table" {
+        let a: Ask = slab.bench.question(line)?
+        if more { for f in a.fields {
+            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), is_layout: false, path: f.0.clone(), field: f.1.clone() }
+            candidates(parts, n, a.clock, .None, mut kit, mut plan)?
+        } }
+        kit.send(parts[0], plan)?
+        let t: Laid = lay_with(parts, a, std.mem.replace(mut kit, Kit.new()))?
+        return t.times.len()
+    }
+    let q: Vec<str> = line.split("\t")
+    if q.len() < 5 { fail Damaged { at: 0 } }
+    let n: Name = Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: q[3].clone(), is_layout: false }
+    if mode == "field" {
+        if more { candidates(parts, n, q[4], .None, mut kit, mut plan)? }
+        kit.send(parts[0], plan)?
+        let .Some(s) = series(parts, n, q[4], std.i64.MIN, std.i64.MAX, mut kit)? else {
+            slow += 1
+            let r = between_in(parts, mut kit, n, q[4], std.i64.MIN, std.i64.MAX)?
+            if r is .Some(x) {
+                if audit { answer.push(if x.still { 1 } else { 0 }); for col in x.cols { slab.bench.plain(col, mut answer) } }
+                return x.n
+            }
+            return 0
+        }
+        if audit { answer.push(0); for col in s.rows(kit).cols { slab.bench.plain(col, mut answer) } }
+        let count: u64 = s.n
+        Series.done(move s, mut kit)
+        return count
+    }
+    if mode == "video" {
+        let .Some(at) = slab.bench.whole(q[4]) else { fail Damaged { at: 0 } }
+        if more { for field in [FRAME, CODEC, KEYFRAME] { candidates(parts, n.at(field), q[3], .Some(at), mut kit, mut plan)? } }
+        kit.send(parts[0], plan)?
+        match video_at(parts, n, q[3], at, false, mut kit)? {
+            .InPlace(f) => {
+                if audit { answer.push_u64_le(f.codec); for col in f.frames.rows(kit).cols { slab.bench.plain(col, mut answer) } }
+                let count: u64 = f.frames.n
+                Series.done(move f.frames, mut kit)
+                return count
+            },
+            .Copied(c) => {
+                slow += 1
+                if audit { answer.push_u64_le(c.codec); for col in c.rows.cols { slab.bench.plain(col, mut answer) } }
+                return c.rows.n
+            },
+            .Empty => { return 0 },
+        }
+    }
+    if q.len() != 6 { fail Damaged { at: 0 } }
+    let .Some(at) = slab.bench.whole(q[5]) else { fail Damaged { at: 0 } }
+    if more { candidates(parts, n, q[4], .Some(at), mut kit, mut plan)? }
+    kit.send(parts[0], plan)?
+    if latest_in(parts, mut kit, n, q[4], at, false)?.is_some() { 1 } else { 0 }
+}
+
+/// What the slow server in `compare/native` has counted since it was last asked: requests, rounds and bytes.
+fn counted(url: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    let Address { name, port, .. } = Address.read(url)?
+    let fd: std.os.Fd = std.os.tcp_connect_addr(std.sys.SocketAddr.parse_ip(name, port)?, .None)?
+    defer std.os.close_quiet(move fd)
+    std.os.send_all(fd, std.bytes.of_str("GET /count HTTP/1.1\r\nHost: $name\r\n\r\n"))?
+    let all: Vec<u8> = []
+    loop {
+        let some = [0u8; 512]
+        let n: u64 = std.os.recv(fd, mut some)?
+        all.push_bytes(some[0..n])
+        let end: u64 = blank_line(all, 0)
+        if n == 0 || (end > 0 && end < all.len() && all[all.len() - 1] == 10) { return std.text.from_utf8_slice(all[end..all.len()])?.trim() }
+    }
+}
+
+/// `cloud URL planned QUESTIONS...` or `cloud URL audit ANSWERS QUESTIONS...`. A line per question: name, what,
+/// milliseconds, requests, rounds, bytes, what came back. Every question starts with only what came with
+/// opening the file.
+pub fn remote(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.Malformed, std.sys.IoError, std.os.Errno, Damaged, Unsupported } {
+    let audit: bool = a[2] == "audit"
+    let output: Vec<u8> = []
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    let kit: Kit = Kit.new()
+    let steps: Vec<str> = a[1].split("/")
+    let name: str = steps[steps.len() - 1].replace(".slab", "")
+    let _ = counted(a[1])?
+    let t: u64 = std.perf.now_ns()
+    parts.push(Part.far(a[1])?)
+    let open_ms: f64 = (std.perf.now_ns() - t).to_f64() / 1e6
+    std.os.print("$name\topen\t$open_ms\t${counted(a[1])?}\t1\n")?
+    for i in (if audit { 4u64 } else { 3u64 })..a.len() {
+        let input: str = if a[i] == "all" { "" } else { std.sys.Fs.read_text(a[i])? }
+        let kind: str = if a[i] == "all" { "all" } else { input.split("\n")[0].clone() }
+        let split: Vec<str> = input.split("\n")
+        let lines: Vec<str> = []
+        if kind == "all" { lines.push("") }
+        else if kind == "table" { lines.push(input[6..input.len()].clone()) }
+        else { for j in 1..split.len() { if split[j].len() > 0 { lines.push(split[j].clone()) } } }
+        for line in lines {
+            parts[0].fd.forget()
+            let _ = counted(a[1])?
+            let slow: u64 = 0
+            let answer: Vec<u8> = []
+            t = std.perf.now_ns()
+            let count: u64 = far_one(parts, kind, line, mut kit, audit, mut answer, mut slow)?
+            kit.shut()
+            let ms: f64 = (std.perf.now_ns() - t).to_f64() / 1e6
+            if audit { output.push_u64_le(answer.len()); output.push_bytes(answer) }
+            std.os.print("$name\t$kind\t$ms\t${counted(a[1])?}\t$count\n")?
+        }
+    }
+    if audit { std.sys.Fs.write(a[3], output)? }
+}

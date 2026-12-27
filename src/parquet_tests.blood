@@ -1,0 +1,251 @@
+/// Writing Parquet. Other people's readers check the files themselves: see compare/parquet_back.py and
+/// compare/parquet_shapes.py. These check the parts they're made of.
+namespace slab
+
+/// Reads what Parquet's writer packed: small numbers of `w` bits, lowest first.
+fn unpack(b: [u8], from: u64, w: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..w { if (b[(from + i) / 8].to_u64() >> ((from + i) % 8)) & 1 == 1 { v |= 1u64 << i } }
+    v
+}
+
+fn read_varint(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let by: u64 = 0
+    loop { let x: u64 = b[at].to_u64(); at += 1; v |= (x & 127) << by; by += 7; if x < 128 { return v } }
+}
+
+fn unzig(v: u64) -> u64 { (v >> 1) ^ (if v & 1 == 1 { 0xFFFF_FFFF_FFFF_FFFF } else { 0 }) }
+
+fn from_runs(b: [u8], n: u64, w: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < b.len {
+        let h: u64 = read_varint(b, mut at)
+        if h & 1 == 1 { for i in 0..(h >> 1) * 8 { out.push(unpack(b, at * 8 + i * w, w).to_u32()) }; at += (h >> 1) * w }
+        else { let v: u64 = unpack(b, at * 8, (w + 7) / 8 * 8); for _ in 0..h >> 1 { out.push(v.to_u32()) }; at += (w + 7) / 8 }
+    }
+    // The last group may have some left over.
+    assert out.len() >= n && out.len() < n + 8
+    out.truncate(n)
+    out
+}
+
+@overflow(wrap)
+fn from_steps(b: [u8], n: u64) -> Vec<u64> {
+    let at: u64 = 0
+    assert read_varint(b, mut at) == 128 && read_varint(b, mut at) == 4 && read_varint(b, mut at) == n
+    let v: u64 = unzig(read_varint(b, mut at))
+    let out: Vec<u64> = []
+    if n > 0 { out.push(v) }
+    while out.len() < n {
+        let least: u64 = unzig(read_varint(b, mut at))
+        let widths: Vec<u8> = b[at..at + 4].to_vec()
+        at += 4
+        for w in widths {
+            if out.len() == n { break }
+            for i in 0u64..32 { if out.len() < n { v = v + least + unpack(b, at * 8 + i * w.to_u64(), w.to_u64()); out.push(v) } }
+            at += w.to_u64() * 4
+        }
+    }
+    assert at == b.len
+    out
+}
+
+test "numbers packed for Parquet come back" {
+    let seed: u64 = 5
+    for round in 0u64..300 {
+        let n: u64 = next_rand(mut seed) % 400
+        let w: u64 = next_rand(mut seed) % 21
+        let small: Vec<u32> = []
+        while small.len() < n {
+            let x: u32 = (next_rand(mut seed) & ((1u64 << w) - 1)).to_u32()
+            for _ in 0..(if next_rand(mut seed) % 3 == 0 { next_rand(mut seed) % 60 } else { 1 }) { if small.len() < n { small.push(x) } }
+        }
+        assert from_runs(slab.parquet.runs(small, w), n, w) == small
+        let big: Vec<u64> = []
+        let at: u64 = next_rand(mut seed)
+        for _ in 0..n { at = if round % 3 == 0 { next_rand(mut seed) } else { at.wrapping_add(next_rand(mut seed) % 1000) }; big.push(at) }
+        assert from_steps(slab.parquet.steps(big, false), n) == big
+        // 32-bit numbers go round at 32 bits, so only the low half counts.
+        let half: Vec<u64> = []
+        for x in big { half.push(slab.parquet.signed32(x)) }
+        let back: Vec<u64> = from_steps(slab.parquet.steps(half, true), n)
+        for i in 0..n { assert (back[i] ^ half[i]) & 0xFFFF_FFFF == 0 }
+    }
+}
+
+
+/// Writes a recording as a folder, and gives back one of the files in it.
+fn to_parquet(f: [u8], d: std.r#test.TempDir, name: str) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Refused, Unsupported } {
+    let parts: Vec<Part> = [Part.new(f.to_vec())?]
+    defer close_all(move parts)
+    let _ = slab.parquet.save(parts, d.join("p")?)?
+    std.sys.Fs.read(d.join("p/$name.parquet")?)?
+}
+fn maybe_to_parquet(f: [u8], d: std.r#test.TempDir) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } { try { let _ = to_parquet(f, d, "a.b")?; true } catch { _ => false } }
+
+test "any recording can be written as Parquet, and a broken one doesn't crash it" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 99
+        for round in 0u64..120 {
+            let s: Schema = Schema.new("/a/b")
+            if round % 4 != 0 { s.clock("t") }
+            let clocks: u64 = s.fields.len()
+            // Two may have the same name.
+            for k in 0..1 + next_rand(mut seed) % 3 { let f: Field = any_field(3, mut seed); f.name = "v${k / 2}"; s.fields.push(move f) }
+            let w: Writer = Writer.new(round + 1, 2)
+            let _ = w.describe(s)?
+            for b in 0..next_rand(mut seed) % 4 {
+                let n: u64 = 1 + next_rand(mut seed) % 40
+                let cols: Vec<Column> = []
+                for k in 0..s.fields.len() { if k < clocks { let t: Vec<u64> = []; for i in 0..n { t.push(b * 100 + i) }; cols.push(col(.I64, t)) } else { cols.push(any_column(s.fields[k], n, mut seed)) } }
+                let _ = w.add(0, cols)?
+            }
+            w.close()?
+            let f: Vec<u8> = w.take()
+            let out: Vec<u8> = to_parquet(f, d, "a.b")?
+            let n: u64 = out.len()
+            assert out[0..4].to_vec() == std.bytes.of_str("PAR1") && out[n - 4..n].to_vec() == std.bytes.of_str("PAR1")
+            assert std.bytes.load_u32_le(out, n - 8).to_u64() < n - 11
+            // The parts are made side by side, but always come out the same.
+            assert to_parquet(f, d, "a.b")? == out
+            for _ in 0..6 {
+                let g: Vec<u8> = f.clone()
+                g[next_rand(mut seed) % g.len()] ^= (1 + next_rand(mut seed) % 255).to_u8()
+                let _ = maybe_to_parquet(g, d)
+            }
+        }
+    }
+}
+
+test "channels get safe file names" {
+    assert slab.parquet.file_name("/world/left camera") == "world.left_camera"
+    assert slab.parquet.file_name("/") == "root" && slab.parquet.file_name("") == "root"
+    assert !slab.parquet.file_name("/../../etc").starts_with(".")
+    assert !slab.parquet.file_name("../a").contains("/") && slab.parquet.file_name("/é") == "é"
+    assert slab.parquet.file_name("a\\b:c*d") == "a_b_c_d"
+}
+
+test "a zero that's the lowest or highest is written so that both kinds of zero are found" {
+    let minus: u64 = 1 << 63
+    for zeros in [[0u64, minus], [minus, 0]] {
+        for up in [true, false] {
+            let c: slab.Column = slab.Column.new(.F64)
+            c.push_bits((if up { 2.5f64 } else { -2.5f64 }).to_bits())
+            for z in zeros { c.push_bits(z) }
+            let l: slab.parquet.Leaf = slab.parquet.Leaf { path: [], f: slab.Field.new("v", "", .F64), values: move c, def: [], rep: [], most_def: 0, most_rep: 0 }
+            let b: Vec<u8> = slab.parquet.stats(l)
+            // No missing values, then the highest, then the lowest, each 8 bytes after its field and its length.
+            assert b.len() == 23
+            let (high, low): (u64, u64) = (std.bytes.load_u64_le(b, 4), std.bytes.load_u64_le(b, 14))
+            assert if up { low == minus && high == 2.5f64.to_bits() } else { high == 0 && low == (-2.5f64).to_bits() }
+        }
+    }
+}
+
+/// Whether a recording can't be written there. If it can't be opened, it doesn't get that far.
+fn refused(f: Vec<u8>, to: str) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { Damaged, Unsupported } {
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    parts.push(Part.new(f.clone())?)
+    try { let _ = slab.parquet.save(parts, to)?; false } catch { _ => true }
+}
+
+/// Every file in a folder and the ones in it, in order.
+fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for x in std.sys.Fs.list_lossless(dir)?.entries {
+        if x.kind == .Dir { for y in files_in("$dir/${x.name}")? { out.push("${x.name}/$y") } } else { out.push(x.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+test "readings and a list of it all get files of their own, that no path can get in the way of" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 12
+        let parts: Vec<Part> = []
+        defer close_all(move parts)
+        for f in move of_all_kinds(mut seed)? { parts.push(Part.new(move f)?) }
+        // Paths that would like to be one of the others.
+        for path in ["/about", "/about/tables"] { parts.push(Part.new(file_of([(on_t(path), [col(.I64, [1])])])?)?) }
+        let to: str = d.join("p")?
+        let r: slab.parquet.Saved = slab.parquet.save(parts, to)?
+        let all: Vec<str> = files_in(to)?
+        let names: str = ""
+        for x in all { names.push("${x[0..x.len() - 8]} ") }
+        assert names == "a about about.tables about/tables arm-2 arm b mcap_attachments-2 mcap_attachments mcap_metadata still "
+        assert r.files == all.len() && r.layouts == 1 && r.definitions == 1 && r.unknown == 1
+        let bytes: u64 = 0
+        for x in all { bytes += std.sys.Fs.stat("$to/$x")?.len }
+        assert r.bytes == bytes
+    }
+}
+
+test "a table that's in memory is split up if it's big, and nothing is lost or repeated" {
+    let t: slab.parquet.Table = slab.parquet.Table.new("x", 0, 0, "", "", "")
+    let (n, big): (Column, Column) = (Column.new(.I64), Column.new(.Bytes))
+    for i in 0u64..50 { n.push_bits(i); big.push_blob(Vec.filled(1_500_000, i.to_u8())) }
+    t.hold(Field.new("n", "", .I64), n.clone())
+    t.hold(Field.new("big", "", .Bytes), big.clone())
+    t.settle()?
+    assert t.turns.len() == 3
+    let (a, b): (Column, Column) = (n.like(), big.like())
+    for i in 0..3 {
+        let got: Vec<Column> = t.some(slab.parquet.Job { table: 0, turn: i, a: 0, b: 2, heft: 0, whole: true, last: true }, t.turns[i])
+        a.append(got[0], 0, got[0].len()); b.append(got[1], 0, got[1].len())
+    }
+    assert same_values([a, b], [n, big])
+}
+
+test "a folder is replaced in one go, but only if it's from an earlier export" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("p")?
+        let (one, two): (Vec<u8>, Vec<u8>) = (file_of([(on_t("/one"), [col(.I64, [1])]), (on_t("/both"), [col(.I64, [1])])])?, file_of([(on_t("/both"), [col(.I64, [1, 2])])])?)
+        // Nothing there, an empty folder, and then an earlier one, whose other file goes.
+        let _ = to_parquet(one, d, "one")?
+        std.sys.Fs.remove_tree(to)?
+        std.sys.Fs.make_dir_all(to)?
+        let _ = to_parquet(one, d, "one")?
+        // One that was killed left this behind.
+        std.sys.Fs.make_dir_all("$to.1234567890123456.part/about")?
+        let now: Vec<u8> = to_parquet(two, d, "both")?
+        assert !std.sys.Fs.exists("$to.1234567890123456.part")?
+        assert files_in(d.path())? == ["p/about/tables.parquet", "p/both.parquet"]
+        // Someone else's file, wherever it is and whatever it's called, stays, and so does the rest.
+        for x in ["notes.txt", "mine.parquet", "pictures/notes", "about/mine.parquet", "other/notes"] {
+            let at: str = "$to/$x"
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? "")?
+            std.sys.Fs.write(at, std.bytes.of_str("PAR1 mine PAR1"))?
+            assert refused(one, to)? && std.sys.Fs.read(at)? == std.bytes.of_str("PAR1 mine PAR1") && std.sys.Fs.read("$to/both.parquet")? == now
+            std.sys.Fs.remove_tree(at)?
+            for dir in ["pictures", "other"] { if std.sys.Fs.exists("$to/$dir")? { std.sys.Fs.remove_tree("$to/$dir")? } }
+        }
+        // Even one of ours, if it was added to.
+        let more: Vec<u8> = now.clone()
+        more.push(1)
+        std.sys.Fs.write("$to/both.parquet", more)?
+        assert refused(one, to)?
+        std.sys.Fs.write("$to/both.parquet", now)?
+        // Damage stops it, and then what was there is still there.
+        let seed: u64 = 5
+        let o: Opened = open(one)?
+        for k in o.blocks {
+            let g: Vec<u8> = one.clone()
+            g[k.at + HEADER + next_rand(mut seed) % (k.end() - k.at - HEADER)] ^= 1
+            assert refused(g, to)?
+        }
+        assert files_in(d.path())? == ["p/about/tables.parquet", "p/both.parquet"] && std.sys.Fs.read("$to/both.parquet")? == now
+        // A file isn't a folder.
+        std.sys.Fs.remove_tree(to)?
+        std.sys.Fs.write(to, now)?
+        assert refused(one, to)? && std.sys.Fs.read(to)? == now && std.sys.Fs.list(d.path())?.len() == 1
+    }
+}

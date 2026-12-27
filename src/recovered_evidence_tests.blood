@@ -1,0 +1,112 @@
+namespace slab
+
+/// Even a missing byte of the final seal leaves the source open to further
+/// changes. Re-encoding it must not manufacture evidence of completion.
+fn unsealed_data(level: str) -> Vec<u8> fails { Refused } {
+    let b = captured(101, level, upto(8))?
+    b.slice(0, b.len() - 1)
+}
+
+test "copy and tidy retain the absence of a source seal even with no capture receipt" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let dir = std.r#test.TempDir.with_prefix("prefix-copy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for level in ["", "proven", "assumed"] {
+            let raw = dir.join("source-$level.slab")?
+            let neat = dir.join("tidied-$level.slab")?
+            let copy = dir.join("copied-$level.slab")?
+            let next = dir.join("again-$level.slab")?
+            std.sys.Fs.write(raw, unsealed_data(level)?)?
+            let p = Part.load(raw)?
+            defer Part.close(move p)
+            assert !p.o.clean
+            let _ = p.tidy(neat, 133, false)?
+            make_one([raw.clone()], copy, [], .None)?
+            make_one([copy.clone()], next, [], .None)?
+            for name in [neat.clone(), copy.clone(), next.clone()] {
+                let seen = said_by(name)?
+                assert seen.loss != "" && seen.delivery != "proven"
+                assert seen.times == upto(8)
+            }
+        }
+    }
+}
+
+test "RRD and MCAP keep incomplete Slab evidence independent of the output seal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("prefix-exchange")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        for cut in [true, false] {
+            let input = if cut { unsealed_data("")? } else { captured(101, "", upto(8))? }
+            let parts: Vec<Part> = [Part.new(move input)?]
+            defer close_all(move parts)
+            for via in ["mcap", "rrd"] {
+                let stage = d.join("result-$cut.$via")?
+                let loaded = d.join("$via-$cut.slab")?
+                if via == "rrd" {
+                    let _ = slab.rrd.export(parts, stage)?
+                    let _ = slab.rrd.import_file(stage, loaded, 201)?
+                } else {
+                    let _ = slab.mcap.save(parts, stage)?
+                    let _ = slab.mcap.import_file(stage, loaded, 202)?
+                }
+                let p = Part.load(loaded)?
+                defer Part.close(move p)
+                assert p.o.clean
+                assert (p.o.recordings[0].loss() != "") == cut
+            }
+        }
+    }
+}
+
+test "repairing a sealed file with one damaged value keeps every other one, and cannot create a complete recording" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("missing-chunk")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let b = captured(132, "", upto(12))?
+        let first = open(b)?.blocks[0]
+        // Its only field.
+        b[first.end() - 1] ^= 1
+        let p = Part.new(move b)?
+        defer Part.close(move p)
+        assert p.o.clean && p.o.lost_blocks == 0
+        let left: Left = p.leave_bad()?
+        assert left.damaged == 1 && left.gone == 1 && left.lost.len() == 1 && left.lost[0].path == "/a" && left.lost[0].field == "" && left.lost[0].rows == first.rows.to_u64()
+        let path = d.join("repaired.slab")?
+        let _ = p.tidy(path, 128, false)?
+        let got = said_by(path)?
+        assert got.times.len() == 12 - first.rows.to_u64()
+        assert got.loss.len() > 0
+    }
+}
+
+test "a partial native MCAP stream does not taint its healthy neighbour or lose the warning on a second hop" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let inputs: Vec<Part> = []
+        defer close_all(move inputs)
+        let names: Vec<str> = ["left", "right"]
+        for j in 0..names.len() {
+            let w = Writer.new(400 + j, 8)
+            let original = one_channel("bytes", "raw", [], ["one", "two"])
+            let _ = slab.mcap.import(original, names[j], mut w)?
+            w.close()?
+            let b = w.take()
+            if j == 0 { b.truncate(b.len() - 1) }
+            inputs.push(Part.new(move b)?)
+            let wire = exported(inputs)?
+            let got: Option<slab.mcap.Imported> = .None
+            let back = mcap_part(wire, mut got)?
+            defer Part.close(move back)
+            assert back.o.clean && back.o.recordings.len() == j + 1
+            for i in 0..j + 1 {
+                let r = back.o.recordings[i]
+                assert r.name == names[i] && (r.loss() != "") == (i == 0)
+            }
+            let reread: Vec<Part> = [Part.new(back.data.clone())?]
+            defer close_all(move reread)
+            let again = mcap_part(exported(reread)?, mut got)?
+            defer Part.close(move again)
+            for r in again.o.recordings { assert (r.loss() != "") == (r.name == "left") }
+        }
+    }
+}

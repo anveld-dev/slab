@@ -1,0 +1,218 @@
+/// Pieces of a recording, exported together, have to give each message as often as it was sent.
+namespace slab
+
+/// A message in an MCAP, or a row that never was one, for which the numbering says nothing.
+struct Wired { topic: str, logged: u64, published: u64, sequence: u32, data: u64, marked: bool }
+
+fn Wired.text(w: Wired) -> str { "${w.topic} ${w.logged} ${w.published} ${w.sequence} ${w.data}" }
+
+fn word(b: [u8], at: u64) -> str { std.text.from_utf8_slice(b[at + 4..at + 4 + std.bytes.load_u32_le(b, at).to_u64()]) catch { std.Malformed { .. } => "?" } }
+
+/// Every message in an MCAP that our own export wrote, read without our import, and how many metadata records it has.
+fn wired(f: [u8]) -> (Vec<Wired>, u64) {
+    let topics: Map<u16, (str, bool, bool)> = Map.new()
+    let (out, notes): (Vec<Wired>, u64) = ([], 0)
+    let at: u64 = 8
+    while at + 8 < f.len {
+        let (op, n): (u8, u64) = (f[at], std.bytes.load_u64_le(f, at + 1))
+        let b: [u8] = f[at + 9..at + 9 + n]
+        if op == 4 {
+            let topic: str = word(b, 4)
+            topics.insert(std.bytes.load_u16_le(b, 0), (move topic, std.bytes.rfind(b, std.bytes.of_str(BEFORE)).is_some(), std.bytes.rfind(b, std.bytes.of_str("slab:schema")).is_some()))
+        }
+        if op == 5 {
+            let (topic, marked, ours): (str, bool, bool) = topics.lookup(std.bytes.load_u16_le(b, 0)) ?? ("?", false, false)
+            out.push(Wired { topic, logged: std.bytes.load_u64_le(b, 6), published: std.bytes.load_u64_le(b, 14), sequence: if ours { 0 } else { std.bytes.load_u32_le(b, 2) }, data: sum(b[22..b.len]), marked })
+        }
+        if op == 12 { notes += 1 }
+        at += 9 + n
+    }
+    (move out, notes)
+}
+
+fn every_one(all: Vec<Wired>) -> Vec<str> { let out: Vec<str> = [w.text() for w in all]; out.sort(); out }
+
+/// Exports some files together. If they're `old`, they're as they were before cuts said which file they're from.
+fn wire(paths: Vec<str>, to: str) -> (Vec<u8>, slab.mcap.Saved) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } { wire_as(paths, false, to)? }
+
+fn wire_as(paths: Vec<str>, old: bool, to: str) -> (Vec<u8>, slab.mcap.Saved) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    for p in paths { parts.push(Part.load(p)?) }
+    if old { for p in mut parts { for s in mut p.o.schemas { s.forget_origin() } } }
+    let r: slab.mcap.Saved = slab.mcap.save(parts, to)?
+    (whole_file(to)?, move r)
+}
+
+/// Cuts a file up, as `slab split` does.
+fn cut_up(from: str, to: str, clock: str, spans: Vec<(i64, i64)>) -> Vec<str> needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let parts: Vec<Part> = [Part.load(from)?]
+    defer close_all(move parts)
+    let (names, lanes) = everything_in(parts)
+    let makes: Vec<Make> = [Make { path: "$to$i", names: names.clone(), spans: [spans[i]] } for i in 0..spans.len()]
+    let _ = make_files(mut parts, lanes, clock, makes, false, false)?
+    [m.path.clone() for m in makes]
+}
+
+fn shot(data: [u8], format: str) -> Vec<u8> { glued([pb(1, data), ps(2, format)]) }
+
+/// A camera that sends H.264, one that sends pictures, JSON as text, and telemetry in fields. Several of them say the
+/// same thing twice at one moment, and some messages aren't written the usual way.
+fn a_rig(mut seed: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(next_rand(mut seed), 4)
+    let rec: u32 = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: [(DELIVERY_NOTE, "incomplete"), (LOSS_NOTE, "capture:lost")] }, .None)?
+    let file: Vec<u8> = pb(1, glued([ps(1, "s.proto"), ps(2, "t"), pb(4, glued([ps(1, "Shot"), pf("data", 1, false, 12, "", false), pf("format", 2, false, 9, "", false)])), ps(12, "proto3")]))
+    let d: Definition = Definition { name: "t.Shot", encoding: "protobuf", data: move file }
+    let _ = w.define(d)?
+    let all: Vec<Messages> = [Messages.new("/film", rec, "protobuf", .Some(d.clone()), []), Messages.new("/camera", rec, "protobuf", .Some(d.clone()), []), Messages.new("/said", rec, "json", .None, [])]
+    let s: Schema = Schema.new("/drive")
+    s.recording = rec
+    s.clock(LOGGED)
+    s.field("v", "", .F64)
+    let drive: u32 = w.describe(s)?
+    for i in 0..60u64 {
+        let t: i64 = (1000 + i * 10).to_i64()
+        let start: Vec<u8> = [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, i.to_u8()]
+        let next: Vec<u8> = [0, 0, 0, 1, 0x41, i.to_u8()]
+        all[0].push(t, t - 3, i.to_u32(), shot(if i % 13 == 0 { start } else { next }, "h264"))
+        for _ in 0..1 + next_rand(mut seed) % 3 { all[1].push(t, t, 0, shot([0x89, 80, 78, 71, (i / 4).to_u8()], "png")) }
+        // The fields the other way round, and something that isn't a message at all.
+        if i % 9 == 0 { all[1].push(t, t, 0, glued([ps(2, "png"), pb(1, [1, 2])])); all[1].push(t, t, 7, [255, 255]) }
+        for _ in 0..next_rand(mut seed) % 3 { all[2].push(t, t, 0, std.bytes.of_str("{\"i\":${i / 5}}")) }
+        let same: u64 = std.f64.to_bits((i / 3).to_f64())
+        let _ = w.add(drive, [col(.I64, [t.to_u64(), t.to_u64()]), col(.F64, [same, same])])?
+        if next_rand(mut seed) % 4 == 0 { for m in mut all { m.flush(mut w)? } }
+    }
+    for m in mut all { m.flush(mut w)? }
+    w.close()?
+    w.take()
+}
+
+test "mcap: the pieces of a split give every message as often as it was sent, in any order" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-once")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to, back): (str, str, str) = (d.join("whole")?, d.join("m")?, d.join("back")?)
+        let seed: u64 = 51
+        let (left_out, held): (u64, u64) = (0, 0)
+        for round in 0..12u64 {
+            std.sys.Fs.write(whole, a_rig(mut seed)?)?
+            let (was, _) = wired(wire([whole.clone()], to)?.0)
+            let cuts: Vec<i64> = [(1000 + next_rand(mut seed) % 600).to_i64() for _ in 0..1 + next_rand(mut seed) % 3]
+            let pieces: Vec<str> = cut_up(whole, d.join("p")?, LOGGED, parts_at(cuts))?
+            let order: Vec<str> = pieces.clone()
+            for i in 1..order.len() { order.items.swap(i, next_rand(mut seed) % (i + 1)) }
+            let (f, r) = wire(order, to)?
+            let (now, _) = wired(f)
+            assert every_one(now) == every_one(was) && !now.any({ w => w.marked })
+            assert r.messages + r.rows == was.len()
+            left_out += r.repeats
+            // It comes back the same, and what was lost before is still said.
+            let _ = slab.mcap.import_file(to, back, 9)?
+            assert posted_at(back)? == posted_at(whole)?
+            assert said_by(back)?.delivery == "incomplete" && said_by(back)?.loss.contains("went missing")
+            assert wired(wire([back.clone()], to)?.0).0.len() == was.len()
+            // Without the first piece, what the others start with is the only copy. Each row stays once, with its mark.
+            if pieces.len() < 3 || round % 2 == 0 { continue }
+            let some: Vec<str> = pieces.slice(1, pieces.len())
+            let (less, _) = wired(wire(some, to)?.0)
+            make_one(some, back, [], .None)?
+            let (joined, _) = wired(wire([back.clone()], to)?.0)
+            assert every_one(less) == every_one(joined)
+            assert [w.text() for w in less if w.marked].len() == [w.text() for w in joined if w.marked].len()
+            for w in less { if w.marked { held += 1 } }
+        }
+        assert left_out > 100 && held > 10
+    }
+}
+
+test "mcap: a mark takes away one copy for each that's there, and no more" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-once")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        // How many copies of one message each file has, and which of them say it's from before they start.
+        let files: Vec<(u64, bool)> = [(1, true), (2, true), (1, false), (3, false)]
+        for i in 0..files.len() {
+            let w: Writer = Writer.new(i + 1, 4)
+            let rec: u32 = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: [] }, .None)?
+            let m: Messages = Messages.new("/a", rec, "json", .None, if files[i].1 { [(BEFORE.clone(), "yes")] } else { [] })
+            for _ in 0..files[i].0 { m.push(5, 5, 0, std.bytes.of_str("{}")) }
+            // Each of these differs in just one thing, so it's another message.
+            if i == 1 { m.push(5, 6, 0, std.bytes.of_str("{}")); m.push(5, 5, 1, std.bytes.of_str("{}")); m.push(6, 5, 0, std.bytes.of_str("{}")); m.push(5, 5, 0, std.bytes.of_str("{ }")) }
+            m.flush(mut w)?
+            w.close()?
+            std.sys.Fs.write(d.join("$i")?, w.take())?
+        }
+        let cases: Vec<(Vec<u64>, u64)> = [([0], 1), ([1], 6), ([0, 1], 6), ([1, 0], 6), ([0, 2], 1), ([2, 0], 1), ([1, 2], 6), ([2, 1], 6), ([1, 3], 7), ([3, 1], 7), ([0, 1, 2, 3], 8), ([3, 0, 2, 1], 8), ([2, 2], 2), ([2, 3], 4)]
+        for (which, want) in cases { assert wire([d.join("$i")? for i in which], d.join("m")?)?.1.messages == want }
+    }
+}
+
+test "mcap: files that overlap give a message as often as it was sent, and older ones only if receipts prove it's the same one" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-once")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to, back): (str, str, str) = (d.join("whole")?, d.join("m")?, d.join("back")?)
+        // The second and third are the same to the byte, on the same path.
+        let times: Vec<i64> = [1, 2, 2, 3, 4, 5, 6, 6, 6, 7, 8, 9]
+        for level in ["proven", "assumed", ""] {
+            std.sys.Fs.write(whole, captured(3, level, times)?)?
+            let p: Vec<str> = cut_up(whole, d.join("p")?, "t", [(std.i64.MIN, 6), (3, 8), (6, std.i64.MAX)])?
+            p.push(whole.clone())
+            let sets: Vec<Vec<u64>> = [[0, 1, 2], [2, 1, 0], [1, 0, 2], [0, 2], [3, 1], [1, 3], [0, 3, 2]]
+            for s in sets { for old in [false, true] {
+                let (_, r) = wire_as([p[i].clone() for i in s], old, to)?
+                let _ = slab.mcap.import_file(to, back, 77)?
+                let now: WhatItSays = said_by(back)?
+                assert now.delivery == level && now.loss == ""
+                if old && level == "" { assert r.rows > 12; continue }
+                assert r.rows == 12 && r.repeats > 0 && now.times == times
+            } }
+            if level == "" { continue }
+            // One that doesn't reach the end is still only a part, and the count is of what's there.
+            let _ = wire([p[0].clone(), p[1].clone()], to)?
+            let _ = slab.mcap.import_file(to, back, 77)?
+            let now: WhatItSays = said_by(back)?
+            assert now.doubtful() && now.loss.contains("11 of its 12 messages") && now.times == times.slice(0, 11)
+        }
+    }
+}
+
+test "mcap: what's about the whole recording goes in once, however many pieces say it" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-once")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let w: Writer = Writer.new(2, 4)
+        let rec: u32 = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: [] }, .None)?
+        let still: Schema = Schema.new("/still")
+        still.recording = rec
+        still.field("v", "", .I64)
+        let _ = w.add(w.describe(still)?, [col(.I64, [4, 4])])?
+        let meta: Schema = slab.mcap.metadata_schema()
+        meta.recording = rec
+        let c: Vec<Column> = [Column.blank(f) for f in meta.fields]
+        c[0].push_text("made by")
+        for k in 1..3 { c[k].kids[0].push_text("me"); c[k].ends.push_u32_le(1) }
+        let _ = w.add(w.describe(meta)?, c)?
+        // Rows with an ID, on a clock that isn't the one that's cut.
+        let other: Schema = Schema.new("/ids")
+        other.recording = rec
+        other.clock("u")
+        other.ids = true
+        other.field("hi", "", .U64); other.field("lo", "", .U64); other.field("v", "", .I64)
+        let _ = w.add(w.describe(other)?, [col(.I64, [5, 5]), col(.U64, [1, 1]), col(.U64, [1, 2]), col(.I64, [0, 0])])?
+        let s: Schema = Schema.new("/a")
+        s.recording = rec
+        s.clock("t")
+        s.field("v", "", .I64)
+        let _ = w.add(w.describe(s)?, [col(.I64, [1, 2, 3, 4]), col(.I64, [0, 0, 0, 0])])?
+        w.close()?
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("m")?)
+        std.sys.Fs.write(whole, w.take())?
+        let (was, notes) = wired(wire([whole.clone()], to)?.0)
+        assert was.len() == 8 && notes == 1
+        let pieces: Vec<str> = cut_up(whole, d.join("p")?, "t", parts_at([2, 4]))?
+        let (now, again) = wired(wire(pieces, to)?.0)
+        assert every_one(now) == every_one(was) && again == 1
+    }
+}

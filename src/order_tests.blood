@@ -1,0 +1,126 @@
+namespace slab
+
+/// Rows in the order of their time and then their ID, each ID once, worked out the slow and simple way.
+fn slowly(rows: [(i64, u64, u64, u64)]) -> Vec<(i64, u64)> {
+    let left: Vec<(i64, u64, u64, u64)> = rows.to_vec()
+    let out: Vec<(i64, u64)> = []
+    let last: Option<(i64, u64, u64)> = .None
+    while left.len() > 0 {
+        let b: u64 = 0
+        for i in 1u64..left.len() {
+            let (x, y) = (left[i], left[b])
+            if x.0 < y.0 || (x.0 == y.0 && (x.1 < y.1 || (x.1 == y.1 && x.2 < y.2))) { b = i }
+        }
+        let x: (i64, u64, u64, u64) = left[b]
+        let rest: Vec<(i64, u64, u64, u64)> = []
+        for i in 0..left.len() { if i != b { rest.push(left[i]) } }
+        left = move rest
+        let again: bool = if last is .Some(z) { (x.1 != 0 || x.2 != 0) && z.0 == x.0 && z.1 == x.1 && z.2 == x.2 } else { false }
+        if !again { out.push((x.0, x.3)) }
+        last = .Some((x.0, x.1, x.2))
+    }
+    out
+}
+
+/// A column with `per` numbers in each row, in lists or not: row `i` holds `i * per` and on.
+fn wide(n: u64, per: u64, lists: bool, uneven: bool) -> Column {
+    let inner: Column = Column.new(.Fixed)
+    inner.size = per.to_u32()
+    inner.kids.push(Column.new(.U32))
+    if !lists { for i in 0..n * per { inner.kids[0].data.push_u32_le(i.to_u32()) }; return inner }
+    let out: Column = Column.new(.List)
+    let had: u64 = 0
+    for i in 0..n {
+        had += if uneven { i % 3 } else { 1 }
+        out.ends.push_u32_le(had.to_u32())
+    }
+    for i in 0..had * per { inner.kids[0].data.push_u32_le(i.to_u32()) }
+    out.kids.push(move inner)
+    out
+}
+
+/// Lists with nothing in any of them.
+fn col_of_empty(n: u64) -> Column {
+    let out: Column = Column.new(.List)
+    out.kids.push(Column.new(.U32))
+    for _ in 0..n { out.ends.push_u32_le(0) }
+    out
+}
+
+test "readings come in the order of their time and ID, each row once, however they were written" {
+    let seed: u64 = 77
+    let (twice, tied) = (0u64, 0u64)
+    for go in 0u64..600 {
+        let n: u64 = next_rand(mut seed) % 60
+        let rows: Vec<(i64, u64, u64, u64)> = []
+        let t: i64 = -20
+        for i in 0..n {
+            // Mostly onwards, with a jump back here and there, as when several blocks cover the same time.
+            t += (next_rand(mut seed) % 3).to_i64()
+            if next_rand(mut seed) % 15 == 0 { t -= 25 }
+            let id: u64 = if go % 4 == 0 { 0 } else { std.u64.MAX - next_rand(mut seed) % 4 }
+            rows.push((t, id, if id == 0 { 0 } else { 1 + next_rand(mut seed) % 3 }, i))
+        }
+        let value: Column = match go % 5 { 4 => col_of_empty(n), 0 => wide(n, 3, true, false), 1 => wide(n, 3, true, true), 2 => wide(n, 2, false, false), _ => wide(n, 1, true, false) }
+        let all: Rows = Rows { n, cols: [Column.new(.I64), value.clone(), Column.new(.U64), Column.new(.U64)], still: false }
+        for x in rows { all.cols[0].push_bits(x.0.to_u64()); all.cols[2].push_bits(x.1); all.cols[3].push_bits(x.2) }
+        let want: Vec<(i64, u64)> = slowly(rows)
+        let got: Rows = readings_in_order(move all)
+        assert got.n == want.len() && got.cols.len() == 2
+        if want.len() < n { twice += 1 }
+        let same: Column = value.like()
+        for k in 0..want.len() {
+            assert got.time(k) == want[k].0
+            if k > 0 && want[k].0 == want[k - 1].0 { tied += 1 }
+            same.append(value, want[k].1, want[k].1 + 1)
+        }
+        assert got.cols[1].same(same)
+    }
+    assert twice > 100 && tied > 1000
+}
+
+test "rows that share a moment are read in place if their IDs are in order, unless the order may be in doubt" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let n: Name = Name { app: "app", recording: "run", path: "/a", field: "x", is_layout: false }
+        let kit: Kit = Kit.new()
+        defer kit.shut()
+        for swap in [false, true] {
+            let p: Vec<Part> = []
+            defer close_all(move p)
+            let (a, b): (u64, u64) = if swap { (3, 2) } else { (2, 3) }
+            p.push(part_of([("/a", "x", .Some(1), 10, 1), ("/a", "x", .Some(5), 20, a), ("/a", "x", .Some(5), 30, b), ("/a", "x", .Some(6), 40, 4)], 1)?)
+            let .Some(r) = between(p, n, "t", 0, 9)? else { assert false; return }
+            let s: Option<Series> = series(p, n, "t", 0, 9, mut kit)?
+            assert s.is_some() == !swap
+            if s is .Some(x) { assert x.n == 4 && x.rows(kit).cols[1].same(r.cols[1]); Series.done(move x, mut kit) }
+            assert series_with(p, n, "t", 0, 9, false, mut kit)?.is_none()
+            // With a second file nobody knows which was first.
+            p.push(part_of([("/b", "x", .Some(1), 1, 9)], 2)?)
+            assert series(p, n, "t", 0, 9, mut kit)?.is_none()
+        }
+    }
+}
+
+test "sorting by time and ID at once is the same as sorting three times" {
+    let seed: u64 = 41
+    let moved: u64 = 0
+    for go in 0u64..400 {
+        let n: u64 = next_rand(mut seed) % 40
+        let kinds: [Kind; 4] = [.I64, if go % 3 == 0 { .I64 } else { .U64 }, if go % 5 == 0 { .I64 } else { .U64 }, .U32]
+        let (a, b) = (Rows.new(kinds), Rows.new(kinds))
+        a.still = go % 4 == 0; b.still = a.still
+        a.n = n; b.n = n
+        let few: u64 = 1 + next_rand(mut seed) % 6
+        for i in 0..n {
+            // IDs with and without their top bit, and times on both sides of zero, with many ties.
+            let x: [u64; 3] = [((next_rand(mut seed) % few).to_i64() - 2).to_u64(), next_rand(mut seed) % few << (if go % 2 == 0 { 62 } else { 0 }), next_rand(mut seed) % few << (if go % 7 == 0 { 62 } else { 0 })]
+            for k in 0..3 { a.cols[k].data.push_u64_le(x[k]); b.cols[k].data.push_u64_le(x[k]) }
+            a.cols[3].data.push_u32_le(i.to_u32()); b.cols[3].data.push_u32_le(i.to_u32())
+        }
+        a.sort_with_ids(1)
+        b.sort_by(2); b.sort_by(1); b.sort()
+        for k in 0..4 { assert a.cols[k].data == b.cols[k].data }
+        for i in 0..n { if a.cols[3].bits(i) != i { moved += 1 } }
+    }
+    assert moved > 1_000
+}

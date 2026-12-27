@@ -1,0 +1,884 @@
+/// Lossless codec for one run of plain values, text or bytes. Each picks its own encoding, chunk by
+/// chunk. A nested column is several of these: see `file.blood`.
+///
+/// A column is little-endian bytes, the same layout as a flat Arrow buffer, so a decoded column
+/// needs no further conversion.
+namespace slab
+
+pub struct Encoded {
+    pub tag: u8
+    pub body: Vec<u8>
+    /// `CONST`: the value. `LINEAR`: the first value and the step. These need no body.
+    pub a: u64
+    pub b: u64
+}
+
+pub const CONST: u8 = 0
+pub const LINEAR: u8 = 1
+pub const DELTA_PACK: u8 = 2
+pub const DECIMAL: u8 = 3
+pub const SPLIT: u8 = 4
+pub const DELTA_SPLIT: u8 = 5
+pub const RAW: u8 = 6
+/// Added to a tag when the body is also compressed: LZ4 where it's nearly as small, because it
+/// unpacks several times faster, and Zstd where the space it saves is worth the wait.
+pub const LZ4: u8 = 64
+pub const ZSTD: u8 = 128
+priv const PLAIN: u8 = 63
+
+/// Rows a live contest is held on.
+priv const SAMPLE: u64 = 2048
+/// "No idea, try everything."
+pub const NO_HINT: u8 = 255
+
+priv const BLOCK: u64 = 1024
+
+/// Limits a reader can rely on before it allocates anything.
+pub const MAX_ROWS: u64 = 1_048_576
+/// Unpacked bytes in one column of one chunk, everything nested in it included.
+pub const MAX_BLOB_BYTES: u64 = 2_147_483_648
+/// More values than this, or text and bytes, and only the encodings that unpack in place will do.
+priv const MANY: u64 = 4_194_304
+/// Runs of single bytes longer than this are usually pictures. Don't look for number patterns.
+priv const PICTURE: u64 = 65_536
+/// How much of a long run of bytes to look at before deciding whether to pack it.
+priv const LOOK: u64 = 262_144
+
+@inline @overflow(wrap) fn zigzag(d: u64) -> u64 { (d << 1) ^ (0 - (d >> 63)) }
+@inline @overflow(wrap) fn unzigzag(z: u64) -> u64 { (z >> 1) ^ (0 - (z & 1)) }
+
+/// Deltas from the previous value, bit-packed 1,024 at a time with one width per group.
+/// Widths over 56 are stored as 64 so one 8-byte load always covers a value.
+@overflow(wrap)
+fn delta_pack(xs: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 2 + 32)
+    let prev: u64 = u64_at(xs, 0)
+    out.push_u64_le(prev)
+    let i: u64 = 1
+    while i < n {
+        let end: u64 = std.num.min(i + BLOCK, n)
+        let any: u64 = 0
+        let p: u64 = prev
+        for j in i..end {
+            let v: u64 = u64_at(xs, j)
+            any |= zigzag(v - p)
+            p = v
+        }
+        let width: u64 = 64 - any.leading_zeros()
+        if width > 56 { width = 64 }
+        out.push(width.to_u8())
+        let count: u64 = end - i
+        let from: u64 = out.len()
+        out.resize_u8(from + (count * width + 7) / 8, 0)
+        if width == 64 {
+            for j in i..end {
+                let v: u64 = u64_at(xs, j)
+                std.bytes.store_u64_le(mut out.items, from + (j - i) * 8, zigzag(v - prev))
+                prev = v
+            }
+        } else if width > 0 {
+            let acc: u64 = 0
+            let have: u64 = 0
+            let at: u64 = from
+            for j in i..end {
+                let v: u64 = u64_at(xs, j)
+                acc |= zigzag(v - prev) << have
+                have += width
+                prev = v
+                while have >= 8 {
+                    out[at] = (acc & 255).to_u8()
+                    at += 1
+                    acc = acc >> 8
+                    have -= 8
+                }
+            }
+            if have > 0 { out[at] = (acc & 255).to_u8() }
+        } else {
+            prev = p
+        }
+        i = end
+    }
+    // Slack so the unpacker can always load 8 bytes.
+    out.resize_u8(out.len() + 8, 0)
+    out
+}
+
+/// Undoes `delta_pack` into the low `w` bytes of each value in `to`.
+@overflow(wrap)
+fn delta_unpack(b: [u8], n: u64, w: u64, mut to: [u8]) fails { Damaged } {
+    if b.len < 16 || n == 0 || to.len != n * w { fail Damaged { at: 0 } }
+    let prev: u64 = u64_at(b, 0)
+    put_low(mut to, 0, prev, w)
+    let at: u64 = 8
+    let i: u64 = 1
+    while i < n {
+        if at >= b.len { fail Damaged { at } }
+        let width: u64 = b[at].to_u64()
+        at += 1
+        if width > 56 && width != 64 { fail Damaged { at } }
+        let count: u64 = std.num.min(BLOCK, n - i)
+        let size: u64 = (count * width + 7) / 8
+        if at + size + 8 > b.len { fail Damaged { at } }
+        let from: [u8] = b[at..at + size + 8]
+        let end: u64 = i + count
+        if w == 8 { unpack8(from, count, width, mut prev, mut to[i * 8..end * 8]) } else { unpack_low(from, count, width, w, mut prev, mut to[i * w..end * w]) }
+        at += size
+        i += count
+    }
+}
+
+@overflow(wrap)
+fn unpack8(b: [u8], n: u64, width: u64, mut last: u64, mut to: [u8]) {
+    let prev: u64 = last
+    if width == 0 { for j in 0..n { std.bytes.store_u64_le_slice(mut to, j * 8, prev) }; return }
+    if width == 64 {
+        for j in 0..n { prev += unzigzag(std.bytes.load_u64_le(b, j * 8)); std.bytes.store_u64_le_slice(mut to, j * 8, prev) }
+    } else {
+        let mask: u64 = (1 << width) - 1
+        let bit: u64 = 0
+        for j in 0..n {
+            prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
+            std.bytes.store_u64_le_slice(mut to, j * 8, prev)
+            bit += width
+        }
+    }
+    last = prev
+}
+
+@overflow(wrap)
+fn unpack_low(b: [u8], n: u64, width: u64, w: u64, mut last: u64, mut to: [u8]) {
+    let prev: u64 = last
+    let mask: u64 = if width == 64 { std.u64.MAX } else { (1 << width) - 1 }
+    let bit: u64 = 0
+    for j in 0..n {
+        prev += unzigzag((std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & mask)
+        put_low(mut to, j, prev, w)
+        bit += width
+    }
+    last = prev
+}
+
+/// Puts the low `w` bytes of `v` in place `i`.
+@inline fn put_low(mut to: [u8], i: u64, v: u64, w: u64) {
+    if w == 8 { std.bytes.store_u64_le_slice(mut to, i * 8, v) } else if w == 4 { std.bytes.store_u32_le_slice(mut to, i * 4, (v & 0xFFFF_FFFF).to_u32()) } else if w == 2 { std.bytes.store_u16_le_slice(mut to, i * 2, (v & 0xFFFF).to_u16()) } else { to[i] = (v & 255).to_u8() }
+}
+
+const POW10: [f64; 11] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0]
+
+/// The integer that divides back to exactly these bits, if there is one.
+@inline fn as_decimal(bits: u64, w: u64, p: f64) -> Option<i64> {
+    let x: f64 = if w == 8 { std.f64.from_bits(bits) } else { std.f32.from_bits(bits.to_u32()).to_f64() }
+    let y: f64 = x * p
+    if !(y > -2.0e15 && y < 2.0e15) { return .None }
+    let i: i64 = y.round_ties_even().to_i64()
+    if from_decimal(i, w, p) == bits { .Some(i) } else { .None }
+}
+
+@inline fn from_decimal(i: i64, w: u64, p: f64) -> u64 {
+    let x: f64 = i.to_f64() / p
+    if w == 8 { x.to_bits() } else { x.to_f32().to_bits().to_u64() }
+}
+
+/// Floats that began life as decimals ("23.45") become integers. The rest go in an exception list.
+fn decimal_pack(xs: [u8], n: u64, w: u64) -> Option<Vec<u8>> {
+    let step: u64 = std.num.max(1, n / 128)
+    let best: u64 = 0
+    let best_e: u64 = 0
+    let tried: u64 = 0
+    for e in 0..11 {
+        let hits: u64 = 0
+        tried = 0
+        let i: u64 = 0
+        while i < n {
+            if as_decimal(bits_at(xs, i, w), w, POW10[e]) is .Some(_) { hits += 1 }
+            tried += 1
+            i += step
+        }
+        if hits > best { best = hits; best_e = e }
+        if hits == tried { break }
+    }
+    if best * 10 < tried * 9 { return .None }
+    let ints: Vec<u8> = Vec.zeroed_u8(n * 8)
+    let odd: Vec<u8> = []
+    let odd_n: u64 = 0
+    let last: i64 = 0
+    for i in 0..n {
+        let bits: u64 = bits_at(xs, i, w)
+        if as_decimal(bits, w, POW10[best_e]) is .Some(v) {
+            last = v
+        } else {
+            odd.push_u32_le(i.to_u32())
+            odd.push_u64_le(bits)
+            odd_n += 1
+        }
+        std.bytes.store_u64_le(mut ints.items, i * 8, last.to_u64())
+    }
+    let packed: Vec<u8> = delta_pack(ints, n)
+    let out: Vec<u8> = Vec.with_capacity<u8>(packed.len() + odd.len() + 9)
+    out.push(best_e.to_u8())
+    out.push_u32_le(odd_n.to_u32())
+    out.push_bytes(odd)
+    out.push_bytes(packed)
+    .Some(out)
+}
+
+fn decimal_unpack(b: [u8], n: u64, w: u64, mut ints: Vec<u8>, mut to: [u8]) fails { Damaged } {
+    if b.len < 5 || b[0] > 10 || to.len != n * w { fail Damaged { at: 0 } }
+    let p: f64 = POW10[b[0].to_u64()]
+    let odd_n: u64 = std.bytes.load_u32_le(b, 1).to_u64()
+    let start: u64 = 5 + odd_n * 12
+    if start > b.len { fail Damaged { at: 1 } }
+    if ints.len() < n * 8 { ints.resize_u8(n * 8, 0) }
+    delta_unpack(b[start..b.len], n, 8, mut ints.slice_mut(0, n * 8))?
+    let from: [u8] = ints[0..n * 8]
+    let i: u64 = 0
+    if w == 8 {
+        while i + 4 <= n {
+            let x0: f64 = u64_at(from, i).to_i64().to_f64() / p
+            let x1: f64 = u64_at(from, i + 1).to_i64().to_f64() / p
+            let x2: f64 = u64_at(from, i + 2).to_i64().to_f64() / p
+            let x3: f64 = u64_at(from, i + 3).to_i64().to_f64() / p
+            std.bytes.store_u64_le_slice(mut to, i * 8, x0.to_bits())
+            std.bytes.store_u64_le_slice(mut to, i * 8 + 8, x1.to_bits())
+            std.bytes.store_u64_le_slice(mut to, i * 8 + 16, x2.to_bits())
+            std.bytes.store_u64_le_slice(mut to, i * 8 + 24, x3.to_bits())
+            i += 4
+        }
+        while i < n { std.bytes.store_u64_le_slice(mut to, i * 8, from_decimal(u64_at(from, i).to_i64(), 8, p)); i += 1 }
+    } else {
+        while i < n { std.bytes.store_u32_le_slice(mut to, i * 4, from_decimal(u64_at(from, i).to_i64(), 4, p).to_u32()); i += 1 }
+    }
+    for k in 0..odd_n {
+        let at: u64 = std.bytes.load_u32_le(b, 5 + k * 12).to_u64()
+        if at >= n { fail Damaged { at: 5 + k * 12 } }
+        put_low(mut to, at, std.bytes.load_u64_le(b, 9 + k * 12), w)
+    }
+}
+
+/// Splits values into bytes so that similar bytes end up together, which is what a compressor needs
+/// to do well on floats. The lowest `keep` bytes of each value stay side by side, for when they're
+/// noise: those are stored as they are. Then come all the values' next bytes, and so on up.
+@overflow(wrap)
+fn split(xs: [u8], n: u64, w: u64, delta: bool, keep: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(n * w)
+    let prev: u64 = 0
+    for i in 0..n {
+        let v: u64 = bits_at(xs, i, w)
+        let z: u64 = v
+        if delta && w == 8 { z = zigzag(v - prev) }
+        if delta && w == 4 { let d: u64 = (v - prev) & 0xFFFF_FFFF; z = ((d << 1) ^ (0 - (d >> 31))) & 0xFFFF_FFFF }
+        prev = v
+        for k in 0..keep { out[i * keep + k] = ((z >> (k * 8)) & 255).to_u8() }
+        for k in keep..w { out[k * n + i] = ((z >> (k * 8)) & 255).to_u8() }
+    }
+    out
+}
+
+/// Where each byte of a plane goes: byte `j` of four (or two) to byte `p` of value `j`.
+fn spread(p: u64, w: u64) -> simd<u8, 16> {
+    let a: [u8; 16] = [255; 16]
+    for j in 0..16 / w { a[j * w + p] = j.to_u8() }
+    std.simd.u8x16.from_array(a)
+}
+
+/// The same for values whose lowest `keep` bytes are side by side.
+fn spread_low(keep: u64, w: u64) -> simd<u8, 16> {
+    let a: [u8; 16] = [255; 16]
+    for j in 0..16 / w { for k in 0..keep { a[j * w + k] = (j * keep + k).to_u8() } }
+    std.simd.u8x16.from_array(a)
+}
+
+/// Undoes `split`, given the kept bytes and the planes.
+fn unsplit(low: [u8], tops: [u8], n: u64, w: u64, delta: bool, keep: u64, mut to: [u8]) fails { Damaged } {
+    if to.len != n * w || low.len != n * keep || tops.len != n * (w - keep) || keep > w { fail Damaged { at: 0 } }
+    // Sixteen bytes at a time while every load stays inside.
+    let safe: u64 = 0
+    if n >= 32 {
+        if w == 4 { safe = merge4(low, tops, n, keep, mut to) } else { safe = merge8(low, tops, n, keep, mut to) }
+    }
+    for i in safe..n {
+        let z: u64 = 0
+        for k in 0..keep { z |= low[i * keep + k].to_u64() << (k * 8) }
+        for k in keep..w { z |= tops[(k - keep) * n + i].to_u64() << (k * 8) }
+        put_low(mut to, i, z, w)
+    }
+    if delta { undelta(n, w, mut to) }
+}
+
+@overflow(wrap)
+fn undelta(n: u64, w: u64, mut to: [u8]) {
+    if w == 8 {
+        let prev: u64 = 0
+        for i in 0..n { prev += unzigzag(std.bytes.load_u64_le(to, i * 8)); std.bytes.store_u64_le_slice(mut to, i * 8, prev) }
+    } else {
+        let prev: u32 = 0
+        for i in 0..n { let z: u32 = std.bytes.load_u32_le(to, i * 4); prev += (z >> 1) ^ (0 - (z & 1)); std.bytes.store_u32_le_slice(mut to, i * 4, prev) }
+    }
+}
+
+fn merge4(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
+    let l: simd<u8, 16> = spread_low(keep, 4)
+    let s: [simd<u8, 16>; 4] = [spread(0, 4), spread(1, 4), spread(2, 4), spread(3, 4)]
+    let end: u64 = (n - 16) / 4 * 4
+    let i: u64 = 0
+    if keep == 3 {
+        while i < end {
+            let v: simd<u8, 16> = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * 3), l) | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, i), s[3])
+            std.simd.u8x16.store(v, mut to, i * 4)
+            i += 4
+        }
+        return end
+    }
+    while i < end {
+        let v: simd<u8, 16> = std.simd.u8x16.splat(0)
+        if keep > 0 { v = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * keep), l) }
+        for k in keep..4 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, (k - keep) * n + i), s[k]) }
+        std.simd.u8x16.store(v, mut to, i * 4)
+        i += 4
+    }
+    end
+}
+
+fn merge8(low: [u8], tops: [u8], n: u64, keep: u64, mut to: [u8]) -> u64 {
+    let l: simd<u8, 16> = spread_low(keep, 8)
+    let s: [simd<u8, 16>; 8] = [spread(0, 8), spread(1, 8), spread(2, 8), spread(3, 8), spread(4, 8), spread(5, 8), spread(6, 8), spread(7, 8)]
+    let end: u64 = (n - 16) / 2 * 2
+    let i: u64 = 0
+    while i < end {
+        let v: simd<u8, 16> = std.simd.u8x16.splat(0)
+        if keep > 0 { v = std.simd.u8x16.swizzle(std.simd.u8x16.load(low, i * keep), l) }
+        for k in keep..8 { v = v | std.simd.u8x16.swizzle(std.simd.u8x16.load(tops, (k - keep) * n + i), s[k]) }
+        std.simd.u8x16.store(v, mut to, i * 8)
+        i += 2
+    }
+    end
+}
+
+/// Reusable work buffers for packing, kept across runs so Zstd and LZ4 don't reallocate tables on every column.
+pub struct PackScratch { zstd: std.compress.zstd.CompressScratch, zstd_out: Vec<u8>, lz4: slab.lz4.CompressScratch, lz4_out: Vec<u8>, hc: slab.lz4.HcScratch, hc_out: Vec<u8> }
+
+pub fn PackScratch.new() -> PackScratch {
+    PackScratch { zstd: std.compress.zstd.CompressScratch.new(), zstd_out: [], lz4: slab.lz4.CompressScratch.new(), lz4_out: [], hc: slab.lz4.HcScratch.new(), hc_out: [] }
+}
+
+/// Whether every `w`-byte element in `xs` equals the first, checking 32 bytes at a time.
+fn all_same(xs: [u8], n: u64, w: u64) -> bool {
+    let bytes: u64 = n * w
+    let i: u64 = 0
+    if bytes >= 32 {
+        let pat: simd<u8, 32> = if w == 1 {
+            std.simd.u8x32.splat(xs[0])
+        } else {
+            let a: [u8; 32] = [0; 32]
+            for j in 0..32 { a[j] = xs[j % w] }
+            std.simd.u8x32.from_array(a)
+        }
+        while i + 32 <= bytes {
+            if (std.simd.u8x32.load(xs, i) != pat).any() { return false }
+            i += 32
+        }
+    }
+    let first: u64 = bits_at(xs, 0, w)
+    let elem: u64 = i / w
+    while elem < n {
+        if bits_at(xs, elem, w) != first { return false }
+        elem += 1
+    }
+    true
+}
+
+/// Same bits everywhere, or a constant step between integers.
+@overflow(wrap)
+fn trivial(c: Column, n: u64) -> Option<Encoded> {
+    let w: u64 = c.kind.width()
+    if w == 0 { return .None }
+    if c.repr == REPR_CONST { return .Some(Encoded { tag: CONST, body: [], a: c.repr_a, b: 0 }) }
+    if c.repr == REPR_LINEAR { return .Some(Encoded { tag: LINEAR, body: [], a: c.repr_a, b: c.repr_b }) }
+    let xs: [u8] = c.data
+    let first: u64 = bits_at(xs, 0, w)
+    if all_same(xs, n, w) { return .Some(Encoded { tag: CONST, body: [], a: first, b: 0 }) }
+    if c.kind.is_float() || c.kind is .Bool | .F16 { return .None }
+    let start: i64 = widen(c.kind, first).to_i64()
+    let step: i64 = widen(c.kind, bits_at(xs, 1, w)).to_i64() - start
+    let prev: i64 = start
+    for i in 1..n {
+        let v: i64 = widen(c.kind, bits_at(xs, i, w)).to_i64()
+        // Refuse a step that wraps around, so the ends are also the smallest and largest value.
+        let up: bool = if c.kind is .U64 { v.to_u64() > prev.to_u64() } else { v > prev }
+        if v - prev != step || up != (step > 0) { return .None }
+        prev = v
+    }
+    .Some(Encoded { tag: LINEAR, body: [], a: start.to_u64(), b: step.to_u64() })
+}
+
+/// Every value as 8 bytes, signed kinds keeping their sign.
+fn widen_all(c: Column, n: u64) -> Vec<u8> {
+    let w: u64 = c.kind.width()
+    let out: Vec<u8> = Vec.zeroed_u8(n * 8)
+    for i in 0..n { std.bytes.store_u64_le(mut out.items, i * 8, widen(c.kind, bits_at(c.data, i, w))) }
+    out
+}
+
+/// Quick LZ4 size check for probing compressibility without allocating.
+fn lz4_probe_len(b: [u8], accel: u32, mut sc: PackScratch) -> u64 {
+    if b.len < 32 { return b.len }
+    if sc.lz4_out.len() < b.len { sc.lz4_out.resize_u8(b.len, 0) }
+    match try slab.lz4.compress_block_slice_accel(b, mut sc.lz4_out.slice_mut(0, b.len), accel, mut sc.lz4) {
+        .Ok(n) => n,
+        .Err(_) => b.len,
+    }
+}
+
+/// Sample size for the quick compressibility probe.
+priv const FAST_PROBE: u64 = 65_536
+
+/// Whether compressing `b` with `how` (`LZ4` or `ZSTD`) is worth attempting.
+/// `cost()` already requires LZ4 to save >4.1% and Zstd to save >22.2% to beat RAW.
+fn worth_it_for(b: [u8], how: u8, mut sc: PackScratch) -> bool {
+    if b.len < 98_304 { return true }
+    let mid: u64 = b.len / 2 - FAST_PROBE / 2
+    let fast: u64 = lz4_probe_len(b[mid..mid + FAST_PROBE], 2, mut sc)
+    if how == LZ4 { return fast < FAST_PROBE - FAST_PROBE / 48 }
+    if fast < FAST_PROBE - FAST_PROBE / 24 { return true }
+    if b.len < 2 * LOOK { return fast < FAST_PROBE - FAST_PROBE / 48 }
+    let zmid: u64 = b.len / 2 - LOOK / 2
+    sc.zstd_out.clear()
+    std.compress.zstd.compress_with_scratch_into(b[zmid..zmid + LOOK], mut sc.zstd, mut sc.zstd_out) < LOOK * 7 / 8
+}
+
+/// Minimum possible `cost()` of any Zstd-compressed encoding for `raw` bytes (even at 0 stored bytes).
+@inline fn zstd_floor(raw: u64) -> u64 { (1_800 + raw / 2) / NS_PER_BYTE }
+
+/// Minimum possible `cost()` of any LZ4-compressed encoding for `raw` bytes.
+@inline fn lz4_floor(raw: u64) -> u64 { (100 + raw / 6) / NS_PER_BYTE }
+
+/// How many nanoseconds of unpacking a byte saved in the file is worth: 4 means it pays off for
+/// anything slower than 250 MB/s.
+priv const NS_PER_BYTE: u64 = 4
+
+/// Nanoseconds it takes to undo each encoding, roughly, as measured on this machine.
+fn effort(tag: u8, n: u64, w: u64, stored: u64) -> u64 {
+    let raw: u64 = n * w
+    let base: u64 = match tag & PLAIN { 2 => 60 + n * 9 / 8, 3 => 80 + n * 9 / 4, 4 => 60 + raw / 14, 5 => 60 + raw / 7, 7 => 60 + n / 3, 8 => 60 + n * 2 / 5, _ => 0 }
+    base + (if tag & ZSTD != 0 { 1_800 + raw / 2 + stored / 2 } else if tag & LZ4 != 0 { 100 + raw / 6 } else { 0 })
+}
+
+/// What an encoding costs: the bytes it takes, plus its unpacking time turned into bytes.
+fn cost(e: Encoded, n: u64, w: u64) -> u64 {
+    // Values that depend on others in their group have to wait for each other.
+    let waiting: u64 = if e.tag == BACK && std.bytes.load_u16_le(e.body, 0) < 8 { n / 2 } else { 0 }
+    e.body.len() + (effort(e.tag, n, w, e.body.len()) + waiting) / NS_PER_BYTE
+}
+
+/// Fast LZ4 block compression into a fresh `Vec<u8>`, falling back to raw bytes if incompressible.
+fn lz4_fast_vec(b: [u8], mut sc: PackScratch) -> Vec<u8> {
+    if b.len < 32 { return b.to_vec() }
+    if sc.lz4_out.len() < b.len { sc.lz4_out.resize_u8(b.len, 0) }
+    match try slab.lz4.compress_block_slice_accel(b, mut sc.lz4_out.slice_mut(0, b.len), 1, mut sc.lz4) {
+        .Ok(n) => sc.lz4_out[0..n].to_vec(),
+        .Err(_) => b.to_vec(),
+    }
+}
+
+/// Compresses with whichever of the two is asked for. `depth == 0` uses fast LZ4; positive `depth` uses HC.
+fn squeeze(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Vec<u8> {
+    if how == ZSTD { return std.compress.zstd.compress_with_scratch(b, mut sc.zstd) }
+    if depth == 0 { return lz4_fast_vec(b, mut sc) }
+    slab.lz4.compress_block_hc_with(b, depth, mut sc.hc)
+}
+
+fn squeeze_len(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> u64 {
+    if how == ZSTD {
+        sc.zstd_out.clear()
+        return std.compress.zstd.compress_with_scratch_into(b, mut sc.zstd, mut sc.zstd_out)
+    }
+    if depth == 0 { return lz4_probe_len(b, 1, mut sc) }
+    sc.hc_out.clear()
+    slab.lz4.compress_block_hc_into(b, depth, mut sc.hc, mut sc.hc_out)
+}
+
+/// What worked last time, so it needn't be worked out again. `keep` is one more than the bytes per
+/// value that were left alone, or 0 if that isn't known. With `RAW`, more than 0 means it's part of a run
+/// that didn't shrink.
+@derive(Copy)
+pub struct Hint { pub tag: u8, pub keep: u8, pub far: u16 = 0 }
+
+pub fn Encoded.hint(e: Encoded) -> Hint {
+    let t: u8 = e.tag & PLAIN
+    let keep: u8 = if (t == SPLIT || t == DELTA_SPLIT) && e.body.len() > 0 { e.body[e.body.len() - 1] + 1 } else { 0 }
+    let far: u16 = if e.tag == BACK && e.body.len() >= 2 { std.bytes.load_u16_le(e.body, 0) } else { 0 }
+    Hint { tag: e.tag, keep, far }
+}
+
+/// Compresses bytes as they are, or leaves them if that isn't worth it.
+fn attempt_bytes(b: [u8], how: u8, depth: u64, mut sc: PackScratch) -> Encoded {
+    if how != 0 && (how != ZSTD || zstd_floor(b.len) < b.len) && worth_it_for(b, how, mut sc) {
+        let e: Encoded = Encoded { tag: RAW | how, body: squeeze(b, how, depth, mut sc), a: 0, b: 0 }
+        if e.body.len() < b.len && cost(e, b.len, 1) < b.len { return e }
+    }
+    Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 }
+}
+
+/// Whether `encode_picture` is for this.
+fn is_picture(bytes: u64, depth: u64) -> bool { bytes > PICTURE && (depth >= 64 || depth <= 2) }
+
+/// At most this much of a picture is searched to see whether searching all of it pays. Enough for a few small frames.
+priv const TASTE: u64 = 262_144
+
+/// Whether the slow LZ4 makes this at least a quarter smaller than the quick one does, going by a piece from the middle.
+fn digging_pays(b: [u8], mut sc: PackScratch) -> bool {
+    let size: u64 = std.num.min(TASTE, b.len / 4)
+    let some: [u8] = b[b.len / 2 - size / 2..b.len / 2 - size / 2 + size]
+    let quick: u64 = lz4_probe_len(some, 1, mut sc)
+    squeeze_len(some, LZ4, 12, mut sc) * 4 < quick * 3
+}
+
+/// Encodes a long run of single bytes, usually pictures or video. Always with LZ4: Zstd makes some of them smaller, but
+/// they'd read 1.5 to 2.4 times slower. The slow search is for what shrinks to between 5% and 60%. Less than that is small
+/// enough already. Photos and video hardly shrink at all.
+fn encode_picture(b: [u8], hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
+    if all_same(b, b.len, 1) { return Encoded { tag: CONST, body: [], a: b[0].to_u64(), b: 0 } }
+    if depth <= 2 { return live_bytes(b, mut sc) ?? Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 } }
+    if hint.tag == RAW && hint.keep > 0 { return Encoded { tag: RAW, body: b.to_vec(), a: 0, b: 0 } }
+    let fast: Encoded = attempt_bytes(b, LZ4, 0, mut sc)
+    if fast.tag == RAW { return fast }
+    if fast.body.len() * 5 < b.len * 3 && fast.body.len() * 20 > b.len && digging_pays(b, mut sc) {
+        let body: Vec<u8> = slab.lz4.compress_block_hc_with(b, 12, mut sc.hc)
+        if body.len() < fast.body.len() { return Encoded { tag: RAW | LZ4, body, a: 0, b: 0 } }
+    }
+    fast
+}
+
+/// Byte-plane split encoding without splitting twice. Probes planes with fast LZ4 when `hint_keep == 0`.
+fn split_encode(c: Column, n: u64, w: u64, tag: u8, how: u8, hint_keep: u8, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
+    if w < 4 || n < 8 || how == 0 { return .None }
+    let delta: bool = (tag & PLAIN) == DELTA_SPLIT
+    if hint_keep > 0 {
+        let keep: u64 = hint_keep.to_u64() - 1
+        if keep >= w { return .None }
+        let sides: Vec<u8> = split(c.data, n, w, delta, keep)
+        let z: Vec<u8> = squeeze(sides[n * keep..n * w], how, depth, mut sc)
+        let body: Vec<u8> = Vec.with_capacity<u8>(n * keep + z.len() + 1)
+        body.push_bytes(sides[0..n * keep])
+        body.push_bytes(z)
+        body.push(keep.to_u8())
+        return .Some(Encoded { tag, body, a: 0, b: 0 })
+    }
+    let all: Vec<u8> = split(c.data, n, w, delta, 0)
+    let keep: u64 = w
+    while keep > 0 {
+        let p: [u8] = all[(keep - 1) * n..keep * n]
+        let some: [u8] = if n > 65_536 { p[0..65_536] } else { p }
+        let got: u64 = if some.len >= 64 { lz4_probe_len(some, 1, mut sc) } else { squeeze_len(some, how, depth, mut sc) }
+        if got + some.len / 12 > some.len { break }
+        keep -= 1
+    }
+    if keep == w { return .None }
+    let z: Vec<u8> = squeeze(all[keep * n..w * n], how, depth, mut sc)
+    let body: Vec<u8> = Vec.with_capacity<u8>(n * keep + z.len() + 1)
+    if keep > 0 {
+        body.resize_u8(n * keep, 0)
+        for i in 0..n { for k in 0..keep { body[i * keep + k] = all[k * n + i] } }
+    }
+    body.push_bytes(z)
+    body.push(keep.to_u8())
+    .Some(Encoded { tag, body, a: 0, b: 0 })
+}
+
+/// `depth` is how hard to look for repeats: how many earlier places to try.
+fn attempt(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Option<Encoded> {
+    let tag: u8 = hint.tag
+    let w: u64 = c.kind.width()
+    let f: bool = c.kind.is_float()
+    let how: u8 = tag & (ZSTD | LZ4)
+    if w == 0 || how == ZSTD | LZ4 { return .None }
+    let t: u8 = tag & PLAIN
+    if t is 2 | 3 && (n > MANY || (w == 1 && n > PICTURE)) { return .None }
+    if t == SPLIT || t == DELTA_SPLIT { return split_encode(c, n, w, tag, how, hint.keep, depth, mut sc) }
+    if t == RAW { return .Some(attempt_bytes(c.data, how, depth, mut sc)) }
+    let plain: Vec<u8> = match t {
+        2 => { if f { return .None }; if w == 8 { delta_pack(c.data, n) } else { delta_pack(widen_all(c, n), n) } },
+        BACK => {
+            if w != 4 || n < 64 || n > MANY { return .None }
+            let far: u64 = if hint.far > 0 && hint.far.to_u64() <= FAR_BACK && hint.far.to_u64() < n / 2 { hint.far.to_u64() } else { let .Some(f0) = how_far(c.data, n) else { return .None }; f0 }
+            back_pack(c.data, n, far)
+        },
+        CLOCK => { if w != 8 || f || n < 8 || n > MANY { return .None }; let .Some(v) = clock_pack(c.data, n) else { return .None }; v },
+        3 => { if !f || n < 8 { return .None }; let .Some(v) = decimal_pack(c.data, n, w) else { return .None }; v },
+        _ => c.data.clone(),
+    }
+    let raw: u64 = n * w
+    if how == 0 || (how == ZSTD && plain.len() <= zstd_floor(raw)) || !worth_it_for(plain, how, mut sc) { return .Some(Encoded { tag: t, body: plain, a: 0, b: 0 }) }
+    let z: Vec<u8> = squeeze(plain, how, depth, mut sc)
+    if z.len() >= plain.len() { return .Some(Encoded { tag: t, body: plain, a: 0, b: 0 }) }
+    let packed: Encoded = Encoded { tag, body: z, a: 0, b: 0 }
+    let bare: Encoded = Encoded { tag: t, body: plain, a: 0, b: 0 }
+    .Some(if cost(packed, n, w) < cost(bare, n, w) { packed } else { bare })
+}
+
+/// Encodes `n` values. `hint` is the tag that won last time for this column; passing it skips the
+/// contest, which is where nearly all the encoding time goes.
+/// Every way worth trying: specialized columnar codecs plus fast-LZ4 byte-plane splits.
+/// Skipping SPLIT|ZSTD, DELTA_SPLIT|ZSTD and RAW|ZSTD avoids expensive Zstd trials on float/blob
+/// columns where fast LZ4 is already much quicker to read and nearly as small.
+priv const EVERY_WAY: [u8; 7] = [CLOCK, BACK, DELTA_PACK | ZSTD, DECIMAL | ZSTD, SPLIT | LZ4, DELTA_SPLIT | LZ4, RAW | LZ4]
+
+/// Trying all of them on a long column takes a while, so they're tried on this many values from the middle. The best two
+/// are then tried on all of it. With any fewer, `how_far` couldn't look all of `FAR_BACK` places back.
+priv const HEAT: u64 = 4096
+
+/// Whether tag `t` has any mathematical chance of beating `low` on `raw` bytes.
+@inline fn can_beat(t: u8, raw: u64, low: u64) -> bool {
+    let p: u8 = t & PLAIN
+    if (p == SPLIT || p == DELTA_SPLIT || p == RAW) && (t & ZSTD != 0) && zstd_floor(raw) >= low { return false }
+    if (p == SPLIT || p == DELTA_SPLIT || p == RAW) && (t & LZ4 != 0) && lz4_floor(raw) >= low { return false }
+    true
+}
+
+fn finalists(c: Column, n: u64, depth: u64, mut sc: PackScratch) -> Vec<u8> {
+    let some: Column = c.like()
+    some.append(c, (n - HEAT) / 2, (n - HEAT) / 2 + HEAT)
+    let w: u64 = c.kind.width()
+    let raw: u64 = HEAT * w
+    let found: Vec<(u64, u8)> = []
+    let low: u64 = raw
+    for t in EVERY_WAY {
+        if !can_beat(t, raw, low) { continue }
+        if attempt(some, HEAT, Hint { tag: t, keep: 0 }, depth, mut sc) is .Some(e) {
+            let x: u64 = cost(e, HEAT, w)
+            if x < low { low = x }
+            found.push((x, t))
+        }
+    }
+    found.sort()
+    [x.1 for x in found[0..std.num.min(found.len(), 2)]]
+}
+
+fn encode_values(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
+    if n == 0 { return Encoded { tag: CONST, body: [], a: 0, b: 0 } }
+    if trivial(c, n) is .Some(e) { return e }
+    // Part of a run that didn't shrink won't either.
+    if hint.tag == RAW && hint.keep > 0 { return Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 } }
+    if depth == 1 || depth == 2 { return live_pack(c, n, depth, mut sc) }
+    let raw: u64 = c.data.len()
+    if c.kind.width() == 1 && is_picture(raw, depth) { return encode_picture(c.data, hint, depth, mut sc) }
+    let eff_depth: u64 = if depth >= 64 { 0 } else { depth }
+    // One block of video that wouldn't shrink says little about the next, so look every time.
+    if c.kind.width() == 1 && raw > PICTURE && (hint.tag == RAW || hint.tag == NO_HINT) {
+        return attempt(c, n, Hint { tag: RAW | ZSTD, keep: 0 }, eff_depth, mut sc) ?? Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
+    }
+    if hint.tag != NO_HINT && (hint.tag & PLAIN) != CONST && (hint.tag & PLAIN) != LINEAR {
+        if attempt(c, n, hint, eff_depth, mut sc) is .Some(e) { if e.body.len() < raw || e.tag == RAW { return e } }
+    }
+    let w: u64 = c.kind.width()
+    if depth < 64 && n > SAMPLE * 2 && raw <= 4_194_304 {
+        // Recording live: hold the contest on a few rows from the middle, so a hundred new channels
+        // starting at once don't keep the disk waiting.
+        let some: Column = c.like()
+        some.append(c, n / 2, n / 2 + SAMPLE)
+        let e: Encoded = encode_values(some, SAMPLE, Hint { tag: NO_HINT, keep: 0 }, depth, mut sc)
+        if (e.tag & PLAIN) > LINEAR { if attempt(c, n, e.hint(), depth, mut sc) is .Some(x) { if x.body.len() < raw { return x } } }
+        return Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
+    }
+    let best: Encoded = Encoded { tag: RAW, body: c.data.clone(), a: 0, b: 0 }
+    let low: u64 = raw
+    for t in if depth >= 64 && n > 2 * HEAT { finalists(c, n, eff_depth, mut sc) } else { EVERY_WAY.to_vec() } {
+        // While recording, trying these takes too long.
+        if (t == BACK || t == CLOCK) && depth < 64 { continue }
+        if !can_beat(t, raw, low) { continue }
+        if attempt(c, n, Hint { tag: t, keep: 0 }, eff_depth, mut sc) is .Some(e) { let x: u64 = cost(e, n, w); if x < low { best = e; low = x } }
+    }
+    best
+}
+
+/// Encodes a whole column. Nulls, if any, go in front as a compressed bitmap.
+pub fn encode(c: Column, n: u64, hint: Hint, depth: u64) -> Encoded {
+    let sc: PackScratch = PackScratch.new()
+    encode_with(c, n, hint, depth, mut sc)
+}
+
+fn encode_with(c: Column, n: u64, hint: Hint, depth: u64, mut sc: PackScratch) -> Encoded {
+    if c.valid.len() == 0 { return encode_values(c, n, hint, depth, mut sc) }
+    let map: Vec<u8> = Vec.zeroed_u8((n + 7) / 8)
+    let filled: Column = Column.new(c.kind)
+    let w: u64 = c.kind.width()
+    let last: u64 = 0
+    // Leading nulls take the first real value, the rest repeat the one before: cheap to store.
+    for i in 0..n { if c.valid[i] != 0 { last = c.bits(i); break } }
+    let data: Vec<u8> = Vec.with_capacity<u8>(n * w)
+    for i in 0..n {
+        if c.valid[i] != 0 { map[i / 8] = map[i / 8] | (1u8 << (i % 8).to_u8()); last = c.bits(i) }
+        push_low(mut data, last, w)
+    }
+    filled.data = move data
+    let e: Encoded = encode_values(filled, n, hint, depth, mut sc)
+    let z: Vec<u8> = std.compress.zstd.compress_with_scratch(map, mut sc.zstd)
+    let body: Vec<u8> = Vec.with_capacity<u8>(z.len() + e.body.len() + 4)
+    body.push_u32_le(z.len().to_u32())
+    body.push_bytes(z)
+    body.push_bytes(e.body)
+    Encoded { tag: e.tag, body, a: e.a, b: e.b }
+}
+
+/// Space to work in, kept from one column to the next so it stays in the CPU's cache.
+pub struct Shop { zstd: std.compress.zstd.DecompressScratch, plain: Vec<u8>, ints: Vec<u8> }
+
+pub fn Shop.new() -> Shop { Shop { zstd: std.compress.zstd.DecompressScratch.new(), plain: [], ints: [] } }
+
+fn unzip(b: [u8], cap: u64) -> Vec<u8> fails { Damaged } {
+    try { std.compress.zstd.decompress(b, cap)? } catch { _ => { fail Damaged { at: 0 } } }
+}
+
+fn unlz4(b: [u8], mut to: [u8]) fails { Damaged } {
+    let n: u64 = to.len
+    let got: u64 = try { slab.lz4.decompress_block_slice_at(b, mut to, 0)? } catch { _ => { fail Damaged { at: 0 } } }
+    if got != n { fail Damaged { at: 0 } }
+}
+
+/// Unpacks into the work space, refusing anything over `cap` bytes.
+fn Shop.unzip(mut s: Shop, b: [u8], cap: u64) fails { Damaged } {
+    s.plain.clear()
+    let _ = try { std.compress.zstd.decompress_with_scratch_into(b, cap, mut s.zstd, mut s.plain)? } catch { _ => { fail Damaged { at: 0 } } }
+}
+
+/// Undoes `encode`. Never returns a column of the wrong size, and never allocates more than the
+/// limits above allow, whatever the bytes are.
+pub fn decode(kind: Kind, tag: u8, a: u64, step: u64, has_nulls: bool, b: [u8], n: u64) -> Column fails { Damaged } {
+    let w: u64 = kind.width()
+    if w == 0 || n > MAX_BLOB_BYTES || n * w > MAX_BLOB_BYTES { fail Damaged { at: 0 } }
+    let s: Shop = Shop.new()
+    decode_with(kind, tag, a, step, has_nulls, b, n, mut s)?
+}
+
+fn decode_with(kind: Kind, tag: u8, a: u64, step: u64, has_nulls: bool, b: [u8], n: u64, mut s: Shop) -> Column fails { Damaged } {
+    if !has_nulls && !(kind is .U8) && n > 0 {
+        if tag == CONST {
+            if b.len != 0 { fail Damaged { at: 0 } }
+            return Column.of_const(kind, n, a)
+        }
+        if tag == LINEAR {
+            if b.len != 0 || kind.is_float() || kind is .Bool | .F16 { fail Damaged { at: 0 } }
+            return Column.of_linear(kind, n, a, step)
+        }
+    }
+    let c: Column = Column.of(kind, Vec.zeroed_u8(n * kind.width() + (if has_nulls { n } else { 0 })))
+    decode_into(kind, tag, a, step, has_nulls, b, n, mut s, mut c.data.view_of_mut())?
+    if has_nulls { c.valid = c.data[n * kind.width()..c.data.len()].to_vec(); c.data.truncate(n * kind.width()) }
+    c
+}
+
+/// The same, into memory the caller has ready: `n` values, and after them, if there are nulls, a
+/// byte for each saying whether it's real.
+pub fn decode_into(kind: Kind, tag: u8, a: u64, step: u64, has_nulls: bool, b: [u8], n: u64, mut s: Shop, mut to: [u8]) fails { Damaged } {
+    let w: u64 = kind.width()
+    if w == 0 || to.len != n * w + (if has_nulls { n } else { 0 }) { fail Damaged { at: 0 } }
+    if n == 0 { if tag != CONST || has_nulls || b.len != 0 { fail Damaged { at: 0 } }; return }
+    if !has_nulls { decode_values(kind, tag, a, step, b, n, mut s, mut to)?; return }
+    if b.len < 4 { fail Damaged { at: 0 } }
+    let start: u64 = 4 + std.bytes.load_u32_le(b, 0).to_u64()
+    if start > b.len { fail Damaged { at: 0 } }
+    decode_values(kind, tag, a, step, b[start..b.len], n, mut s, mut to[0..n * w])?
+    s.unzip(b[4..start], (n + 7) / 8)?
+    if s.plain.len() != (n + 7) / 8 { fail Damaged { at: 0 } }
+    for i in 0..n {
+        let yes: bool = (s.plain[i / 8] >> (i % 8).to_u8()) & 1 != 0
+        to[n * w + i] = if yes { 1 } else { 0 }
+        if !yes { put_low(mut to, i, 0, w) }
+    }
+}
+
+/// `n` copies of the same value.
+fn fill(mut to: [u8], v: u64, n: u64, w: u64) {
+    if v == 0 || w == 1 { std.slice.fill(mut to, (v & 255).to_u8()); return }
+    // A line's worth by hand, then ever longer copies of it.
+    let first: u64 = std.num.min(n, 64 / w)
+    for i in 0..first { put_low(mut to, i, v, w) }
+    let have: u64 = first * w
+    while have < to.len { let m: u64 = std.num.min(std.num.min(have, 4096), to.len - have); std.slice.copy_within(mut to, have, 0, m); have += m }
+}
+
+/// The quick LZ4, or nothing if it doesn't make it any smaller.
+/// For large blobs, a 16 KB middle probe skips running full LZ4 over incompressible JPEG/H.264/LiDAR data.
+fn live_bytes(b: [u8], mut sc: PackScratch) -> Option<Encoded> {
+    if b.len >= 98_304 {
+        let mid: u64 = b.len / 2 - 8_192
+        if lz4_probe_len(b[mid..mid + 16_384], 2, mut sc) >= 16_384 - 256 { return .None }
+    }
+    if sc.lz4_out.len() < b.len { sc.lz4_out.resize_u8(b.len, 0) }
+    let .Ok(wrote) = try slab.lz4.compress_block_slice_accel(b, mut sc.lz4_out.slice_mut(0, b.len), 1, mut sc.lz4) else { return .None }
+    if wrote >= b.len { return .None }
+    .Some(Encoded { tag: LZ4 | RAW, body: sc.lz4_out[0..wrote].to_vec(), a: 0, b: 0 })
+}
+
+@overflow(wrap)
+fn decode_values(kind: Kind, tag: u8, a: u64, step: u64, b: [u8], n: u64, mut s: Shop, mut to: [u8]) fails { Damaged } {
+    let w: u64 = kind.width()
+    // An encoding that doesn't suit the kind means a bad file.
+    if tag == CONST { if b.len != 0 { fail Damaged { at: 0 } }; fill(mut to, a, n, w); return }
+    if tag == LINEAR {
+        if b.len != 0 || kind.is_float() || kind is .Bool | .F16 { fail Damaged { at: 0 } }
+        if w == 8 { for i in 0..n { std.bytes.store_u64_le_slice(mut to, i * 8, a + step * i) } } else if w == 4 { for i in 0..n { std.bytes.store_u32_le_slice(mut to, i * 4, ((a + step * i) & 0xFFFF_FFFF).to_u32()) } } else { for i in 0..n { put_low(mut to, i, a + step * i, w) } }
+        return
+    }
+    let how: u8 = tag & (ZSTD | LZ4)
+    let t: u8 = tag & PLAIN
+    if how == ZSTD | LZ4 { fail Damaged { at: 0 } }
+    match t {
+        2 | 3 => {
+            if (t == DELTA_PACK) == kind.is_float() || n > MANY || how == LZ4 { fail Damaged { at: 0 } }
+            if how == 0 { return if t == DELTA_PACK { delta_unpack(b, n, w, mut to)? } else { decimal_unpack(b, n, w, mut s.ints, mut to)? } }
+            s.unzip(b, n * 24 + 1024)?
+            if t == DELTA_PACK { delta_unpack(s.plain, n, w, mut to)? } else { decimal_unpack(s.plain, n, w, mut s.ints, mut to)? }
+        },
+        4 | 5 => {
+            if w < 4 || how == 0 || b.len < 1 { fail Damaged { at: 0 } }
+            let keep: u64 = b[b.len - 1].to_u64()
+            if keep >= w || n * keep > b.len - 1 { fail Damaged { at: 0 } }
+            let z: [u8] = b[n * keep..b.len - 1]
+            let size: u64 = n * (w - keep)
+            if how == ZSTD {
+                s.unzip(z, size)?
+                if s.plain.len() != size { fail Damaged { at: 0 } }
+                unsplit(b[0..n * keep], s.plain, n, w, t == DELTA_SPLIT, keep, mut to)?
+            } else {
+                if s.ints.len() < size { s.ints.resize_u8(size, 0) }
+                unlz4(z, mut s.ints.slice_mut(0, size))?
+                unsplit(b[0..n * keep], s.ints[0..size], n, w, t == DELTA_SPLIT, keep, mut to)?
+            }
+        },
+        6 => {
+            if how == LZ4 { unlz4(b, mut to)? }
+            else if how == ZSTD { s.unzip(b, n * w)?; if s.plain.len() != n * w { fail Damaged { at: 0 } }; let _ = std.slice.copy_bytes(mut to, s.plain) }
+            else { if b.len != n * w { fail Damaged { at: 0 } }; let _ = std.slice.copy_bytes(mut to, b) }
+        },
+        BACK | CLOCK => {
+            if how != 0 || w != (if t == BACK { 4 } else { 8 }) || (t == CLOCK && kind.is_float()) { fail Damaged { at: 0 } }
+            if t == BACK { back_unpack(b, n, mut to)? } else { clock_unpack(b, n, mut to)? }
+        },
+        _ => { fail Damaged { at: 0 } },
+    }
+}
+/// Live inputs: repeated readings benefit from LZ4, clocks from packed differences.
+/// Don't search for a best encoding on the critical path.
+fn live_pack(c: Column, n: u64, depth: u64, mut sc: PackScratch) -> Encoded {
+    let raw: u64 = c.data.len()
+    let out: Encoded = Encoded { tag: RAW, body: [], a: 0, b: 0 }
+    if raw >= 48 {
+        if n <= MANY && c.kind.width() == 8 && !c.kind.is_float() {
+            let d: Vec<u8> = delta_pack(c.data, n)
+            if d.len() * 2 < raw { return Encoded { tag: DELTA_PACK, body: d, a: 0, b: 0 } }
+        }
+        if live_bytes(c.data, mut sc) is .Some(e) { if e.body.len() * 2 < raw { return e }; out = e }
+        if depth == 2 && c.kind.is_float() && n >= 256 {
+            let p: Vec<u8> = split(c.data, n, c.kind.width(), false, 0)
+            let b: Vec<u8> = std.compress.zstd.compress_with_scratch(p, mut sc.zstd)
+            if b.len() + 1 < (if out.tag == RAW { raw } else { out.body.len() }) {
+                b.push(0)
+                return Encoded { tag: SPLIT | ZSTD, body: b, a: 0, b: 0 }
+            }
+        }
+    }
+    if out.tag == RAW { out.body = c.data.clone() }
+    out
+}
+

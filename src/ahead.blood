@@ -1,0 +1,34 @@
+/// Opening a big recording that the system doesn't have in memory.
+///
+/// A long recording has its index in thousands of small parts, one every few MB. `slab.Part.load` waits for each before
+/// it asks for the next. The list at the end says where they all are, so here the system is asked for all of them first.
+namespace slab
+
+/// The same as `slab.Part.load`, but quicker when the file has to come from a disk. What's asked for ahead is only a
+/// hint: the index is still read and checked in the usual way.
+pub fn Part.prefetched(path: str) -> slab.Part needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
+    let fd: slab.Source = slab.Source.file(std.os.open(path, std.os.O_RDONLY, 0)?)
+    // The hint cannot rule out a valid fallback index. Let the regular reader
+    // recover it, or issue the same error as an unhinted open.
+    let _: u64 = ask_ahead(fd) catch {
+        std.os.Errno { .. } | slab.Damaged { .. } | slab.Unsupported { .. } => 0,
+    }
+    slab.Part.from(move fd)?
+}
+
+/// Asks for every part of the index. Gives back how many, which is 0 for a file without a list of them.
+fn ask_ahead(fd: slab.Source) -> u64 needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
+    let size: u64 = fd.size()?
+    let x: slab.Opening = slab.Opening.new(size)
+    if size <= slab.FIRST { return 0 }
+    if slab.is_front(fd.fetch(0, std.num.min(size, slab.FIRST))?) { return 0 }
+    // The start, the end and the list.
+    while x.stage is .Start | .End | .List { x.step(fd.fetch(x.from, x.to - x.from)?, x.from)? }
+    if x.stage != .Parts { return 0 }
+    // The list hasn't been compared with anything yet, so nothing past the end or longer than a part can be.
+    for p in x.parts { if p.0 < size { fd.soon(p.0, p.0 + std.num.min(p.1, std.num.min(size - p.0, MOST_AHEAD))) } }
+    x.parts.len()
+}
+
+/// Far more than an index part takes, so a damaged list can't have the system read the whole file.
+const MOST_AHEAD: u64 = 1_048_576

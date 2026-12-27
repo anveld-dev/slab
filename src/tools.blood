@@ -1,0 +1,706 @@
+/// Cutting recordings up, leaving things out of them, and joining them.
+///
+/// It's all one job: choose blocks from some files and put them in others. A block nothing changes in is
+/// copied as it is, so a new file can be laid out from the indexes alone, before any data is read. Blocks
+/// that do change, such as one that's partly before a cut, are packed again into a file with no name on the
+/// same disk. From then on that's one more file to copy from. See `copy.blood` for the copying.
+///
+/// A file that starts in the middle of a recording also gets what was already true by then: the last value
+/// of every field, video from the last keyframe, and where every coordinate frame was. Those rows keep their
+/// times and IDs, in channels marked with `BEFORE`. What was cut also says which file it's from, with `FROM`. So
+/// joining the files again can tell what's a repeat, see `once.blood`.
+namespace slab
+
+/// A note on channels whose rows are from before the file starts. It says which clock was cut.
+pub const BEFORE: str = "slab:before"
+
+/// Whether a note only says how a file was cut and put together, and nothing about what's in the channel.
+fn about_cuts(note: str) -> bool { note == BEFORE || note == FROM || note == UNORDERED || note == MAYBE || note == NUMBERED }
+
+/// A channel in one of the files, and what becomes of it. `to.recording` is a number in `Make.names`.
+/// `fields` are the ones to keep, in order, or empty for all of them. `to` has only those. For message
+/// definitions, `keys` are the ones still needed, if that's not all of them.
+pub struct Lane { pub part: u64, pub channel: u64, pub to: Schema, pub fields: Vec<u64>, pub keys: Option<Vec<u64>> }
+
+/// A file to make. `spans` are the stretches of time that go in it, both ends included, or empty for
+/// everything. They're in order, and none of them overlap, though those of two files can.
+pub struct Make { pub path: str, pub names: Vec<Recording>, pub spans: Vec<(i64, i64)> }
+
+/// A file that was made. `before` is how many of its rows are from before it starts.
+pub struct NewFile { pub path: str, pub size: u64, pub rows: u64, pub chunks: u64, pub before: u64 }
+
+/// What came of it all. `adrift` are lanes that aren't on the clock that was cut, so every file has all of
+/// them. `copied` blocks went over as they were and `packed` ones didn't. `repeats` is how many rows were left
+/// out because another of the files has them too.
+pub struct Outcome { pub files: Vec<NewFile>, pub adrift: Vec<u64>, pub copied: u64, pub packed: u64, pub repeats: u64 }
+
+/// Some rows of a block for one of the new files, or all of it if there are no `runs`. `home` is where it
+/// was to begin with, which is what its place in the new file goes by. Those from `before` the start that `maybe`
+/// shouldn't be there get `MAYBE` too.
+struct Take { file: u64, part: u64, block: u64, lane: u64, before: bool, maybe: bool, runs: Vec<(u64, u64)>, home: (u64, u64), turn: u64 = 0 }
+
+@derive(Copy)
+struct Bounds { from: i64, last: i64, file: u64 }
+
+/// What a thread came back with. Work that runs beside other work can only fail in one way.
+enum Tried<T> { Yes(T), Failed(i32), Bad(u64), No(str) }
+
+fn got_all<T>(move all: Vec<Tried<T>>) -> Vec<T> fails { std.os.Errno, Damaged, Refused } {
+    let out: Vec<T> = []
+    for x in move all {
+        match move x {
+            .Yes(v) => { out.push(move v) },
+            .Failed(code) => { fail std.os.Errno { code } },
+            .Bad(at) => { fail Damaged { at } },
+            .No(why) => { fail Refused { why } },
+        }
+    }
+    out
+}
+
+/// Which number a recording has among `names`, giving it one if it's new. Files with the same app and name
+/// are parts of one recording. It gets the notes of all of them, and what they claim together is for
+/// `settle_together` to work out.
+pub fn name_among(mut names: Vec<Recording>, r: Recording) -> u32 {
+    for i in 0..names.len() {
+        if names[i].app != r.app || names[i].name != r.name || names[i].is_layout != r.is_layout { continue }
+        for n in r.notes { if !names[i].notes.contains(n) { names[i].notes.push(n.clone()) } }
+        return i.to_u32()
+    }
+    names.push(r.clone())
+    (names.len() - 1).to_u32()
+}
+
+/// Every channel of some files, as if they were one.
+pub fn everything_in(parts: Vec<Part>) -> (Vec<Recording>, Vec<Lane>) {
+    let names: Vec<Recording> = []
+    let lanes: Vec<Lane> = []
+    for p in 0..parts.len() {
+        let to: Vec<u32> = []
+        for r in parts[p].o.recordings { to.push(name_among(mut names, r)) }
+        for s in parts[p].o.schemas {
+            let x: Schema = s.clone()
+            // Definitions belong to the file, not to a recording in it.
+            x.recording = if s.role == DEFINITIONS { 0 } else { to[s.recording.to_u64()] }
+            lanes.push(Lane { part: p, channel: s.channel.to_u64(), to: move x, fields: [], keys: .None })
+        }
+    }
+    settle_together(parts, lanes, mut names, .None, .None)
+    (move names, move lanes)
+}
+
+/// The same for making a copy of them. The new file will be finished whatever these were, so what's missing from
+/// them is noted on the recordings here, before anything is left out. Readers of the files themselves use
+/// `everything_in`: one that's still being written can be finished yet.
+pub fn everything_to_copy(parts: Vec<Part>) -> (Vec<Recording>, Vec<Lane>) needs { std.os.Libc, Mem } {
+    let (names, lanes) = everything_in(parts)
+    doubts_in(parts).note_on(parts, lanes, mut names)
+    (move names, move lanes)
+}
+
+/// Makes the files. `clock` is the one the spans are on. With `bare` they don't get anything from before
+/// they start. With `safe` they've survived a power cut once this returns. Either all of them are there at
+/// the end or, if something goes wrong, none.
+pub fn make_files(mut parts: Vec<Part>, lanes: Vec<Lane>, clock: str, makes: Vec<Make>, bare: bool, safe: bool) -> Outcome needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let layers: Vec<Vec<Bounds>> = layered(makes)?
+    let doubts: Doubts = doubts_in(parts)
+    let lanes: Vec<Lane> = with_origins(parts, lanes, clock, makes)
+    let every: Vec<u64> = []
+    for i in 0..lanes.len() { every.push(i) }
+    let kits: Kits = Kits.new()
+    defer Kits.done(move kits)
+    let twins: Vec<Vec<u64>> = if clock == "" || bare { [] } else { said_apart(lanes) }
+    let cut: Vec<(Vec<Take>, bool)> = got_all(std.tasks.par_map_dynamic(every, 1) { i => cut_or(parts, lanes, twins, kits, i, clock, layers, makes.len(), bare) })?
+    let all: Vec<Take> = []
+    let adrift: Vec<u64> = []
+    let i: u64 = 0
+    for x in move cut {
+        let (takes, lost) = move x
+        if lost { adrift.push(i) }
+        for t in move takes { all.push(move t) }
+        i += 1
+    }
+    let had: u64 = rows_of_all(all, parts)
+    all = once_each(parts, mut lanes, kits, move all, clock, true)?
+    let repeats: u64 = had - rows_of_all(all, parts)
+    all = in_turn(parts, lanes, kits, move all, clock)?
+    let packed: u64 = 0
+    for t in all { if t.runs.len() > 0 { packed += 1 } }
+    let copied: u64 = all.len() - packed
+    if packed > 0 { let x: Part = pack_again(parts, lanes, kits, mut all, makes[0].path)?; parts.push(move x) }
+
+    // Copying needs none of them.
+    kits.clear()
+    let by_file: Vec<Vec<Take>> = []
+    for _ in makes { by_file.push([]) }
+    for t in move all { let f: u64 = t.file; by_file[f].push(move t) }
+    let done: Vec<str> = []
+    errdefer sweep(done)
+    for m in makes { done.push(draft_name(m.path)?) }
+    // None of them has its name until they're all whole. There's a limit to how many can be open at once.
+    let open: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    defer close_files(move open)
+    if done.len() <= OPEN_FILES { for n in done { open.push_linear(new_file(n, 420)?) } }
+    let jobs: Vec<NewJob> = []
+    for takes in move by_file {
+        takes.sort_by { a, b => if a.home.0 != b.home.0 { a.home.0.cmp(b.home.0) } else if a.home.1 != b.home.1 { a.home.1.cmp(b.home.1) } else if a.turn != b.turn { a.turn.cmp(b.turn) } else if a.before != b.before { b.before.cmp(a.before) } else { b.maybe.cmp(a.maybe) } }
+        jobs.push(NewJob { file: jobs.len(), takes: move takes })
+    }
+    // Each takes memory, so only a few at once.
+    let out: Vec<NewFile> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to: u64 = std.num.min(from + 4, jobs.len())
+        for x in move got_all(std.tasks.par_map_dynamic(jobs.slice(from, to), 1) { j => file_or(parts, lanes, doubts, clock, makes[j.file], j.takes, open.view_linear(), j.file, done[j.file], safe) })? { out.push(move x) }
+        from = to
+    }
+    // The blocks that were packed again are in the new files now.
+    if packed > 0 { if (try parts.pop()) is .Ok(x) { Part.close(move x) } }
+    for i in 0..done.len() { if i < open.len_linear() { put_file(open.view_linear()[i], done[i], makes[i].path)? } else { std.os.rename(done[i], makes[i].path)? } }
+    if safe { for m in makes { std.os.sync_dir(std.path.parent(m.path) catch { std.NotFound { .. } => "." })? } }
+    Outcome { files: move out, adrift: move adrift, copied, packed, repeats }
+}
+
+/// What goes in one file, in order.
+struct NewJob { file: u64, takes: Vec<Take> }
+
+/// Makes file `i`, which is open if there aren't too many of them.
+fn file_or(parts: Vec<Part>, lanes: Vec<Lane>, doubts: Doubts, clock: str, m: Make, takes: Vec<Take>, open: [std.os.Fd], i: u64, name: str, safe: bool) -> Tried<NewFile> needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } {
+    let (rows, before) = (0u64, 0u64)
+    let names: Vec<Recording> = m.names.clone()
+    doubts.note_on(parts, lanes, mut names)
+    let delivered: Counts = Counts { all: Map.new() }
+    let first_hand: Vec<bool> = Vec.filled(names.len(), false)
+    for t in takes {
+        let n: u64 = parts[t.part].o.blocks[t.block].rows.to_u64()
+        let to: view Schema = lanes[t.lane].to
+        rows += n
+        if t.before { before += n } else if to.counts_for() is .Some(which) { delivered.add(to.recording.to_u64(), which, n); if to.is_first_hand() { first_hand[to.recording.to_u64()] = true } }
+    }
+    if names.any({ n => !n.noted().is_empty() }) { note_during(parts, lanes, !m.spans.is_empty(), first_hand, mut names, mut Kit.new()) }
+    if !m.spans.is_empty() { note_cuts(parts, lanes, delivered, mut names) }
+    settle_together(parts, lanes, mut names, if m.spans.is_empty() { .None } else { .Some((clock.clone(), m.spans.clone())) }, .Some(move delivered))
+    try {
+        let d: Planned = lay_out(parts, lanes, takes.clone(), names)?
+        let size: u64 = if i < open.len { d.write(parts, lanes, open[i], name, safe)? } else {
+            let fd: std.os.Fd = std.os.open(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420)?
+            defer std.os.close_quiet(move fd)
+            d.write(parts, lanes, fd, name, safe)?
+        }
+        .Yes(NewFile { path: m.path.clone(), size, rows, chunks: takes.len(), before })
+    } catch {
+        std.os.Errno { code } => .Failed(code),
+        Damaged { at } => .Bad(at),
+        Refused { why } => .No(why),
+        Unsupported { .. } => .No("a file that can't be read back"),
+    }
+}
+
+/// Notes which imports a cut leaves some rows out of. `kept` are the rows that stay.
+fn note_cuts(parts: Vec<Part>, lanes: Vec<Lane>, kept: Counts, mut names: Vec<Recording>) {
+    let had: Counts = Counts { all: Map.new() }
+    for l in lanes { if l.to.counts_for() is .Some(which) { if l.to.import_number().is_some() { had.add(l.to.recording.to_u64(), which, parts[l.part].rows_in(l.channel)) } } }
+    for (x, n) in had.all.entries() { if kept.of(x.0, x.1) < n { names[x.0].note_import(x.1, .Cut) } }
+}
+
+/// More new files than this get a name while they're made.
+priv const OPEN_FILES: u64 = 256
+
+fn close_files(move all: Vec<std.os.Fd>) needs { std.os.Libc } { Vec.drain_with(move all) { move fd => std.os.close_quiet(move fd) } }
+
+fn sweep(names: Vec<str>) needs { std.os.Libc } { for n in names { if !is_out(n) { std.os.unlink(n) catch { _ => () } } } }
+
+/// Work areas that threads share. Each has a few MB of clean memory, and getting that takes longer than
+/// reading a small block, so there are only as many as there are threads. One that had to grow a lot isn't kept. The
+/// first thing one unpacks already takes a bit over 4 MB, so with a limit of 4 none of them ever was.
+priv const KIT_KEEPS: u64 = 6_291_456
+struct Kits { spare: std.sync.Mutex<Vec<Kit>> }
+
+fn Kits.new() -> Kits { Kits { spare: std.sync.Mutex.new([]) } }
+fn Kits.take(k: Kits) -> Kit { k.spare.with { mut v => (try v.pop()).ok() ?? Kit.new() } }
+fn Kits.give(k: Kits, move x: Kit) { x.shut(); if x.held() <= KIT_KEEPS { k.spare.with { mut v => v.push(move x) } } }
+fn Kits.clear(k: Kits) { k.spare.with { mut v => v.clear() } }
+fn Kits.done(move k: Kits) { let Kits { spare } = move k; let _ = std.sync.Mutex.into_inner(move spare) }
+
+// Choosing rows.
+
+/// Every stretch of time in order, in as few layers as it takes for files in a layer not to overlap. All of a
+/// file's are in the same one. When there's nothing to cut there's one empty layer.
+fn layered(makes: Vec<Make>) -> Vec<Vec<Bounds>> fails { Refused } {
+    let all: Vec<Vec<(i64, i64)>> = [m.spans.clone() for m in makes]
+    let order: Vec<u64> = []
+    for f in 0..all.len() {
+        let x: view Vec<(i64, i64)> = all[f]
+        for i in 0..x.len() { if x[i].0 > x[i].1 || (i > 0 && x[i - 1].1 >= x[i].0) { fail Refused { why: "stretches of time that overlap, or end before they start" } } }
+        if x.len() > 0 { order.push(f) }
+    }
+    if order.len() == 0 { return [[]] }
+    for f in 0..all.len() { if all[f].len() == 0 { all[f].push((std.i64.MIN, std.i64.MAX)); order.push(f) } }
+    order.sort_by { a, b => if all[a][0].0 != all[b][0].0 { all[a][0].0.cmp(all[b][0].0) } else { a.cmp(b) } }
+    let out: Vec<Vec<Bounds>> = [[]]
+    for f in order {
+        // From its first stretch to its last, a file has the layer to itself. Then all it takes from a block is
+        // taken at once, and stays in order.
+        let to: u64 = 0
+        while to < out.len() && out[to].len() > 0 && out[to][out[to].len() - 1].last >= all[f][0].0 { to += 1 }
+        if to == out.len() { out.push([]) }
+        for x in all[f] { out[to].push(Bounds { from: x.0, last: x.1, file: f }) }
+    }
+    out
+}
+
+fn cut_or(parts: Vec<Part>, lanes: Vec<Lane>, twins: Vec<Vec<u64>>, kits: Kits, i: u64, clock: str, layers: Vec<Vec<Bounds>>, files: u64, bare: bool) -> Tried<(Vec<Take>, bool)> needs { std.os.Libc, Mem } {
+    try { .Yes(cut_lane(parts, lanes, twins, kits, i, clock, layers, files, bare)?) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// The blocks of a channel that go in each file, and whether it's one that should have been cut but isn't
+/// on that clock.
+fn cut_lane(parts: Vec<Part>, lanes: Vec<Lane>, twins: Vec<Vec<u64>>, kits: Kits, n: u64, clock: str, layers: Vec<Vec<Bounds>>, files: u64, bare: bool) -> (Vec<Take>, bool) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let l: view Lane = lanes[n]
+    let o: view Opened = parts[l.part].o
+    let s: view Schema = o.schemas[l.channel]
+    let mine: Vec<u64> = []
+    for b in parts[l.part].by_channel[l.channel] {
+        let needed: bool = true
+        if l.keys is .Some(keys) { if o.range(o.blocks[b], 0) is .Some(r) { needed = false; for k in keys { if k >= r.1 && k <= r.2 { needed = true } } } }
+        if needed { mine.push(b) }
+    }
+    let out: Vec<Take> = []
+    let timed: bool = layers[0].len() > 0 && s.role == READINGS && s.clocks > 0 && !o.recordings[s.recording.to_u64()].is_layout
+    let on: Option<u64> = if timed { s.find_clock(clock) } else { .None }
+    let .Some(at) = on else {
+        for f in 0..files { for b in mine { out.push(Take { file: f, part: l.part, block: b, lane: n, before: false, maybe: false, runs: [], home: (l.part, b) }) } }
+        return (move out, timed && mine.len() > 0)
+    }
+    let kit: Kit = kits.take()
+    for q in 0..layers.len() {
+        let spans: view Vec<Bounds> = layers[q]
+        for b in mine {
+            let k: Block = o.blocks[b]
+            let .Some(r) = o.range(k, at) else { continue }
+            let (lo, hi) = (r.1.to_i64(), r.2.to_i64())
+            let i: u64 = first_span(spans, lo)
+            if i == spans.len() || spans[i].from > hi { continue }
+            if spans[i].from <= lo && hi <= spans[i].last { out.push(Take { file: spans[i].file, part: l.part, block: b, lane: n, before: false, maybe: false, runs: [], home: (l.part, b) }); continue }
+            let g: Page = kit.open(parts, l.part, b)?
+            let t: Loaded = parts[l.part].pull(mut g, [at], [], false, mut kit)?
+            while i < spans.len() && spans[i].from <= hi {
+                let f: u64 = spans[i].file
+                let runs: Vec<(u64, u64)> = []
+                while i < spans.len() && spans[i].from <= hi && spans[i].file == f {
+                    for x in kit.during(g, t, at, spans[i]) { runs.push(x) }
+                    i += 1
+                }
+                if runs.len() == 0 { continue }
+                // Rows stay in the order they were, whatever their times.
+                runs.sort_by { a, b => a.0.cmp(b.0) }
+                if runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == k.rows.to_u64() { runs.clear() }
+                out.push(Take { file: f, part: l.part, block: b, lane: n, before: false, maybe: false, runs: move runs, home: (l.part, b) })
+            }
+            kit.close(move g, move t)
+        }
+        if !bare { hold(parts, l, if twins.is_empty() { [] } else { [lanes[j].clone() for j in twins[n]] }, n, clock, at, spans, mut kit, mut out)? }
+    }
+    kits.give(move kit)
+    (move out, false)
+}
+
+/// The rows of a block that are in a span. `t` has only the clock, `at`.
+fn Kit.during(kit: Kit, g: Page, t: Loaded, at: u64, x: Bounds) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = kit.times_in(g, t, at, x.from, if x.last == std.i64.MAX { x.last } else { x.last + 1 })
+    if x.last != std.i64.MAX - 1 { return all }
+    // Up to the last moment there is means with that moment too, which isn't what this span says.
+    let out: Vec<(u64, u64)> = []
+    for y in all { for row in y.0..y.1 { if kit.bit_u64(t, 0, row).to_i64() <= x.last { add_row(mut out, row) } } }
+    out
+}
+
+/// Adds a row to some runs of rows. It has to be after all of them.
+fn add_row(mut runs: Vec<(u64, u64)>, row: u64) {
+    let n: u64 = runs.len()
+    if n > 0 && runs[n - 1].1 == row { runs[n - 1] = (runs[n - 1].0, row + 1) } else { runs.push((row, row + 1)) }
+}
+
+/// The first span that ends at or after `t`.
+fn first_span(spans: Vec<Bounds>, t: i64) -> u64 {
+    let (lo, hi) = (0u64, spans.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if spans[mid].last < t { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// A row that a file starts with. It `maybe` shouldn't, if there's no telling which one was still true.
+@derive(Copy, Eq)
+struct StillTrue { file: u64, block: u64, row: u64, maybe: bool }
+
+/// For each channel, others of its file that have the same fields. When pieces are joined that went through other formats or
+/// lost a clock, what was one channel ends up as several, and then only the last row of all of them still matters. One without
+/// a clock doesn't say as much, so it's never enough for one that has it.
+fn said_apart(lanes: Vec<Lane>) -> Vec<Vec<u64>> {
+    let by: Map<(u64, u32, str), Vec<u64>> = Map.new()
+    let clocks: Vec<Vec<str>> = [[s.to.fields[c].name.clone() for c in 0..s.to.clocks.to_u64()] for s in lanes]
+    let names: Vec<Vec<str>> = [[s.to.fields[f].name.clone() for f in s.to.first_value()..s.to.fields.len()] for s in lanes]
+    let out: Vec<Vec<u64>> = [[] for _ in lanes]
+    for i in 0..lanes.len() {
+        if lanes[i].to.role != READINGS { continue }
+        let key: (u64, u32, str) = (lanes[i].part, lanes[i].to.recording, lanes[i].to.path.clone())
+        let mine: Vec<u64> = by.remove(key) ?? []
+        for j in mine { if names[j] == names[i] { if clocks[i].all({ c => clocks[j].contains(c) }) { out[i].push(j) }; if clocks[j].all({ c => clocks[i].contains(c) }) { out[j].push(i) } } }
+        mine.push(i)
+        by.insert(move key, move mine)
+    }
+    out
+}
+
+/// Adds the rows of a channel that still matter when each span starts. What one of its `twins` says later doesn't.
+fn hold(parts: Vec<Part>, l: Lane, twins: Vec<Lane>, n: u64, clock: str, at: u64, spans: Vec<Bounds>, mut kit: Kit, mut out: Vec<Take>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[l.part]
+    let s: view Schema = p.o.schemas[l.channel]
+    let r: view Recording = p.o.recordings[s.recording.to_u64()]
+    let name: Name = Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: "", is_layout: false }
+    let film: Option<(str, str)> = s.film()
+    let frames: Vec<Place> = if film is .Some(x) { places(parts, name.at(x.0), clock) } else { [] }
+    let all: Vec<StillTrue> = []
+    let fields: Vec<(u64, Vec<Place>)> = []
+    for f in s.first_value()..s.fields.len() {
+        if l.fields.len() > 0 && !l.fields.contains(f) { continue }
+        let x: Vec<Place> = []
+        places_on(parts, l.part, l.channel, name.at(s.fields[f].name), clock, mut x)
+        if x.len() > 0 { fields.push((f, move x)) }
+    }
+    // Rows that might not be there can only be in this file, because two files aren't in one recording yet.
+    let vague: Vec<Vec<Place>> = [if p.blurred { maybes(parts, l.part, name.at(s.fields[f.0].name), clock) } else { [] } for f in fields]
+    let theirs: Vec<Vec<Place>> = [[] for _ in fields]
+    for t in twins {
+        if t.source(parts).sure(clock) is .Maybe { continue }
+        for i in 0..fields.len() { places_on(parts, t.part, t.channel, name.at(s.fields[fields[i].0].name), clock, mut theirs[i]) }
+    }
+    for x in spans {
+        if x.from == std.i64.MIN { continue }
+        // A picture only makes sense with those before it, back to the last keyframe.
+        let from: Option<i64> = .None
+        if film is .Some(v) {
+            let codec: u64 = if last_row(parts, mut kit, name.at(v.1), clock, x.from, .Any)? is .Some(h) { codec_in(h.value(parts, mut kit)?) } else { 0 }
+            if knows(codec) { from = find_keyframe(parts, mut kit, frames, codec, x.from)? }
+            if from is .Some(k) { if k < x.from { p.rows_between(l, at, k, x.from, x.file, mut kit, mut all)? } }
+        }
+        for i in 0..fields.len() {
+            let f: view (u64, Vec<Place>) = fields[i]
+            let what: view str = s.fields[f.0].name
+            if from.is_some() && (what == KEYFRAME || (if film is .Some(v) { what == v.0 } else { false })) { continue }
+            // Nobody sees the value before the start if there's a new one right at it.
+            p.still_true(parts, l, at, f.1, theirs[i], vague[i], x, .Any, mut kit, mut all)?
+            // One that reaches further down isn't undone by a later one that doesn't.
+            if what == CLEAR { p.still_true(parts, l, at, f.1, theirs[i], vague[i], x, .ClockedYes, mut kit, mut all)? }
+        }
+    }
+    p.last_of_each(l, at, s.sure(clock), spans, mut kit, mut all)?
+    // If anything has a row in doubt, it is.
+    all.sort_by { a, b => if a.file != b.file { a.file.cmp(b.file) } else if a.block != b.block { a.block.cmp(b.block) } else if a.row != b.row { a.row.cmp(b.row) } else { b.maybe.cmp(a.maybe) } }
+    let i: u64 = 0
+    while i < all.len() {
+        let (file, block) = (all[i].file, all[i].block)
+        // What's in an earlier stretch of the same file is there already.
+        let g: Page = kit.open(parts, l.part, block)?
+        let t: Loaded = p.pull(mut g, [at], [], false, mut kit)?
+        let (sure, maybe): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+        let last: Option<u64> = .None
+        while i < all.len() && all[i].file == file && all[i].block == block {
+            let row: u64 = all[i].row
+            let when: i64 = kit.bit_u64(t, 0, row).to_i64()
+            let k: u64 = first_span(spans, when)
+            let there: bool = k < spans.len() && spans[k].from <= when && spans[k].file == file
+            // Several fields can want the same row.
+            if !there && last != .Some(row) { if all[i].maybe { add_row(mut maybe, row) } else { add_row(mut sure, row) }; last = .Some(row) }
+            i += 1
+        }
+        kit.close(move g, move t)
+        for (runs, is_maybe) in [(move sure, false), (move maybe, true)] {
+            if runs.len() == 0 { continue }
+            let whole: bool = runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == p.o.blocks[block].rows.to_u64()
+            out.push(Take { file, part: l.part, block, lane: n, before: true, maybe: is_maybe, runs: if whole { [] } else { runs.clone() }, home: (l.part, block) })
+        }
+    }
+}
+
+/// Puts a row that was taken along back among the others of its block. It's the first of them on the clock that was cut,
+/// so that's where it goes. But it can have been written after some of them, and be at the same moment as one on another
+/// clock, where the last one counts. Then the block is split there.
+fn in_turn(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, move all: Vec<Take>, clock: str) -> Vec<Take> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    // The takes of one block for one file, if it has both sorts and another clock.
+    let by: Map<(u64, u64, u64), Vec<u64>> = Map.new()
+    for i in 0..all.len() { if all[i].before && lanes[all[i].lane].to.clocks > 1 { by.insert((all[i].file, all[i].part, all[i].block), []) } }
+    if by.len() == 0 { return move all }
+    for i in 0..all.len() {
+        let key: (u64, u64, u64) = (all[i].file, all[i].part, all[i].block)
+        if by.remove(key) is .Some(x) { let mine: Vec<u64> = x; mine.push(i); by.insert(key, move mine) }
+    }
+    let some: Vec<Vec<u64>> = [e.1.clone() for e in by.entries() if e.1.any({ i => !all[i].before })]
+    if some.is_empty() { return move all }
+    let gone: Set<u64> = Set.new()
+    let added: Vec<Take> = []
+    for x in move got_all(std.tasks.par_map_dynamic(some, 1) { mine => turns_or(parts, lanes, kits, all, clock, mine) })? {
+        let (which, instead) = move x
+        for i in which { let _ = gone.insert(i) }
+        for t in move instead { added.push(move t) }
+    }
+    if added.is_empty() { return move all }
+    let out: Vec<Take> = [all[i].clone() for i in 0..all.len() if !gone.contains(i)]
+    for t in move added { out.push(move t) }
+    out
+}
+
+/// Some takes of one block, and what comes instead of them. Nothing if they're fine.
+fn turns_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, all: Vec<Take>, clock: str, mine: Vec<u64>) -> Tried<(Vec<u64>, Vec<Take>)> needs { std.os.Libc, Mem } {
+    try { .Yes(turns_in(parts, lanes, kits, all, clock, mine)?) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+fn turns_in(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, all: Vec<Take>, clock: str, mine: Vec<u64>) -> (Vec<u64>, Vec<Take>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let (early, rest): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in mine { for r in all[i].runs_in(parts) { for row in r.0..r.1 { if all[i].before { early.push(row) } else { rest.push(row) } } } }
+    early.sort()
+    rest.sort()
+    if early.is_empty() || rest.is_empty() || rest[0] > early[early.len() - 1] { return ([], []) }
+    let (t, l) = (all[mine[0]].clone(), lanes[all[mine[0]].lane].clone())
+    let others: Vec<u64> = []
+    for c in 0..l.to.clocks.to_u64() { if l.to.fields[c].name != clock { if l.column_of(l.to.fields[c].name) is .Some(x) { others.push(x) } } }
+    let p: view Part = parts[t.part]
+    let kit: Kit = kits.take()
+    let g: Page = p.page(p.o.blocks[t.block], false, mut kit)?
+    let got: Loaded = p.pull(mut g, others, [], false, mut kit)?
+    let cuts: Set<u64> = Set.new()
+    for c in got.tops {
+        let times: Column = got.rows_of(kit, c, 0, p.o.blocks[t.block].rows.to_u64())
+        let seen: Set<i64> = Set.new()
+        let k: u64 = 0
+        for row in early {
+            while k < rest.len() && rest[k] < row { if !times.is_null(rest[k]) { let _ = seen.insert(times.bits(rest[k]).to_i64()) }; k += 1 }
+            if !times.is_null(row) && seen.contains(times.bits(row).to_i64()) { let _ = cuts.insert(row) }
+        }
+    }
+    kit.free(got)
+    kit.shut_page(g)
+    kits.give(move kit)
+    if cuts.len() == 0 { return ([], []) }
+    let edges: Vec<u64> = cuts.items_view().to_vec()
+    edges.sort()
+    let out: Vec<Take> = []
+    for i in mine {
+        let runs: Vec<Vec<(u64, u64)>> = [[] for _ in 0..edges.len() + 1]
+        for r in all[i].runs_in(parts) {
+            let from: u64 = r.0
+            for n in 0..=edges.len() {
+                let to: u64 = if n < edges.len() { std.num.min(edges[n], r.1) } else { r.1 }
+                if from < to { runs[n].push((from, to)); from = to }
+            }
+        }
+        for n in 0..runs.len() { if !runs[n].is_empty() { out.push(Take { runs: runs[n].clone(), turn: n, ..all[i].clone() }) } }
+    }
+    (mine.clone(), move out)
+}
+
+/// The blocks of a file that have a field in rows that might not be there.
+fn maybes(parts: Vec<Part>, part: u64, n: Name, clock: str) -> Vec<Place> {
+    [x for x in places(parts, n, clock) if x.part == part && parts[part].o.schema_of(x.block).sure(clock) is .Maybe]
+}
+
+/// Adds the last row of a channel that has a field when a span starts. If it isn't known which one that is, it adds all
+/// that it could be. `all` are the channel's blocks with the field, and `vague` those of any channel whose rows might not be
+/// there. Nothing if one of `theirs` came later, which are from channels that say the same things and are surely there.
+fn Part.still_true(p: Part, parts: Vec<Part>, l: Lane, at: u64, all: Vec<Place>, theirs: Vec<Place>, vague: Vec<Place>, x: Bounds, want: Want, mut kit: Kit, mut out: Vec<StillTrue>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let .Some(h) = last_of(parts, mut kit, all, x.from, want)? else { return }
+    if h.rank.t >= x.from { return }
+    let clock: str = l.source(parts).fields[at].name.clone()
+    let sure: Sure = l.source(parts).sure(clock)
+    // Either could be the last if they're at one moment and nothing says which came first.
+    let tied: bool = false
+    if last_of(parts, mut kit, theirs, x.from, want)? is .Some(k) {
+        let known: bool = sure is .Known && p.o.schema_of(k.from.block).sure(clock) is .Known
+        if k.rank.t > h.rank.t { return }
+        if k.rank.t == h.rank.t {
+            tied = !known
+            // Only one question about both looks at the IDs.
+            if known {
+                let both: Vec<Place> = all.clone()
+                for y in theirs { both.push(y) }
+                let .Some(last) = last_of(parts, mut kit, both, x.from, want)? else { return }
+                if last.from.block != h.from.block || last.rank.row != h.rank.row { return }
+            }
+        }
+    }
+    if sure is .Known && vague.is_empty() && !tied { out.push(StillTrue { file: x.file, block: h.from.block, row: h.rank.row, maybe: false }); return }
+    if sure is .Maybe {
+        // Any of these could be it, back to the last that's surely there.
+        let rest: Vec<Place> = [y for y in places_beside(parts, all) if !(parts[y.part].o.schema_of(y.block).sure(l.source(parts).fields[at].name) is .Maybe)]
+        let from: i64 = if last_of(parts, mut kit, rest, x.from, want)? is .Some(k) { k.rank.t } else { std.i64.MIN }
+        p.rows_between(l, at, from, x.from, x.file, mut kit, mut out)?
+        return
+    }
+    // One that might be there could have come after this one.
+    let later: bool = tied || if last_of(parts, mut kit, vague, x.from, want)? is .Some(k) { k.rank.t >= h.rank.t } else { false }
+    let ties: Vec<(u64, u64, u64)> = if sure is .Lost { p.rows_at_once(l, at, all, h.rank.t, mut kit)? } else { [(h.from.block, h.rank.row, 0)] }
+    let same: bool = !ties.any({ y => y.2 != ties[0].2 })
+    if same { ties = [(h.from.block, h.rank.row, 0)] }
+    for y in ties { out.push(StillTrue { file: x.file, block: y.0, row: y.1, maybe: later || !same }) }
+}
+
+/// The same field in every channel of its path that says the same things. Others have a last row of their own.
+fn places_beside(parts: Vec<Part>, all: Vec<Place>) -> Vec<Place> {
+    let o: view Opened = parts[all[0].part].o
+    let s: view Schema = o.schema_of(all[0].block)
+    let r: view Recording = o.recordings[s.recording.to_u64()]
+    let n: Name = Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: s.fields[all[0].column].name.clone(), is_layout: r.is_layout }
+    [x for x in places(parts, n, s.fields[all[0].clock].name) if x.part == all[0].part && o.schema_of(x.block).says_what(s)]
+}
+
+/// Whether it has the same fields as another one, besides clocks and IDs.
+fn Schema.says_what(s: Schema, other: Schema) -> bool {
+    let (a, b): (Vec<Field>, Vec<Field>) = (s.fields.slice(s.first_value(), s.fields.len()), other.fields.slice(other.first_value(), other.fields.len()))
+    a.len() == b.len() && a.all({ f => b.any({ g => g.name == f.name }) })
+}
+
+/// The rows of a channel at one moment that have a field: the block, the row, and a number for all that's in it.
+fn Part.rows_at_once(p: Part, l: Lane, at: u64, all: Vec<Place>, t: i64, mut kit: Kit) -> Vec<(u64, u64, u64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<(u64, u64, u64)> = []
+    let every: Vec<u64> = [c for c in 0..p.o.schemas[l.channel].fields.len()]
+    for x in all {
+        if x.lo > t || x.hi < t { continue }
+        let g: Page = p.page(p.o.blocks[x.block], false, mut kit)?
+        let real: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+        let times: Loaded = p.pull(mut g, [at], [], false, mut kit)?
+        let runs: Vec<(u64, u64)> = []
+        for row in 0..p.o.blocks[x.block].rows.to_u64() { if kit.bit_u64(times, 0, row).to_i64() == t && (real.len() == 0 || real[row] != 0) { add_row(mut runs, row) } }
+        kit.free(times)
+        if !runs.is_empty() {
+            let got: Loaded = p.pull(mut g, every, runs, false, mut kit)?
+            for r in runs { for row in r.0..r.1 {
+                let b: Vec<u8> = []
+                for c in got.tops { got.rows_of(kit, c, row, row + 1).spell(0, 1, mut b) }
+                out.push((x.block, row, sum(b)))
+            } }
+            kit.free(got)
+        }
+        kit.shut_page(g)
+    }
+    out
+}
+
+/// Every row of a channel with `from <= clock < to`. They're in doubt if the channel is one with rows that might not be there.
+fn Part.rows_between(p: Part, l: Lane, at: u64, from: i64, to: i64, file: u64, mut kit: Kit, mut out: Vec<StillTrue>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let maybe: bool = p.o.schemas[l.channel].note(MAYBE).is_some()
+    for b in p.by_channel[l.channel] {
+        let k: Block = p.o.blocks[b]
+        let .Some(r) = p.o.range(k, at) else { continue }
+        if r.1.to_i64() >= to || r.2.to_i64() < from { continue }
+        let g: Page = p.page(k, false, mut kit)?
+        let t: Loaded = p.pull(mut g, [at], [], false, mut kit)?
+        for x in kit.times_in(g, t, at, from, to) { for row in x.0..x.1 { out.push(StillTrue { file, block: b, row, maybe }) } }
+        kit.done(move g, move t)
+    }
+}
+
+/// The field with a video's frames and the one that says how they're packed, if there are any.
+fn Schema.film(s: Schema) -> Option<(str, str)> {
+    if s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { return .Some((FRAME, CODEC)) }
+    // ROS and Foxglove both have a message like this.
+    if s.message.is_some() && s.find("data").is_some() && s.find("format").is_some() { return .Some(("data", "format")) }
+    .None
+}
+
+fn codec_in(c: Column) -> u64 {
+    if c.plots().width() > 0 { return c.number_at(0) ?? 0 }
+    if !(c.kind is .Text) || c.len() == 0 { return 0 }
+    codec_called(c.text(0))
+}
+
+/// The codec people mean by a name, or 0.
+fn codec_called(name: str) -> u64 {
+    match std.text.ascii_lower_str(name) { "h264" | "avc" | "avc1" => H264, "h265" | "hevc" => H265, "av1" => AV1, "vp8" => VP8, "vp9" => VP9, _ => 0 }
+}
+
+/// Fields that say which coordinate frame a row is about, as Rerun, ROS and Foxglove call them.
+priv const FRAMES: [str; 6] = ["Transform3D:parent_frame", "Transform3D:child_frame", "Pinhole:parent_frame", "Pinhole:child_frame", "child_frame_id", "transforms"]
+
+fn names_frame(name: str) -> bool { for x in FRAMES { if x == name { return true } }; false }
+
+/// Whether a field is a list of messages that each say where a coordinate frame is.
+fn Field.lists_frames(f: Field) -> Option<u64> {
+    if !(f.kind is .List) || !(f.kids[0].kind is .Struct) { return .None }
+    for i in 0..f.kids[0].kids.len() { if f.kids[0].kids[i].name == "child_frame_id" && f.kids[0].kids[i].kind is .Text { return .Some(i) } }
+    .None
+}
+
+/// One path can say where many coordinate frames are, a few at a time. So the last row isn't enough: it takes
+/// the last one for each frame. (Each row replaces all that was known about its frame.) If it isn't known which one that
+/// is, it takes all rows of its moment that are about the frame.
+fn Part.last_of_each(p: Part, l: Lane, at: u64, sure: Sure, spans: Vec<Bounds>, mut kit: Kit, mut out: Vec<StillTrue>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let s: view Schema = p.o.schemas[l.channel]
+    let want: Vec<u64> = [at]
+    if s.ids { want.push(s.clocks.to_u64()); want.push(s.clocks.to_u64() + 1) }
+    let first: u64 = want.len()
+    for i in s.first_value()..s.fields.len() {
+        let is_list: bool = s.fields[i].name == "transforms"
+        if names_frame(s.fields[i].name) && (!is_list || s.fields[i].lists_frames().is_some()) { want.push(i) }
+    }
+    if want.len() == first { return }
+    // The best row for each frame between one start and the one before it, and others at the same moment.
+    let best: Vec<Map<u64, Rank>> = []
+    let also: Vec<Map<u64, Vec<Rank>>> = []
+    let starts: Vec<u64> = []
+    for i in 0..spans.len() { if spans[i].from != std.i64.MIN { starts.push(i); best.push(Map.new()); also.push(Map.new()) } }
+    for b in p.by_channel[l.channel] {
+        let k: Block = p.o.blocks[b]
+        let .Some(r) = p.o.range(k, at) else { continue }
+        if starts.len() == 0 || r.1.to_i64() >= spans[starts[starts.len() - 1]].from { continue }
+        let x: Rows = p.some(k, want, mut kit)?
+        for i in 0..x.n {
+            let t: i64 = x.cols[0].bits(i).to_i64()
+            let (lo, hi) = (0u64, starts.len())
+            while lo < hi { let mid: u64 = (lo + hi) / 2; if spans[starts[mid]].from <= t { lo = mid + 1 } else { hi = mid } }
+            if lo == starts.len() { continue }
+            let rank: Rank = Rank { t, hi: if s.ids { x.cols[1].bits(i) } else { 0 }, lo: if s.ids { x.cols[2].bits(i) } else { 0 }, place: b, row: i }
+            for key in frames_in(x.cols, first, i) {
+                if !(sure is .Known) {
+                    let mine: Vec<Rank> = also[lo].remove(key) ?? []
+                    if sure is .Lost && !mine.is_empty() && mine[0].t < t { mine.clear() }
+                    if sure is .Maybe || mine.is_empty() || mine[0].t == t { mine.push(rank) }
+                    also[lo].insert(key, move mine)
+                }
+                if best[lo].lookup(key) is .Some(y) { if !rank.after(y) { continue } }
+                best[lo].insert(key, rank)
+            }
+        }
+    }
+    let now: Map<u64, Rank> = Map.new()
+    let ties: Map<u64, Vec<Rank>> = Map.new()
+    for i in 0..starts.len() {
+        for e in best[i].entries() { now.insert(e.0, e.1) }
+        for e in also[i].entries() {
+            let mine: Vec<Rank> = if sure is .Maybe { ties.remove(e.0) ?? [] } else { [] }
+            for x in e.1 { mine.push(x) }
+            ties.insert(e.0, move mine)
+        }
+        let file: u64 = spans[starts[i]].file
+        for e in now.entries() {
+            let mine: Vec<Rank> = ties.lookup(e.0) ?? []
+            if mine.len() < 2 { out.push(StillTrue { file, block: e.1.place, row: e.1.row, maybe: sure is .Maybe }) }
+            else { for x in mine { out.push(StillTrue { file, block: x.place, row: x.row, maybe: true }) } }
+        }
+    }
+}
+
+/// A number for each coordinate frame row `i` is about.
+fn frames_in(cols: Vec<Column>, first: u64, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let b: Vec<u8> = []
+    for c in first..cols.len() {
+        if cols[c].kind is .List && cols[c].kids[0].kind is .Struct {
+            if cols[c].is_null(i) { continue }
+            let (x, y) = cols[c].span(i)
+            for k in cols[c].kids[0].kids { if k.kind is .Text { for j in x..y { out.push(sum(k.blob(j))) } } }
+            continue
+        }
+        if cols[c].packed_at(i) is .Some(v) { b.push_u32_le(v.len.to_u32()); b.push_bytes(v) } else { b.push_u32_le(std.u32.MAX) }
+    }
+    if out.len() == 0 { out.push(sum(b)) }
+    out
+}

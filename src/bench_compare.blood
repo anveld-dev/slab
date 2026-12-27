@@ -1,0 +1,106 @@
+/// The `compare` command: what was typed, and what's said about it. The work is in `compare.blood`.
+namespace slab.bench.tools
+
+pub const COMPARE: str = "slab compare A B, to see whether two recordings hold the same data. These leave something out:
+    --ignore-clock NAME    times on this clock (all of these can be repeated)
+    --ignore-path PATH     this path and everything under it
+    --ignore-field FIELD   this field, or only on one path: /path:field
+    --ignore-order         the order of rows that share a moment
+    --ignore-name          what the recording and its app are called
+    --ignore-layouts       saved screen layouts
+    --ignore-empty         rows with nothing in them
+    --new-run              everything that's always new when a program runs again: the clock log_time, when the
+                           recording started, and its name
+and these don't:
+    --ids                  row IDs have to be the same too
+    --show N               how many differences of each kind to show (5)
+A or B can be `-`, for standard input. How the data is stored doesn't matter: a tidied file is the same as it
+was before, and so is one that was cut up and combined again. The exit code is 0 if they're the same, 1 if they
+differ, and 2 if there's no telling."
+
+fn compare(a: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { Wrong, std.os.Errno, std.sys.IoError, slab.Damaged, slab.Refused } {
+    let t: Typed = read_typed(a, 1, ["--ignore-clock", "--ignore-path", "--ignore-field", "--show"], ["--ignore-order", "--ignore-name", "--ignore-layouts", "--ignore-empty", "--new-run", "--ids"])?
+    if t.files.len() != 2 { fail Wrong { why: "Give two recordings to compare." } }
+    let x: slab.Terms = slab.Terms.new()
+    x.no_clocks = t.all("--ignore-clock")
+    x.no_paths = [if p.len() > 1 && p.ends_with("/") { p[0..p.len() - 1].clone() } else { p.clone() } for p in t.all("--ignore-path")]
+    for f in t.all("--ignore-field") { x.no_fields.push(path_and_field(f)?) }
+    x.no_order = t.has("--ignore-order")
+    x.no_names = t.has("--ignore-name")
+    x.no_layouts = t.has("--ignore-layouts")
+    x.no_empty = t.has("--ignore-empty")
+    x.ids = t.has("--ids")
+    if t.has("--new-run") { x.no_names = true; x.no_clocks.push("log_time"); x.no_fields.push(("", "RecordingInfo:start_time")) }
+    if t.one("--show")? is .Some(n) { x.show = number(n, "--show")? }
+
+    let files: Vec<str> = slab.bench.pipes.inputs(t.files, false)?
+    let notes: Vec<str> = []
+    let (parts, paths) = open_inputs([files[0].clone()], mut notes)?
+    defer slab.close_all(move parts)
+    let split: u64 = parts.len()
+    let (more, _) = open_inputs([files[1].clone()], mut notes)?
+    for p in move more { parts.push(move p) }
+    // Names that aren't there are most likely a mistake, and what they were for would still be compared.
+    for c in t.all("--ignore-clock") { if !has_clock(parts, c) { notes.push("Neither has a clock called $c.") } }
+    let v: slab.Verdict = slab.compare_parts(parts, split, x)?
+    for n in v.notes { notes.push(n.clone()) }
+    let lost: Vec<u64> = [0, 0]
+    for i in 0..parts.len() { lost[if i < split { 0 } else { 1 }] += parts[i].o.lost }
+    let torn: bool = lost[0] + lost[1] > 0
+    let sure: bool = (!torn || is_sure(v, lost)) && !v.in_doubt()
+    let (one, two) = (slab.named(files[0]), slab.named(files[1]))
+    if v.in_doubt() {
+        say("There's no telling. A is $one, and B is $two.")?
+        for i in 0..std.num.min(v.unsure.len(), x.show) { say("    ${v.unsure[i]}")? }
+        if v.unsure.len() > x.show { say("    and ${commas(v.unsure.len() - x.show)} more")? }
+        for f in v.found { show_differences(f, x.show)? }
+    } else if !v.same() {
+        if !sure { let b: u64 = if lost[1] > 0 { 1 } else { 0 }; say("There's no telling. The last ${count(lost[b], "byte", "bytes")} of ${["A", "B"][b]} can't be read, and that could be all these are.")? }
+        say("${if sure { "These are different. " } else { "" }}A is $one, and B is $two.")?
+        for f in v.found { show_differences(f, x.show)? }
+    } else if torn {
+        say("There's no telling. All that can be read is the same, but the last ${count(lost[0] + lost[1], "byte", "bytes")} can't be.")?
+    } else { say("The same: ${count(v.rows, "row", "rows")} on ${count(v.paths, "path", "paths")}.")? }
+    for n in notes { say(n)? }
+    if v.in_doubt() || (torn && (v.same() || !sure)) { 2 } else if v.same() { 0 } else { 1 }
+}
+
+/// Whether something is different whatever is in the `lost` bytes at the end of each side.
+fn is_sure(v: slab.Verdict, lost: Vec<u64>) -> bool {
+    for f in v.found {
+        let one: bool = match f.what {
+            // What only one side has could be in the part of the other that can't be read.
+            .OnlyA => lost[1] == 0, .OnlyB => lost[0] == 0, .Missing => false,
+            .About => f.total > v.noted,
+            _ => true,
+        }
+        if one { return true }
+    }
+    false
+}
+
+fn has_clock(parts: Vec<slab.Part>, name: str) -> bool { for p in parts { for s in p.o.schemas { if s.find_clock(name).is_some() { return true } } }; false }
+
+/// `field` or `/path:field`.
+fn path_and_field(typed: str) -> (str, str) fails { Wrong } {
+    if !typed.starts_with("/") { return ("", typed.clone()) }
+    let at: u64 = typed.find(":") catch { _ => { fail Wrong { why: "`$typed` needs a field after the path, like /path:field." } } }
+    (typed[0..at].clone(), typed[at + 1..typed.len()].clone())
+}
+
+fn show_differences(f: slab.Diffs, most: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let on: str = if f.paths > 1 { ", on ${slab.bench.tools.count(f.paths, "path", "paths")}" } else { "" }
+    let n: u64 = f.total
+    say(match f.what {
+        .Missing => "Only in one of them (${commas(n)}):",
+        .About => "Described differently (${commas(n)}):",
+        .Changed => "${count(n, "value", "values")} changed$on:",
+        .OnlyA => "${count(n, "row", "rows")} only in A$on:",
+        .OnlyB => "${count(n, "row", "rows")} only in B$on:",
+        .Moved => "${count(n, "row has", "rows have")} another time$on:",
+        .Order => "${count(n, "moment", "moments")} with values in another order$on:",
+    })?
+    let shown: u64 = std.num.min(most, f.lines.len())
+    for i in 0..shown { say("    ${f.lines[i]}")? }
+    if n > shown { say("    and ${commas(n - shown)} more")? }
+}

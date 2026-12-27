@@ -1,0 +1,266 @@
+/// Jobs that go over a whole recording on disk, without it having to fit in memory: checking it, saving what's
+/// left of it, tidying it and sealing it. It doesn't matter whether it was ever finished.
+namespace slab
+
+/// How much of a file to have in memory at once.
+priv const AT_A_TIME: u64 = 33_554_432
+/// How much may wait to be packed while tidying, unpacked, together with the biggest block. With less, some of the
+/// cores have nothing to do. More isn't quicker.
+priv const UNPACKED: u64 = 100_663_296
+/// The new file goes to the disk whenever there's this much of it.
+priv const PUT_AT: u64 = 33_554_432
+/// From a recording smaller than this, the new file is made in memory.
+pub const SMALL: u64 = 67_108_864
+
+/// A recording in a file, sealed or not, and however much of it there is. The same as `recover`, but it stays on the
+/// disk. Bytes go by where they were before sealing, when it was `size` bytes long. `faults` is how many things are wrong
+/// with how it was sealed, and `torn` how many of those are damaged packs. Only what comes from a pipe is all in `data`.
+/// `long` is how long the file was when it was opened.
+pub struct Remains { fd: Source, data: Vec<u8>, front: Front, o: Opened, pub size: u64, faults: u64, torn: u64, long: u64 }
+
+pub fn Remains.open(path: str) -> Remains needs { std.sys.Fs, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported } {
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Other {
+        let Recovered { data, o, front, faults, torn } = recover(std.sys.Fs.read(path)?)?
+        let size: u64 = data.len()
+        return Remains { fd: Source.none(), data: move data, front: move front, o: move o, size, faults, torn, long: size }
+    }
+    let fd: Source = Source.file(std.sys.Fs.open(path, .Read)?)
+    let (long, front, o, faults, torn) = try { let n: u64 = fd.size()?; let (a, b, c, d) = found_in(fd, n)?; (n, move a, move b, c, d) } catch {
+        std.os.Errno { code } => { Source.close(move fd); fail std.os.Errno { code } },
+        Damaged { at } => { Source.close(move fd); fail Damaged { at } },
+        Unsupported { major, features } => { Source.close(move fd); fail Unsupported { major, features } },
+    }
+    let size: u64 = if !front.on() { long } else if o.blocks.len() > 0 { o.blocks[o.blocks.len() - 1].end() } else { FILE_HEADER }
+    Remains { fd: move fd, data: [], front: move front, o: move o, size, faults, torn, long }
+}
+
+/// How it's sealed, what's in it, what's wrong with the sealing, and how much of that is packs.
+fn found_in(fd: Source, long: u64) -> (Front, Opened, u64, u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let first: Vec<u8> = fd.fetch(0, std.num.min(long, FIRST))?
+    let spare: Option<Vec<u8>> = spare_at(fd, long)?
+    let faults: u64 = 0
+    let got: Option<Peeked> = if is_front(first) { by_index(fd, first, long, .None)? } else { .None }
+    if got.is_none() { if spare is .Some(s) { got = by_index(fd, s, long, .None)?; faults = 1 } }
+    let .Some(Peeked { o, front, .. }) = move got else {
+        if is_front(first) || spare.is_some() { fail Damaged { at: 0 } }
+        let x: Opening = Opening.new(long)
+        x.run(false, fd, Reach.for_file(fd))?
+        return (Front.empty(), Opening.done(move x), 0, 0)
+    }
+    if faults == 0 && !front.ends_well(fd.fetch(0, front.index)?, spare, long) { faults = 1 }
+    let torn: u64 = 0
+    for p in front.packs { if p.at + p.len <= long { if std.hash.crc32c(fd.fetch(p.at, p.len)?) != p.crc { torn += 1 } } }
+    (move front, move o, faults + torn, torn)
+}
+
+pub fn Remains.close(move r: Remains) needs { std.os.Libc, Mem } { let Remains { fd, .. } = move r; Source.close(move fd) }
+
+/// What's left of it, to read as usual: without the blocks that aren't all there.
+pub fn Remains.part(move r: Remains) -> Part {
+    let Remains { fd, data, front, o, faults, torn, long, .. } = move r
+    let only_packs: bool = o.distrust(faults, torn)
+    let p: Part = Part.of(move fd, move data, move o, move front, .None)
+    p.only_packs = only_packs
+    p.long = long
+    p
+}
+
+/// Fills `to` with the bytes from `from` on of a file that isn't sealed, on several threads.
+fn Remains.fill(r: Remains, mut to: [u8], from: u64) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
+    if r.data.len() > 0 { let _ = std.slice.copy_bytes(mut to, r.data[from..from + to.len]); return }
+    let bad: std.sync.Atomic<i32> = std.sync.Atomic.new(0i32)
+    std.tasks.par_for_chunks_mut(mut to, 4_194_304) { i, mut some => let e: i32 = r.read(mut Shelf.new(), mut some, from + i * 4_194_304); if e != 0 { bad.store(e, .Relaxed) } }
+    let e: i32 = bad.load(.Relaxed)
+    if e == NOT_READ { fail Damaged { at: from } }
+    if e != 0 { fail std.os.Errno { code: e } }
+}
+
+/// Whether one of its recordings says that something is missing, see `source_loss.blood`. It can be a perfect file.
+pub fn Remains.marked_incomplete(r: Remains) -> bool { r.o.recordings.any({ x => x.is_recovered() }) }
+
+/// Reads all of it and checks all of it, like `check_file`.
+pub fn Remains.check(r: Remains) -> Report needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } { r.check_by(AT_A_TIME)? }
+
+fn Remains.check_by(r: Remains, most: u64) -> Report needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    if r.front.on() { return r.check_sealed()? }
+    let c: Checking = Checking.new(r.o.clone(), r.size)
+    let b: Vec<u8> = []
+    while c.want() is .Some((from, to)) {
+        // A block can be bigger than that.
+        let n: u64 = std.num.max(to, std.num.min(r.size, from + most)) - from
+        if b.len() < n { b = roomy(n) }
+        r.fill(mut b.slice_mut(0, n), from)?
+        c.step(b[0..n], from)?
+    }
+    Checking.done(move c)
+}
+
+/// The same for a sealed one. There's nothing between the blocks, and the index has check values of its own, so what's
+/// left is whether each block is right, and what the index says about it.
+fn Remains.check_sealed(r: Remains) -> Report needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
+    let found: Vec<Got<Looked>> = std.tasks.par_map_dynamic(r.o.blocks, 1) { k =>
+        let b: Vec<u8> = Vec.zeroed_u8(k.end() - k.at)
+        match r.read(mut Shelf.new(), mut b.view_of_mut(), k.at) { 0 => .Yes(r.o.look_at(b, k.at, k)), -1 => .Bad(k.at), e => .Failed(e) }
+    }
+    let all: Vec<Looked> = []
+    for x in move found { all.push((move x).out() catch { Refused { .. } => { fail Damaged { at: 0 } }, _ => ? }) }
+    r.o.report(all, r.faults)
+}
+
+/// Seals one that's finished into a file at `path`, once it's clear that everything in it is right. How big that is.
+pub fn Remains.seal(r: Remains, path: str) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    if !r.check()?.perfect() { fail Damaged { at: 0 } }
+    let shelf: Shelf = Shelf.new()
+    let s: Sealed = seal_plan(r.o) { mut to, a, b =>
+        let n: u64 = to.len()
+        to.resize_u8(n + b - a, 0)
+        r.read(mut shelf, mut to.slice_mut(n, n + b - a), a) == 0
+    }?
+    let safe: bool = true
+    let starts: Vec<u64> = s.starts()
+    write_sealed(path, s, safe) { mut to, from =>
+        let bad: std.sync.Atomic<i32> = std.sync.Atomic.new(0i32)
+        std.tasks.par_for_chunks_mut(mut to, TILE_OUT) { j, mut some => let e: i32 = s.tile(starts, from + j * TILE_OUT, mut some) { mut x, a => r.read(mut Shelf.new(), mut x, a) }; if e != 0 { bad.store(e, .Relaxed) } }
+        bad.load(.Relaxed)
+    }?
+}
+
+/// Reads bytes of a block, or any if it isn't sealed. What went wrong, or 0.
+fn Remains.read(r: Remains, mut shelf: Shelf, mut to: [u8], from: u64) -> i32 needs { std.os.Libc, Mem } {
+    if r.data.len() > 0 { if from + to.len > r.data.len() { return NOT_READ }; let _ = std.slice.copy_bytes(mut to, r.data[from..from + to.len]); return 0 }
+    try { r.front.read(r.fd, mut shelf, mut to, from)?; 0 } catch { std.os.Errno { code } => code, Damaged { .. } => NOT_READ }
+}
+
+/// What `leave_bad` couldn't save of a channel: a field, or if it's empty, everything in some of its rows.
+pub struct Loss { pub path: str, pub field: str, pub rows: u64 }
+
+/// How many blocks were damaged, how many of those are gone altogether, and what was in them.
+pub struct Left { pub damaged: u64, pub gone: u64, pub lost: Vec<Loss> }
+
+/// Leaves out what's damaged, so the rest can be copied. A block where only some values are damaged keeps its other
+/// columns: its rows go to a channel of the same path that doesn't have those fields. If nothing else is wrong with
+/// the file, its index still says which recordings they were from, and only those are noted as incomplete.
+pub fn Part.leave_bad(mut p: Part) -> Left needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } { p.leave_bad_by(AT_A_TIME)? }
+
+fn Part.leave_bad_by(mut p: Part, most: u64) -> Left needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let (kept, bad): (Vec<Block>, Vec<Block>) = ([], [])
+    let out: Left = Left { damaged: 0, gone: 0, lost: [] }
+    let (i, n) = (0u64, p.o.blocks.len())
+    while i < n {
+        // As many at once as fit, but at least one.
+        let (from, size) = (i, 0u64)
+        while i < n && (i == from || size + p.o.blocks[i].end() - p.o.blocks[i].at <= most) { size += p.o.blocks[i].end() - p.o.blocks[i].at; i += 1 }
+        let found: Vec<Got<Option<Vec<u64>>>> = std.tasks.par_map_dynamic(p.o.blocks[from..i], 1) { k => p.harm(k) }
+        let at: u64 = from
+        for x in move found {
+            let k: Block = p.o.blocks[at]
+            at += 1
+            let harm: Option<Vec<u64>> = (move x).out()?
+            if harm is .Some(h) { if h.is_empty() { kept.push(k); continue } }
+            bad.push(k)
+            let less: Option<Block> = if harm is .Some(h) { p.without(k, h, mut out.lost)? } else { .None }
+            if less is .Some(b) { kept.push(b) } else { out.gone += 1; add_loss(mut out.lost, p.o.schemas[k.channel.to_u64()].path, "", k.rows) }
+        }
+    }
+    // Blocks in a damaged pack have check values of their own, so by now it's clear which of them are good.
+    if p.only_packs { p.o.good_header = true; p.only_packs = false }
+    let whole: bool = !p.broken()
+    out.damaged = bad.len()
+    p.o.blocks = move kept
+    p.by_channel = p.o.by_channel()
+    p.o.lost_blocks += out.gone
+    if whole { for k in bad { p.o.blame(k) }; p.known_lost += out.gone }
+    out
+}
+
+fn add_loss(mut all: Vec<Loss>, path: str, field: str, rows: u32) {
+    for x in mut all { if x.path == path && x.field == field { x.rows += rows.to_u64(); return } }
+    all.push(Loss { path: path.clone(), field: field.clone(), rows: rows.to_u64() })
+}
+
+/// The same block without some of its columns, on a channel that doesn't have them. Nothing if the rest is no use without
+/// them: clocks and IDs say what a row is, and video is put together by its marks.
+fn Part.without(mut p: Part, k: Block, harm: Vec<u64>, mut lost: Vec<Loss>) -> Option<Block> fails { Refused } {
+    let s: Schema = p.o.schemas[k.channel.to_u64()].clone()
+    let first: u64 = s.first_value()
+    if s.role != READINGS || harm[0] < first || s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { return .None }
+    // Without all of the fields there's no putting a message together, so its fix is no use.
+    let fix: Option<u64> = if s.message.is_some() { s.find(FIX) } else { .None }
+    let stay: Vec<u64> = [i for i in 0..s.fields.len() if !harm.contains(i) && fix != .Some(i)]
+    if stay.len() == first { return .None }
+    let to: Schema = s.clone()
+    to.fields = [s.fields[i].clone() for i in stay]
+    to.message = .None
+    if !to.sound() { return .None }
+    // Rows that lost the same fields go together.
+    let n: Option<u64> = .None
+    for c in p.o.schemas.len() - p.shorter..p.o.schemas.len() { to.channel = c.to_u32(); if p.o.schemas[c] == to { n = .Some(c); break } }
+    if n is .None {
+        if p.o.schemas.len() > MAX_GAP.to_u64() { fail Refused { why: "over a million channels" } }
+        to.channel = p.o.schemas.len().to_u32()
+        p.o.schemas.push(move to)
+        p.shorter += 1
+    }
+    let less: Block = Block { channel: (n ?? (p.o.schemas.len() - 1)).to_u32(), ranges: p.o.ranges.len(), ..k }
+    let briefs: Vec<(u64, u64)> = p.o.briefs(k)
+    for i in stay { let some: Vec<u8> = p.o.ranges[briefs[i].0..briefs[i].1].to_vec(); p.o.ranges.push_bytes(some) }
+    for i in harm { add_loss(mut lost, s.path, s.fields[i].name, k.rows) }
+    p.cut.insert(k.at, Cut { channel: k.channel, stay: move stay })
+    .Some(less)
+}
+
+/// Which columns of a block are damaged, or nothing if all of it is.
+fn Part.harm(p: Part, k: Block) -> Got<Option<Vec<u64>>> needs { std.os.Libc, Mem } {
+    try {
+        let b: Vec<u8> = p.bytes(k.at, k.end() - k.at)?
+        .Yes(health(b, k.at, p.o, k))
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+fn Part.got(p: Part, k: Block, a: u64, b: u64, mut shelf: Shelf) -> Got<Vec<Column>> needs { std.os.Libc, Mem } {
+    try { .Yes(p.columns(k, a, b, mut shelf)?) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// How many keyframe marks are wrong, see `wrong_marks_by`.
+pub fn Part.wrong_marks(p: Part) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    wrong_marks_in_part(p)?
+}
+
+/// How big a tidied file is, and what's in it.
+pub struct Tidied { pub size: u64, pub chunks: u64, pub rows: u64 }
+
+/// Tidies a recording into a sealed file at `path`, see `tidy`. It's put there once it's all checked. Unless it's
+/// small, what's ready waits on disk.
+pub fn Part.tidy(p: Part, path: str, id: u64, remark: bool) -> Tidied needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } { p.tidy_by(path, id, remark, SMALL, PUT_AT)? }
+
+fn Part.tidy_by(p: Part, path: str, id: u64, remark: bool, small: u64, put_at: u64) -> Tidied needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let (w, shelf): (Writer, Shelf) = (Writer.new(id, 64), Shelf.new())
+    let biggest: u64 = 0
+    for k in p.o.blocks { biggest = std.num.max(biggest, k.end() - k.at) }
+    let q: Queue = Queue.up_to(UNPACKED - std.num.min(biggest, UNPACKED * 3 / 4))
+    if p.long <= small {
+        tidy_by(p.o, p.broken(), remark, mut w, move q, { k, a, b => p.got(k, a, b, mut shelf) }, { mut _ => .Yes(true) })?
+        w.close()?
+        let b: Vec<u8> = w.take()
+        let r: Report = check(b)?
+        if !r.perfect() { fail Damaged { at: 0 } }
+        return Tidied { size: save_sealed(path, b, true)?, chunks: r.blocks, rows: r.rows }
+    }
+    let d: Draft = Draft.new(path)?
+    defer Draft.close(move d)
+    tidy_by(p.o, p.broken(), remark, mut w, move q, { k, a, b => p.got(k, a, b, mut shelf) }, { mut w => if w.out.len() < put_at { .Yes(true) } else { d.drain(mut w) } })?
+    w.close()?
+    let _ = d.drain(mut w).out()?
+    let o: Opened = d.proven()?
+    let rows: u64 = 0
+    for k in o.blocks { rows += k.rows.to_u64() }
+    Tidied { size: d.seal(o, path, true)?, chunks: o.blocks.len(), rows }
+}
+
+/// Moves what's in the writer to the draft.
+fn Draft.drain(mut d: Draft, mut w: Writer) -> Got<bool> needs { std.os.Libc, std.tasks.Tasks } {
+    let b: Vec<u8> = w.take()
+    try { d.put(b, w.id)? } catch { std.os.Errno { code } => { return .Failed(code) }, Damaged { at } => { return .Bad(at) } }
+    d.size += b.len()
+    .Yes(true)
+}

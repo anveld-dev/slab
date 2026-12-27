@@ -1,0 +1,564 @@
+/// The work of `compare.blood`: reading blocks, adding up what's in them, and lining values up where the
+/// totals differ. Everything here runs on many threads, and none of them holds much at a time.
+namespace slab
+
+/// Rows as they count. `whole` stands for all of a row's times, and `loose` for those on clocks that seem to be
+/// right. `ids` are 0 without one. `at` is when it was on the clock they're lined up by, or else as early as can be.
+struct RowHeads { whole: Vec<u64>, loose: Vec<u64>, ids: Vec<u64>, at: Vec<i64>, hi: Vec<u64>, lo: Vec<u64> }
+
+/// Values of one field in a block. Without `valid` none are null.
+struct Strip { slot: u64, key: u64, words: Vec<u64>, valid: Vec<u8> }
+
+/// What's needed of a block to compare it. With `wipe` it's only there for the clears in it, which are on
+/// another path. `solid` says which rows have anything in them.
+struct Sight { brick: u64, wipe: bool, heads: RowHeads, strips: Vec<Strip>, solid: Vec<bool> }
+
+/// Something to look into: some fields of a topic, over a stretch of one of its clocks. `moved` are the clocks
+/// that don't seem right. The last in there is for row IDs. With `void` it's about rows with nothing in them.
+struct Aim { topic: u64, slots: Vec<bool>, clock: u64, moved: Vec<bool>, bricks: Vec<u64>, wipes: Vec<u64>, from: i64, to: i64, void: bool, order: bool }
+
+@derive(Copy)
+struct Spotted { slot: u64, key: u64, whole: u64, loose: u64, id: u64, word: u64, at: i64, brick: u64, row: u64 }
+
+/// A row of a block. `NONE` when there isn't one.
+@derive(Copy, Eq)
+struct Where { brick: u64, row: u64 }
+
+/// One difference. `n` is how many values there were at the moment, when it's about their order.
+@derive(Copy)
+struct Odd { what: What, topic: u64, slot: u64, clock: u64, at: i64, a: Where, b: Where, id: u64, word: u64, n: (u64, u64) }
+
+/// What came of looking: the first few of each kind, how many there were, and whether that's not all of them.
+struct Haul { odds: Vec<Odd>, n: [u64; 7], cut: bool }
+
+fn What.at(w: What) -> u64 { match w { .Missing => 0, .About => 1, .Changed => 2, .OnlyA => 3, .OnlyB => 4, .Moved => 5, .Order => 6 } }
+
+fn Haul.new() -> Haul { Haul { odds: [], n: [0; 7], cut: false } }
+fn Haul.any(h: Haul) -> bool { for n in h.n { if n > 0 { return true } }; false }
+fn Haul.count(h: Haul, w: What) -> u64 { h.n[w.at()] }
+
+fn Where.none() -> Where { Where { brick: NONE, row: NONE } }
+
+/// Splits work up so that not too much of it is in memory at once.
+fn rounds(sizes: Vec<u64>, most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < sizes.len() {
+        let (to, size) = (from, 0u64)
+        while to < sizes.len() && (to == from || size + sizes[to] <= most) { size += sizes[to]; to += 1 }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// About how much memory it takes to look at a block.
+fn Block.cost(k: Block) -> u64 { 65_536 + k.dir.to_u64() + k.body.to_u64() * 3 + k.rows.to_u64() * 64 }
+
+// Blocks that are the same.
+
+/// Finds the blocks that both sides have to the byte, and makes sure that every byte of them is right.
+fn Sheet.find_twins(mut s: Sheet, parts: Vec<Part>, kits: Kits) -> u64 needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let alike: Map<u64, Vec<u64>> = Map.new()
+    let pairs: Vec<(u64, u64)> = []
+    // The last first, so that the first one is quick to take off the end.
+    for i in 0..s.bricks.len() { let j: u64 = s.bricks.len() - 1 - i; if s.side(s.bricks[j].part) == 1 { let key: u64 = s.look_of(parts, j); let had: Vec<u64> = alike.remove(key) ?? []; had.push(j); alike.insert(key, move had) } }
+    for i in 0..s.bricks.len() {
+        if s.side(s.bricks[i].part) == 1 { continue }
+        let key: u64 = s.look_of(parts, i)
+        let had: Vec<u64> = alike.remove(key) ?? []
+        if (try had.pop()) is .Ok(j) { pairs.push((i, j)) }
+        if had.len() > 0 { alike.insert(key, move had) }
+    }
+    let same: Vec<bool> = got_all(std.tasks.par_map_dynamic(pairs, 1) { x => twin_or(parts, s.bricks[x.0], s.bricks[x.1], kits) })?
+    let n: u64 = 0
+    for i in 0..pairs.len() { if same[i] { s.bricks[pairs[i].0].twin = n; s.bricks[pairs[i].1].twin = n; n += 1 } }
+    n
+}
+
+/// All the index says about a block, as a number.
+fn Sheet.look_of(s: Sheet, parts: Vec<Part>, i: u64) -> u64 {
+    let x: Brick = s.bricks[i]
+    let o: view Opened = parts[x.part].o
+    let k: Block = o.blocks[x.block]
+    let b: Vec<u8> = o.brief(k)
+    for n in [s.chans[x.chan].shape, k.rows.to_u64(), k.first_time.to_u64(), k.last_time.to_u64(), k.dir.to_u64(), k.small.to_u64(), k.big()] { b.push_u64_le(n) }
+    sum(b)
+}
+
+fn twin_or(parts: Vec<Part>, a: Brick, b: Brick, kits: Kits) -> Tried<bool> needs { std.os.Libc, Mem } {
+    try {
+        let kit: Kit = kits.take()
+        let (p, q): (view Part, view Part) = (parts[a.part], parts[b.part])
+        let (j, k) = (p.o.blocks[a.block], q.o.blocks[b.block])
+        let x: Slim = p.slim(j, [], mut kit.shelf)?
+        let y: Slim = q.slim(k, [], mut kit.shelf)?
+        // The first four bytes are the channel's number. The check values of the long runs are in there too, so
+        // once both have been held against them, they're the same.
+        let same: bool = x.dir[4..x.dir.len()] == y.dir[4..y.dir.len()] && x.small == y.small
+        if same { p.runs_are_right(j, x, mut kit)?; q.runs_are_right(k, y, mut kit)? }
+        kits.give(move kit)
+        .Yes(same)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// Reads the long runs of a block a bit at a time and checks them, and that there's nothing between them.
+fn Part.runs_are_right(p: Part, k: Block, x: Slim, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let seen: u64 = k.at + k.head()
+    for r in x.runs {
+        if r.from < seen || r.from - seen >= LINE { fail Damaged { at: r.from } }
+        let done: u64 = 0
+        while done < r.size {
+            let n: u64 = std.num.min(STEP, r.size - done)
+            let from: u64 = if done == 0 { seen } else { r.from + done }
+            let gap: u64 = r.from + done - from
+            // Copying is quicker into memory that starts where the file's page does.
+            kit.ensure_tmp(from % PAGE + gap + n)
+            let at: u64 = kit.tmp_skip + from % PAGE
+            p.read_into(mut kit.shelf, mut kit.tmp.slice_mut(at, at + gap + n), from)?
+            if !zeros(kit.tmp[at..at + gap]) || !checked_run(kit.tmp[at + gap..at + gap + n], x.sums[r.sums..r.sums + pieces(r.size) * 8], r.size, done, done + n) { fail Damaged { at: r.from } }
+            done += n
+        }
+        seen = r.from + r.size
+    }
+    if seen != k.end() { fail Damaged { at: seen } }
+}
+
+fn zeros(b: [u8]) -> bool { for x in b { if x != 0 { return false } }; true }
+
+// What's in a block.
+
+/// The values of one column, as numbers, and which of them there are.
+fn Part.strip(p: Part, mut g: Page, col: u64, all: bool, mut kit: Kit, mut words: Vec<u64>, mut valid: Vec<u8>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let l: Loaded = p.pull(mut g, [col], [], all, mut kit)?
+    kit.words(l, l.tops[0], 0, g.k.rows.to_u64(), mut words)
+    valid.clear()
+    let v: Spot = l.bits[l.tops[0]].valid
+    if v.from > 0 { valid.push_bytes(kit.at(v)) }
+    kit.free(l)
+}
+
+/// The times and IDs of the rows in a block.
+@overflow(wrap)
+fn Sheet.heads(s: Sheet, p: Part, b: Brick, a: Aim, ids: bool, all: bool, mut g: Page, mut kit: Kit) -> RowHeads needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let h: view Chan = s.chans[b.chan]
+    let t: view Topic = s.topics[h.topic]
+    let n: u64 = g.k.rows.to_u64()
+    let out: RowHeads = RowHeads { whole: Vec.filled(n, ALWAYS), loose: Vec.filled(n, ALWAYS), ids: [], at: Vec.filled(n, std.i64.MIN), hi: [], lo: [] }
+    let (words, valid): (Vec<u64>, Vec<u8>) = ([], [])
+    for c in h.clocks {
+        if t.clocks[c.slot].skip { continue }
+        p.strip(mut g, c.col, all, mut kit, mut words, mut valid)?
+        let fine: bool = a.moved.len() == 0 || !a.moved[c.slot]
+        for r in 0..n { let x: u64 = tick(c.key, words[r]); out.whole[r] += x; if fine { out.loose[r] += x } }
+        if c.key == a.clock { for r in 0..n { out.at[r] = words[r].to_i64() } }
+    }
+    if h.ids is .Some(c) {
+        p.strip(mut g, c, all, mut kit, mut out.hi, mut valid)?
+        p.strip(mut g, c + 1, all, mut kit, mut out.lo, mut valid)?
+        for r in 0..n { out.ids.push(if out.hi[r] | out.lo[r] == 0 { 0 } else { knead(out.hi[r], out.lo[r]) | 1 }) }
+        if ids {
+            let fine: bool = a.moved.len() == 0 || !a.moved[t.clocks.len()]
+            for r in 0..n { let x: u64 = tick(ROW, out.ids[r]); out.whole[r] += x; if fine { out.loose[r] += x } }
+        }
+    } else { fill_up(mut out.ids, n, 0) }
+    out
+}
+
+/// The hash of a time on a clock. They're added up, so that the order of the clocks doesn't matter.
+@inline @overflow(wrap) fn tick(key: u64, t: u64) -> u64 { fold(fold(t ^ key, P64_1) ^ key, P64_2) }
+
+/// Values of another kind under the same name get another number.
+@inline fn Taken.tell_apart(c: Taken, mut words: Vec<u64>) { if c.tag != 0 { for w in mut words { if w != BLANK { w = knead(w, c.tag) } } } }
+
+/// Rows as one number each, for when they're compared whole. A null counts as nothing.
+@overflow(wrap)
+fn add_to_rows(words: Vec<u64>, valid: Vec<u8>, key: u64, mut rows: Vec<u64>) { for r in 0..rows.len() { if valid.len() == 0 || valid[r] != 0 { rows[r] += cell(ALWAYS, key, words[r]) } } }
+
+@inline @overflow(wrap) fn Sum.take(mut s: Sum, x: u64, id: u64) { s.a += x; s.b += fold(x ^ id, P64_2); s.n += 1 }
+
+/// Adds up everything in a block, field by field, after checking all of it. The last one is for whole rows, or
+/// else for the rows with nothing in them.
+fn Sheet.weigh(s: Sheet, parts: Vec<Part>, terms: Terms, i: u64, mut kit: Kit) -> Vec<Sum> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Brick = s.bricks[i]
+    let p: view Part = parts[b.part]
+    let k: Block = p.o.blocks[b.block]
+    let h: view Chan = s.chans[b.chan]
+    let t: view Topic = s.topics[h.topic]
+    let n: u64 = k.rows.to_u64()
+    let last: u64 = t.fields.len()
+    let out: Vec<Sum> = Vec.filled(last + 1, Sum { a: 0, b: 0, n: 0 })
+    let g: Page = p.page(k, true, mut kit)?
+    p.rest_is_right(mut g, mut kit)?
+    let x: RowHeads = s.heads(p, b, Aim.whole(h.topic), terms.ids, true, mut g, mut kit)?
+    let full: bool = t.lump
+    for c in h.cols { if !g.cols[c.col].all_null && !g.cols[c.col].has_nulls { full = true } }
+    let solid: Vec<bool> = if full { [] } else { Vec.filled(n, false) }
+    let rows: Vec<u64> = if t.lump { Vec.filled(n, 0u64) } else { [] }
+    let (words, valid): (Vec<u64>, Vec<u8>) = ([], [])
+    for c in h.cols {
+        let skip: bool = t.fields[c.slot].skip
+        if g.cols[c.col].all_null || (skip && full) { continue }
+        p.strip(mut g, c.col, true, mut kit, mut words, mut valid)?
+        if !full { for r in 0..n { if valid.len() == 0 || valid[r] != 0 { solid[r] = true } } }
+        if skip { continue }
+        c.tell_apart(mut words)
+        if t.lump { add_to_rows(words, valid, c.key, mut rows); continue }
+        let to: Sum = out[c.slot]
+        if valid.len() == 0 { for r in 0..n { to.take(cell(x.whole[r], c.key, words[r]), x.ids[r]) } }
+        else { for r in 0..n { if valid[r] != 0 { to.take(cell(x.whole[r], c.key, words[r]), x.ids[r]) } } }
+        out[c.slot] = to
+    }
+    if t.lump { for r in 0..n { out[last].take(cell(x.whole[r], ROW, rows[r]), x.ids[r]) } }
+    else if !full && !terms.no_empty { for r in 0..n { if !solid[r] { out[last].take(cell(x.whole[r], ROW, 0), x.ids[r]) } } }
+    kit.shut_page(g)
+    out
+}
+
+/// Checks what `page` leaves for later: the short runs, and that there's nothing between the long ones.
+fn Part.rest_is_right(p: Part, mut g: Page, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let big: Vec<(u64, u64, u64)> = []
+    for c in g.cols { c.bigs(mut big); if !c.shorts_are_right(g, kit) { fail Damaged { at: g.k.at } } }
+    let seen: u64 = g.k.at + g.k.head()
+    for x in big { if x.0 < seen || x.0 - seen >= LINE || !zeros(kit.raw.view(g, seen, x.0 - seen)) { fail Damaged { at: seen } }; seen = x.0 + x.1 }
+    if seen != g.k.end() { fail Damaged { at: seen } }
+}
+
+fn ColumnInfo.shorts_are_right(c: ColumnInfo, g: Page, kit: Kit) -> bool {
+    if !c.big && !kit.raw.good(g, c, 0, c.size.to_u64()) { return false }
+    for k in c.kids { if !k.shorts_are_right(g, kit) { return false } }
+    true
+}
+
+fn weigh_or(s: Sheet, parts: Vec<Part>, terms: Terms, i: u64, kits: Kits) -> Tried<Vec<Sum>> needs { std.os.Libc, Mem } {
+    try { let kit: Kit = kits.take(); let x: Vec<Sum> = s.weigh(parts, terms, i, mut kit)?; kits.give(move kit); .Yes(move x) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// Adds up every block that isn't on both sides.
+@overflow(wrap)
+fn Sheet.add_up(mut s: Sheet, parts: Vec<Part>, terms: Terms, kits: Kits) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let left: Vec<u64> = []
+    for i in 0..s.bricks.len() { if s.bricks[i].twin == NONE { left.push(i) } }
+    let sizes: Vec<u64> = [parts[s.bricks[i].part].o.blocks[s.bricks[i].block].cost() for i in left]
+    for x in rounds(sizes, A_ROUND) {
+        let some: Vec<Vec<Sum>> = got_all(std.tasks.par_map_dynamic(left.slice(x.0, x.1), 1) { i => weigh_or(s, parts, terms, i, kits) })?
+        for j in 0..some.len() {
+            let b: Brick = s.bricks[left[x.0 + j]]
+            let (t, side) = (s.chans[b.chan].topic, s.side(b.part))
+            for q in 0..some[j].len() { let y: Sum = some[j][q]; let z: Sum = s.topics[t].sums[side][q]; s.topics[t].sums[side][q] = Sum { a: z.a + y.a, b: z.b + y.b, n: z.n + y.n } }
+        }
+    }
+}
+
+// Lining values up.
+
+/// Everything about a topic.
+fn Aim.whole(topic: u64) -> Aim { Aim { topic, slots: [], clock: NONE, moved: [], bricks: [], wipes: [], from: std.i64.MIN, to: std.i64.MAX, void: false, order: false } }
+
+@inline fn Aim.has(a: Aim, t: i64) -> bool { t >= a.from && (t < a.to || a.to == std.i64.MAX) }
+
+/// What's needed of a block for some of its fields.
+fn Sheet.hold(s: Sheet, parts: Vec<Part>, terms: Terms, i: u64, a: Aim, wipe: bool, mut kit: Kit) -> Sight needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Brick = s.bricks[i]
+    let p: view Part = parts[b.part]
+    let h: view Chan = s.chans[b.chan]
+    let t: view Topic = s.topics[h.topic]
+    let g: Page = p.page(p.o.blocks[b.block], false, mut kit)?
+    let n: u64 = g.k.rows.to_u64()
+    let x: Sight = Sight { brick: i, wipe, heads: s.heads(p, b, a, terms.ids, false, mut g, mut kit)?, strips: [], solid: [] }
+    let rows: Vec<u64> = if t.lump { Vec.filled(n, 0u64) } else { [] }
+    if a.void { x.solid = Vec.filled(n, false) }
+    for c in h.cols {
+        if g.cols[c.col].all_null { continue }
+        let want: bool = if wipe { t.fields[c.slot].name == CLEAR } else { !t.fields[c.slot].skip && (t.lump || a.slots.len() == 0 || a.slots[c.slot]) }
+        if !want && !a.void { continue }
+        let v: Strip = Strip { slot: c.slot, key: c.key, words: [], valid: [] }
+        p.strip(mut g, c.col, false, mut kit, mut v.words, mut v.valid)?
+        if a.void { for r in 0..n { if v.valid.len() == 0 || v.valid[r] != 0 { x.solid[r] = true } }; continue }
+        c.tell_apart(mut v.words)
+        if t.lump { add_to_rows(v.words, v.valid, c.key, mut rows) } else { x.strips.push(move v) }
+    }
+    if t.lump { x.strips.push(Strip { slot: t.fields.len(), key: ROW, words: move rows, valid: [] }) }
+    kit.shut_page(g)
+    x
+}
+
+/// The clocks times were moved on: those whose own total isn't the same on both sides. Each time counts once
+/// for every value it's for, so it doesn't matter how rows were cut up.
+fn clocks_or(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, i: u64, kits: Kits) -> Tried<Vec<u64>> needs { std.os.Libc, Mem } {
+    try { let kit: Kit = kits.take(); let x: Vec<u64> = s.clock_sums(parts, terms, a, i, mut kit)?; kits.give(move kit); .Yes(move x) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+@overflow(wrap)
+fn Sheet.clock_sums(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, i: u64, mut kit: Kit) -> Vec<u64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Brick = s.bricks[i]
+    let p: view Part = parts[b.part]
+    let h: view Chan = s.chans[b.chan]
+    let t: view Topic = s.topics[h.topic]
+    let g: Page = p.page(p.o.blocks[b.block], false, mut kit)?
+    let n: u64 = g.k.rows.to_u64()
+    let out: Vec<u64> = Vec.filled(t.clocks.len() + 1, 0u64)
+    let much: Vec<u64> = Vec.filled(n, if t.lump { 1u64 } else { 0 })
+    let (words, valid): (Vec<u64>, Vec<u8>) = ([], [])
+    if !t.lump { for c in h.cols {
+        if !a.slots[c.slot] || g.cols[c.col].all_null { continue }
+        if !g.cols[c.col].has_nulls { for x in mut much { x += 1 }; continue }
+        p.strip(mut g, c.col, false, mut kit, mut words, mut valid)?
+        for r in 0..n { if valid.len() == 0 || valid[r] != 0 { much[r] += 1 } }
+    } }
+    for c in h.clocks {
+        if t.clocks[c.slot].skip { continue }
+        p.strip(mut g, c.col, false, mut kit, mut words, mut valid)?
+        for r in 0..n { out[c.slot] += tick(c.key, words[r]) * much[r] }
+    }
+    if terms.ids { if h.ids is .Some(c) {
+        let low: Vec<u64> = []
+        p.strip(mut g, c, false, mut kit, mut words, mut valid)?
+        p.strip(mut g, c + 1, false, mut kit, mut low, mut valid)?
+        for r in 0..n { out[t.clocks.len()] += knead(words[r], low[r]) * much[r] }
+    } }
+    kit.shut_page(g)
+    out
+}
+
+/// When a block starts and ends on a clock. Without that clock its rows go with the earliest.
+fn Sheet.reach(s: Sheet, parts: Vec<Part>, i: u64, clock: u64) -> (i64, i64) {
+    let b: Brick = s.bricks[i]
+    for c in s.chans[b.chan].clocks { if c.key == clock { if parts[b.part].o.range(parts[b.part].o.blocks[b.block], c.col) is .Some(r) { return (r.1.to_i64(), r.2.to_i64()) } } }
+    (std.i64.MIN, std.i64.MIN)
+}
+
+/// Cuts a job up by time, into pieces with about as many values as can be lined up at once.
+fn Sheet.cut_up(s: Sheet, parts: Vec<Part>, a: Aim, mut out: Vec<Aim>) {
+    let wide: u64 = 4
+    for q in 0..s.topics[a.topic].fields.len() { if a.slots.len() == 0 || a.slots[q] { wide += 1 } }
+    let all: Vec<(i64, i64, u64, u64)> = []
+    let total: u64 = 0
+    for i in a.bricks { let r: (i64, i64) = s.reach(parts, i, a.clock); let n: u64 = parts[s.bricks[i].part].o.blocks[s.bricks[i].block].rows.to_u64() * wide; total += n; all.push((r.0, r.1, n, i)) }
+    let cuts: Vec<i64> = [std.i64.MIN]
+    if a.clock != NONE && total > LINED_UP {
+        all.sort_by { x, y => x.0.cmp(y.0) }
+        let had: u64 = 0
+        for x in all { if had >= LINED_UP && x.0 > cuts[cuts.len() - 1] { cuts.push(x.0); had = 0 }; had += x.2 }
+    }
+    for j in 0..cuts.len() {
+        let (from, to) = (cuts[j], if j + 1 < cuts.len() { cuts[j + 1] } else { std.i64.MAX })
+        let y: Aim = Aim { topic: a.topic, slots: a.slots.clone(), clock: a.clock, moved: a.moved.clone(), bricks: [x.3 for x in all if x.1 >= from && (x.0 < to || to == std.i64.MAX)], wipes: [], from, to, void: a.void, order: a.order }
+        for w in a.wipes { let r: (i64, i64) = s.reach(parts, w, a.clock); if r.1 >= from && (r.0 < to || to == std.i64.MAX) { y.wipes.push(w) } }
+        if y.bricks.len() > 0 { out.push(move y) }
+    }
+}
+
+fn Spotted.cmp(x: Spotted, y: Spotted) -> std.Ordering {
+    if x.slot != y.slot { x.slot.cmp(y.slot) } else if x.key != y.key { x.key.cmp(y.key) } else if x.whole != y.whole { x.whole.cmp(y.whole) } else if x.id != y.id { x.id.cmp(y.id) }
+    else if x.brick != y.brick { x.brick.cmp(y.brick) } else { x.row.cmp(y.row) }
+}
+
+/// Finds the values of one stretch that are only on one side, and which of those belong together.
+@overflow(wrap)
+fn Sheet.line_up(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, mut kit: Kit) -> Haul needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: view Topic = s.topics[a.topic]
+    let slots: u64 = t.fields.len() + 1
+    let all: Vec<Vec<Spotted>> = [[], []]
+    let sums: Vec<Vec<Sum>> = [Vec.filled(slots, Sum { a: 0, b: 0, n: 0 }), Vec.filled(slots, Sum { a: 0, b: 0, n: 0 })]
+    let taken: Vec<Vec<u64>> = [[], []]
+    for i in a.bricks {
+        let side: u64 = s.side(s.bricks[i].part)
+        let x: Sight = s.hold(parts, terms, i, a, false, mut kit)?
+        if a.void { for r in 0..x.solid.len() {
+            if !a.has(x.heads.at[r]) { continue }
+            // It doesn't matter how often nothing happened, so they all get the same ID.
+            if x.solid[r] { taken[side].push(x.heads.whole[r]) }
+            else { all[side].push(Spotted { slot: slots - 1, key: cell(x.heads.loose[r], ROW, 0), whole: x.heads.whole[r], loose: x.heads.loose[r], id: 1, word: 0, at: x.heads.at[r], brick: i, row: r }) }
+        } }
+        for v in x.strips { for r in 0..v.words.len() {
+            if !a.has(x.heads.at[r]) || (v.valid.len() > 0 && v.valid[r] == 0) { continue }
+            sums[side][v.slot].take(cell(x.heads.whole[r], v.key, v.words[r]), 0)
+            all[side].push(Spotted { slot: v.slot, key: cell(x.heads.loose[r], v.key, v.words[r]), whole: x.heads.whole[r], loose: x.heads.loose[r], id: if t.once { 1 } else { x.heads.ids[r] }, word: v.words[r], at: x.heads.at[r], brick: i, row: r })
+        } }
+    }
+    let left: Vec<Vec<Spotted>> = [[], []]
+    for side in 0..2 {
+        taken[side].sort()
+        // The rest only takes time where something is off.
+        let some: Vec<Spotted> = [x for x in all[side] if a.void || sums[0][x.slot] != sums[1][x.slot]]
+        all[side].clear()
+        some.sort_unstable_by { x, y => x.cmp(y) }
+        for j in 0..some.len() {
+            let x: Spotted = some[j]
+            // Readers skip a row they've had, going by its ID.
+            if j > 0 && x.id != 0 { let w: Spotted = some[j - 1]; if w.slot == x.slot && w.key == x.key && w.whole == x.whole && w.id == x.id { continue } }
+            if a.void && (try taken[side].binary_search(x.whole)).is_ok() { continue }
+            left[side].push(x)
+        }
+    }
+    let out: Haul = Haul.new()
+    // First what's the same, then what only has another time on a clock that's off, then what's on the same
+    // field at the same time.
+    let _ = match_up(mut left) { x, y => x.slot == y.slot && x.key == y.key && x.whole == y.whole }
+    let moved: Vec<(Spotted, Spotted)> = match_up(mut left) { x, y => x.slot == y.slot && x.key == y.key }
+    for side in 0..2 { left[side].sort_unstable_by { x, y => if x.slot != y.slot { x.slot.cmp(y.slot) } else if x.loose != y.loose { x.loose.cmp(y.loose) } else if x.brick != y.brick { x.brick.cmp(y.brick) } else { x.row.cmp(y.row) } } }
+    out.take(a, .Moved, move moved)
+    let changed: Vec<(Spotted, Spotted)> = pair_by_time(mut left)
+    out.take(a, .Changed, move changed)
+    for side in 0..2 { let some: Vec<(Spotted, Spotted)> = [(x, x) for x in left[side]]; out.take(a, if side == 0 { .OnlyA } else { .OnlyB }, move some) }
+    out
+}
+
+/// Takes out of two sorted lots what goes together, one for one, and gives it back in pairs.
+fn match_up(mut left: Vec<Vec<Spotted>>, same: (Spotted, Spotted) -> bool) -> Vec<(Spotted, Spotted)> {
+    let out: Vec<(Spotted, Spotted)> = []
+    let rest: Vec<Vec<Spotted>> = [[], []]
+    let (i, j) = (0u64, 0u64)
+    while i < left[0].len() && j < left[1].len() {
+        let (x, y) = (left[0][i], left[1][j])
+        if same(x, y) { out.push((x, y)); i += 1; j += 1 }
+        else if x.cmp(y) is .Less { rest[0].push(x); i += 1 } else { rest[1].push(y); j += 1 }
+    }
+    while i < left[0].len() { rest[0].push(left[0][i]); i += 1 }
+    while j < left[1].len() { rest[1].push(left[1][j]); j += 1 }
+    left = move rest
+    out
+}
+
+/// The same for values of a field at the same time.
+fn pair_by_time(mut left: Vec<Vec<Spotted>>) -> Vec<(Spotted, Spotted)> {
+    let out: Vec<(Spotted, Spotted)> = []
+    let rest: Vec<Vec<Spotted>> = [[], []]
+    let (i, j) = (0u64, 0u64)
+    while i < left[0].len() && j < left[1].len() {
+        let (x, y) = (left[0][i], left[1][j])
+        if x.slot == y.slot && x.loose == y.loose { out.push((x, y)); i += 1; j += 1 }
+        else if x.slot < y.slot || (x.slot == y.slot && x.loose < y.loose) { rest[0].push(x); i += 1 } else { rest[1].push(y); j += 1 }
+    }
+    while i < left[0].len() { rest[0].push(left[0][i]); i += 1 }
+    while j < left[1].len() { rest[1].push(left[1][j]); j += 1 }
+    left = move rest
+    out
+}
+
+/// Keeps the first few, and counts the rest: rows, or values if they changed.
+fn Haul.take(mut h: Haul, a: Aim, what: What, move all: Vec<(Spotted, Spotted)>) {
+    if all.len() == 0 { return }
+    all.sort_unstable_by { x, y => if x.0.at != y.0.at { x.0.at.cmp(y.0.at) } else if x.0.brick != y.0.brick { x.0.brick.cmp(y.0.brick) } else if x.0.row != y.0.row { x.0.row.cmp(y.0.row) } else { x.0.slot.cmp(y.0.slot) } }
+    let n: u64 = 0
+    for i in 0..all.len() {
+        let (x, y) = all[i]
+        if what == .Changed || i == 0 || all[i - 1].0.brick != x.brick || all[i - 1].0.row != x.row { n += 1 }
+        if i >= KEEP { h.cut = true; continue }
+        let (p, q) = (Where { brick: x.brick, row: x.row }, Where { brick: y.brick, row: y.row })
+        h.odds.push(Odd { what, topic: a.topic, slot: x.slot, clock: a.clock, at: x.at, a: if what == .OnlyB { Where.none() } else { p }, b: if what == .OnlyA { Where.none() } else { q }, id: x.id, word: x.word, n: (0, 0) })
+    }
+    h.n[what.at()] += n
+}
+
+fn line_up_or(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, kits: Kits) -> Tried<Haul> needs { std.os.Libc, Mem } {
+    try { let kit: Kit = kits.take(); let x: Haul = if a.order { s.check_order(parts, terms, a, mut kit)? } else { s.line_up(parts, terms, a, mut kit)? }; kits.give(move kit); .Yes(move x) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+// The order of rows that share a moment.
+
+/// A row in its place among those at the same time.
+@derive(Copy)
+struct Turn { at: i64, hi: u64, lo: u64, wipe: bool, held: u64, row: u64 }
+
+/// The values a field has at one time, in order. `h` is the hash of all of them, and `last` where the last is.
+@derive(Copy)
+struct Tie { at: i64, slot: u64, h: u64, n: u64, last: Where }
+
+/// Whether a clear with the value yes, which reaches the paths below it.
+fn yes_word() -> u64 { word_of([1]) }
+
+/// Whether values that share a moment come in the same order on both sides.
+fn Sheet.check_order(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, mut kit: Kit) -> Haul needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let (x, y) = (s.ties(parts, terms, a, 0, mut kit)?, s.ties(parts, terms, a, 1, mut kit)?)
+    let out: Haul = Haul.new()
+    let (i, j) = (0u64, 0u64)
+    while i < x.len() || j < y.len() {
+        // One that's only there on one side has the same value again there, with another row ID.
+        let first: i64 = if i == x.len() { 1 } else if j == y.len() { -1 } else if x[i].at != y[j].at { if x[i].at < y[j].at { -1 } else { 1 } } else if x[i].slot != y[j].slot { if x[i].slot < y[j].slot { -1 } else { 1 } } else { 0 }
+        let (p, q): (Option<Tie>, Option<Tie>) = (if first <= 0 { .Some(x[i]) } else { .None }, if first >= 0 { .Some(y[j]) } else { .None })
+        if first <= 0 { i += 1 }
+        if first >= 0 { j += 1 }
+        if p is .Some(u) { if q is .Some(v) { if u.h == v.h && u.n == v.n { continue } } }
+        let one: Tie = p ?? (q ?? Tie { at: 0, slot: 0, h: 0, n: 0, last: Where.none() })
+        out.n[What.Order.at()] += 1
+        if out.odds.len() >= KEEP { out.cut = true; continue }
+        out.odds.push(Odd { what: .Order, topic: a.topic, slot: one.slot, clock: a.clock, at: one.at, a: if p is .Some(u) { u.last } else { Where.none() }, b: if q is .Some(v) { v.last } else { Where.none() }, id: 0, word: 0, n: (if p is .Some(u) { u.n } else { 1 }, if q is .Some(v) { v.n } else { 1 }) })
+    }
+    out
+}
+
+/// Every time at which a field has more than one value on one side.
+@overflow(wrap)
+fn Sheet.ties(s: Sheet, parts: Vec<Part>, terms: Terms, a: Aim, side: u64, mut kit: Kit) -> Vec<Tie> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: view Topic = s.topics[a.topic]
+    let held: Vec<Sight> = []
+    for i in a.bricks { if s.side(s.bricks[i].part) == side { held.push(s.hold(parts, terms, i, a, false, mut kit)?) } }
+    for i in a.wipes { if s.side(s.bricks[i].part) == side { held.push(s.hold(parts, terms, i, a, true, mut kit)?) } }
+    let turns: Vec<Turn> = []
+    let still: bool = a.clock == NONE
+    for h in 0..held.len() {
+        let x: view RowHeads = held[h].heads
+        for r in 0..x.at.len() {
+            if !still && !a.has(x.at[r]) { continue }
+            turns.push(Turn { at: if still { 0 } else { x.at[r] }, hi: if x.hi.len() > 0 { x.hi[r] } else { 0 }, lo: if x.lo.len() > 0 { x.lo[r] } else { 0 }, wipe: held[h].wipe, held: h, row: r })
+        }
+    }
+    // As readers have it: by time, then ID, then where it was written.
+    turns.sort_unstable_by { x, y =>
+        if x.at != y.at { x.at.cmp(y.at) } else if x.hi != y.hi { x.hi.cmp(y.hi) } else if x.lo != y.lo { x.lo.cmp(y.lo) }
+        else if x.hi | x.lo != 0 && x.wipe != y.wipe { if x.wipe { .Less } else { .Greater } }
+        else if held[x.held].brick != held[y.held].brick { held[x.held].brick.cmp(held[y.held].brick) } else { x.row.cmp(y.row) }
+    }
+    let slots: u64 = t.fields.len() + 1
+    let out: Vec<Tie> = []
+    let (now, had): (Vec<Tie>, Vec<(u64, u64)>) = (Vec.filled(slots, Tie { at: 0, slot: 0, h: 0, n: 0, last: Where.none() }), Vec.filled(slots, (0u64, 0u64)))
+    let from: u64 = 0
+    while from < turns.len() {
+        let to: u64 = from + 1
+        while to < turns.len() && turns[to].at == turns[from].at { to += 1 }
+        if to == from + 1 { from = to; continue }
+        for q in 0..slots { now[q] = Tie { at: turns[from].at, slot: q, h: 0, n: 0, last: Where.none() }; had[q] = (0, 0) }
+        for x in turns.slice(from, to) {
+            let h: view Sight = held[x.held]
+            let id: u64 = h.heads.ids[x.row]
+            for v in h.strips {
+                if v.valid.len() > 0 && v.valid[x.row] == 0 { continue }
+                let c: u64 = cell(h.heads.whole[x.row], v.key, v.words[x.row])
+                // A clear counts for every field, because it's before or after each of their values.
+                let clear: bool = h.wipe || (!t.lump && t.fields[v.slot].name == CLEAR)
+                if h.wipe && v.words[x.row] != yes_word() && v.words[x.row] != 1 { continue }
+                for q in (if clear { 0 } else { v.slot })..(if clear { slots } else { v.slot + 1 }) {
+                    if id != 0 && had[q] == (c, id) { continue }
+                    had[q] = (c, id)
+                    now[q].h = if terms.no_order { now[q].h + c } else { knead(now[q].h, c) }
+                    now[q].n += 1
+                    if !clear || (!h.wipe && v.slot == q) { now[q].last = Where { brick: h.brick, row: x.row } }
+                }
+            }
+        }
+        for q in now { if q.n > 1 && q.last.brick != NONE { out.push(q) } }
+        from = to
+    }
+    out
+}
+
+/// Whether a block's times on a clock only ever go up, so that no two rows share one.
+fn rises_or(s: Sheet, parts: Vec<Part>, i: u64, clock: u64, kits: Kits) -> Tried<bool> needs { std.os.Libc, Mem } {
+    try {
+        let b: Brick = s.bricks[i]
+        let kit: Kit = kits.take()
+        let g: Page = parts[b.part].page(parts[b.part].o.blocks[b.block], false, mut kit)?
+        let up: bool = false
+        let (words, valid): (Vec<u64>, Vec<u8>) = ([], [])
+        for c in s.chans[b.chan].clocks { if c.key == clock {
+            parts[b.part].strip(mut g, c.col, false, mut kit, mut words, mut valid)?
+            up = true
+            for r in 1u64..std.num.max(1, words.len()) { if words[r].to_i64() <= words[r - 1].to_i64() { up = false; break } }
+        } }
+        kit.shut_page(g)
+        kits.give(move kit)
+        .Yes(up)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}

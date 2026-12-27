@@ -1,0 +1,150 @@
+/// Whether writing channels one after another changes which row of a moment is the last.
+///
+/// Rows without an ID count in the order they're written. Blocks of two channels of one path can come in turns, and a file
+/// that has all of one before the other would then say something else at the moments they share. The same goes for a clear
+/// on a path above and what it clears. Whoever writes a file like that asks here first, and either leaves those channels
+/// in turns or says that the order is in doubt.
+///
+/// Most files have nothing to look at: there's one channel for each path, or rows have IDs.
+namespace slab
+
+/// A channel that's about to be written elsewhere. `blocks` are those that go in, each with a number for its place that says
+/// what came before what until now.
+struct Speaker { run: str, s: Schema, blocks: Vec<(u64, Block)> }
+
+/// Whether it matters in which order two channels are written: never, if there's a moment they share, or only if rows change
+/// places.
+@derive(Copy, Eq)
+enum Care { Never, Shared, Places }
+
+/// Two channels that share moments on a clock, or are both without one if that's "". `first` if something changes when all of
+/// `a` comes before all of `b`, and `after` if it does the other way round.
+struct Clash { a: u64, b: u64, clock: str, first: bool, after: bool }
+
+/// Finds them. `range` is the first and last time on a clock in one of a channel's blocks, and `times` has all of them, with
+/// the rows they're from.
+fn clashes(all: Vec<Speaker>, care: (u64, u64) -> Care, range: (u64, u64, u64) -> Option<(i64, i64)>, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> Vec<Clash> fails { std.os.Errno, Damaged, Refused } {
+    let out: Vec<Clash> = []
+    for (a, b) in related(all, care) {
+        let how: Care = care(a, b)
+        for clock in clocks_of_both(all[a].s, all[b].s) {
+            let (x, y) = (meets(all, a, b, clock, range), meets(all, b, a, clock, range))
+            if x.is_empty() || y.is_empty() { continue }
+            // The first and last place at every moment.
+            let (mine, theirs) = (places_at(all, a, x, clock, times)?, places_at(all, b, y, clock, times)?)
+            let c: Clash = Clash { a, b, clock: clock.clone(), first: false, after: false }
+            for e in theirs.entries() {
+                let .Some(m) = mine.lookup(e.0) else { continue }
+                c.first = c.first || how is .Shared || m.1 > e.1.0
+                c.after = c.after || how is .Shared || e.1.1 > m.0
+            }
+            if c.first || c.after { out.push(move c) }
+        }
+    }
+    out
+}
+
+/// Pairs of channels where a row of one can take the place of a row of the other, and it matters. Hundreds of files can
+/// have a path in common, so what's quick to find out comes first.
+fn related(all: Vec<Speaker>, care: (u64, u64) -> Care) -> Vec<(u64, u64)> {
+    let by: Map<(str, str), Vec<u64>> = Map.new()
+    let out: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        if all[i].s.role != READINGS || all[i].blocks.is_empty() { continue }
+        let key: (str, str) = (all[i].run.clone(), all[i].s.path.clone())
+        let mine: Vec<u64> = by.remove(key) ?? []
+        for j in mine { if care(j, i) != .Never && shares_field(all[i].s, all[j].s) { out.push((j, i)) } }
+        mine.push(i)
+        by.insert(move key, move mine)
+    }
+    for i in 0..all.len() {
+        if all[i].s.role != READINGS || all[i].blocks.is_empty() || all[i].s.find(CLEAR).is_none() { continue }
+        for j in 0..all.len() {
+            if all[j].s.role != READINGS || all[j].run != all[i].run || all[j].s.path == all[i].s.path || all[j].blocks.is_empty() || !under(all[j].s.path, all[i].s.path) { continue }
+            if care(std.num.min(i, j), std.num.max(i, j)) != .Never { out.push((std.num.min(i, j), std.num.max(i, j))) }
+        }
+    }
+    out
+}
+
+/// Whether two channels of a path have a field in common. A clear is about all of them.
+fn shares_field(a: Schema, b: Schema) -> bool {
+    if a.find(CLEAR).is_some() || b.find(CLEAR).is_some() { return true }
+    for i in a.first_value()..a.fields.len() { if b.find(a.fields[i].name) is .Some(j) { if j >= b.first_value() { return true } } }
+    false
+}
+
+fn clocks_of_both(a: Schema, b: Schema) -> Vec<str> {
+    if a.clocks == 0 && b.clocks == 0 { return [""] }
+    [a.fields[c].name.clone() for c in 0..a.clocks.to_u64() if b.find_clock(a.fields[c].name).is_some()]
+}
+
+/// The blocks of `a` with a time that a block of `b` could have too.
+fn meets(all: Vec<Speaker>, a: u64, b: u64, clock: str, range: (u64, u64, u64) -> Option<(i64, i64)>) -> Vec<u64> {
+    let every: Vec<u64> = [k for k in 0..all[a].blocks.len()]
+    if clock == "" { return every }
+    let (x, y) = (all[a].s.find_clock(clock) ?? 0, all[b].s.find_clock(clock) ?? 0)
+    let theirs: Vec<(i64, i64)> = []
+    for k in 0..all[b].blocks.len() { if range(b, k, y) is .Some(r) { theirs.push(r) } }
+    theirs.sort()
+    // The latest end up to each.
+    let ends: Vec<i64> = []
+    let most: i64 = std.i64.MIN
+    for r in theirs { most = std.num.max(most, r.1); ends.push(most) }
+    let out: Vec<u64> = []
+    for k in every {
+        let .Some(r) = range(a, k, x) else { continue }
+        let (lo, hi) = (0u64, theirs.len())
+        while lo < hi { let mid: u64 = (lo + hi) / 2; if theirs[mid].0 <= r.1 { lo = mid + 1 } else { hi = mid } }
+        if lo > 0 && ends[lo - 1] >= r.0 { out.push(k) }
+    }
+    out
+}
+
+fn places_at(all: Vec<Speaker>, i: u64, some: Vec<u64>, clock: str, times: (u64, u64, u64) -> Got<Vec<(i64, u64)>>) -> Map<i64, ((u64, u64), (u64, u64))> fails { std.os.Errno, Damaged, Refused } {
+    let out: Map<i64, ((u64, u64), (u64, u64))> = Map.new()
+    let c: u64 = if clock == "" { 0 } else { all[i].s.find_clock(clock) ?? 0 }
+    for k in some {
+        let place: u64 = all[i].blocks[k].0
+        for x in times(i, k, c).out()? {
+            let at: (u64, u64) = (place, x.1)
+            let was: ((u64, u64), (u64, u64)) = out.lookup(x.0) ?? (at, at)
+            out.insert(x.0, (if at < was.0 { at } else { was.0 }, if at > was.1 { at } else { was.1 }))
+        }
+    }
+    out
+}
+
+/// The same for channels of open files. `runs` says which rows of a block go in, by file and block, if that's not all.
+fn clashes_in(parts: Vec<Part>, some: Vec<(u64, u64)>, runs: Map<(u64, u64), Vec<(u64, u64)>>, care: (u64, u64) -> Care) -> Vec<Clash> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let all: Vec<Speaker> = []
+    for (p, c) in some {
+        let o: view Opened = parts[p].o
+        let s: Schema = o.schemas[c].clone()
+        let r: view Recording = o.recordings[s.recording.to_u64()]
+        let blocks: Vec<(u64, Block)> = if r.is_layout { [] } else { [((p << 40) + b, o.blocks[b]) for b in parts[p].by_channel[c] if runs.lookup((p, b)) != .Some([])] }
+        all.push(Speaker { run: "${r.app}\n${r.name}", s: move s, blocks: move blocks })
+    }
+    if related(all, care).is_empty() { return [] }
+    let shelf: Shelf = Shelf.new()
+    clashes(all, care, { i, k, c => if parts[some[i].0].o.range(all[i].blocks[k].1, c) is .Some(r) { .Some((r.1.to_i64(), r.2.to_i64())) } else { .None } }, { i, k, c =>
+        let (p, b) = (some[i].0, all[i].blocks[k].1)
+        let which: Vec<(u64, u64)> = runs.lookup((p, all[i].blocks[k].0 & 0xFF_FFFF_FFFF)) ?? []
+        times_of(parts[p].got(b, c, c + 1, mut shelf), all[i].s.clocks == 0, which)
+    })?
+}
+
+/// The times in a column with a clock, or nothing but rows if there's no clock.
+fn times_of(move got: Got<Vec<Column>>, still: bool, runs: Vec<(u64, u64)>) -> Got<Vec<(i64, u64)>> {
+    match move got {
+        .Yes(cols) => {
+            let out: Vec<(i64, u64)> = []
+            let rows: Vec<(u64, u64)> = if runs.is_empty() { [(0u64, cols[0].len())] } else { runs.clone() }
+            for r in rows { for i in r.0..r.1 { if still { out.push((0, i)) } else if !cols[0].is_null(i) { out.push((cols[0].bits(i).to_i64(), i)) } } }
+            .Yes(move out)
+        },
+        .Bad(at) => .Bad(at),
+        .Failed(code) => .Failed(code),
+        .No(why) => .No(why),
+    }
+}

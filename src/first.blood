@@ -1,0 +1,25 @@
+namespace slab.bench
+
+/// first FILE QUESTIONS K: a fresh program opens a recording and jumps into a video once. Prints how
+/// long opening took, then the jump, in microseconds, memory and all, and how many frames came.
+fn first(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.Overflow, slab.Damaged, slab.Unsupported } {
+    let lines: Vec<str> = std.sys.Fs.read_text(a[2])?.trim().split("\n")
+    let q: Vec<str> = lines[std.num.parse_u64(a[3])? % lines.len()].split("\t")
+    let .Some(at) = whole(q[4]) else { fail slab.Damaged { at: 0 } }
+    let n: slab.Name = slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: "", is_layout: false }
+    let t: u64 = std.perf.now_ns()
+    let parts: Vec<slab.Part> = []
+    defer slab.close_all(move parts)
+    parts.push(slab.Part.load(a[1])?)
+    let opened: u64 = std.perf.now_ns() - t
+    t = std.perf.now_ns()
+    let kit: slab.Kit = slab.Kit.new()
+    let frames: u64 = 0
+    let took: u64 = 0
+    match slab.video_at(parts, n, q[3], at, false, mut kit)? {
+        .InPlace(f) => { took = std.perf.now_ns() - t; frames = f.frames.n; let slab.Film { frames: s, .. } = move f; slab.Series.done(move s, mut kit) },
+        .Copied(c) => { took = std.perf.now_ns() - t; frames = c.rows.n },
+        .Empty => { took = std.perf.now_ns() - t },
+    }
+    std.sys.Stdio.eprintln("${opened / 1000}\t${took / 1000}\t$frames")
+}

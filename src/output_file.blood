@@ -1,0 +1,95 @@
+/// New Slab files are first written in private storage on the destination
+/// volume. Publication follows verification and never replaces another file.
+namespace slab.output
+
+pub struct Draft { dir: str, target: str, pub path: str, pub id: u64 }
+
+pub fn begin(target: str) -> Draft needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    staging(target, "draft.slab")?
+}
+
+/// A whole directory with its own files and folders. Build it under draft.path.
+pub fn folder(target: str) -> Draft needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    let d = staging(target, "folder")?
+    errdefer Draft.close(move d)
+    std.os.mkdir(d.path, 0o700)?
+    move d
+}
+
+pub fn picture(target: str) -> Draft needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    staging(target, "draft.png")?
+}
+
+fn staging(target: str, name: str) -> Draft needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    if std.sys.Fs.exists(target)? { fail taken(target) }
+    let random = std.sys.Random.bytes(16)?
+    let suffix = std.bytes.load_u64_le(random, 0)
+    let dir = std.path.join(slab.folder_of(target), ".autopsy-$suffix")
+    std.os.mkdir(dir, 0o700)?
+    Draft { path: std.path.join(dir, name), id: std.bytes.load_u64_le(random, 8), target: target.clone(), dir: move dir }
+}
+
+fn taken(target: str) -> slab.Refused {
+    slab.Refused { why: "Choose a new output path. ${std.json.encode(target)} already exists." }
+}
+
+/// A preflight existence check alone can't protect a concurrent writer.
+pub fn Draft.publish(d: Draft) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let data = slab.Remains.open(d.path)?
+    defer slab.Remains.close(move data)
+    let report = data.check()?
+    if !report.perfect() { fail slab.Refused { why: "The new recording failed Slab verification." } }
+    d.place()?
+    report.rows
+}
+
+/// The window backend writes a PNG by path. Let it touch only a private
+/// draft. Check its signature and end marker before exposing the result.
+pub fn Draft.publish_picture(d: Draft) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, slab.Refused } {
+    let fd = std.sys.Fs.open(d.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let n = std.sys.Fs.stat_fd(fd)?.len
+    if n < 45 || std.sys.Fs.read_exact_at(fd, 0, 8)? != [137, 80, 78, 71, 13, 10, 26, 10] ||
+        std.sys.Fs.read_exact_at(fd, n - 12, 12)? != [0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130] {
+        fail slab.Refused { why: "The screenshot did not produce a complete PNG." }
+    }
+    std.os.sync(fd)?
+    d.place()?
+}
+
+fn Draft.place(d: Draft) needs { std.os.Libc } fails { std.os.Errno, slab.Refused } {
+    std.os.link(d.path, d.target) catch { std.os.Errno { code } => {
+        if code == std.os.EEXIST { fail taken(d.target) }
+        fail std.os.Errno { code }
+    } }
+    d.sync_parent()?
+}
+
+/// A plain rename can replace an empty directory between verification and
+/// publication. On Linux, let the filesystem test and place it in one step.
+pub fn Draft.publish_folder(d: Draft) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Refused } {
+    std.os.sync_dir(d.path)?
+    provide { std.mem.Arena } {
+        try {
+            let from = std.ffi.CStr.from_str(d.path)?
+            let to = std.ffi.CStr.from_str(d.target)?
+            let _ = slab.Mem.rename_at(std.os.AT_FDCWD, from, std.os.AT_FDCWD, to, std.os.RENAME_NOREPLACE)?
+        } catch {
+            std.Malformed { .. } => { fail slab.Refused { why: "A folder name can't contain a zero byte." } },
+            std.os.Errno { code } => { if code == std.os.EEXIST { fail taken(d.target) }; fail std.os.Errno { code } },
+        }
+    }
+    d.sync_parent()?
+}
+
+fn Draft.sync_parent(d: Draft) needs { std.os.Libc } fails { slab.Refused } {
+    std.os.sync_dir(slab.folder_of(d.target)) catch { std.os.Errno { code } => {
+        fail slab.Refused { why: "Created ${std.json.encode(d.target)}, but couldn't sync the folder. ${std.os.Errno { code }.message()}." }
+    } }
+}
+
+pub fn Draft.close(move d: Draft) needs { std.sys.Fs, std.sys.Stdio } {
+    std.sys.Fs.remove_tree(d.dir) catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not remove the temporary directory ${std.json.encode(d.dir)}.") },
+    }
+}

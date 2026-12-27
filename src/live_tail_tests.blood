@@ -1,0 +1,262 @@
+namespace slab.tail_tests
+
+const T0: u64 = 1_000_000_000
+
+/// A recording that's written a piece at a time.
+struct Pen { path: str, w: slab.Writer, channel: u32, n: u64 }
+
+fn Pen.new(path: str, id: u64, index_every: u32) -> Pen needs { std.sys.Fs, std.os.Libc } fails { slab.Refused, std.os.Errno } {
+    let w: slab.Writer = slab.Writer.new(id, index_every)
+    let _ = w.record(slab.Recording { app: "rig", name: "run", is_layout: false, notes: [] }, .None)?
+    let p: Pen = Pen { path: path.clone(), w: move w, channel: 0, n: 0 }
+    p.channel = p.lane("/load")?
+    p.ink(p.w.take(), true)?
+    p
+}
+
+fn Pen.lane(mut p: Pen, path: str) -> u32 fails { slab.Refused } {
+    let s: slab.Schema = slab.Schema.new(path)
+    s.clock("time")
+    s.field("v", "V", .F64)
+    p.w.describe(s)?
+}
+
+/// Puts bytes at the end of the file.
+fn Pen.ink(p: Pen, bytes: Vec<u8>, anew: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(p.path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | (if anew { std.os.O_TRUNC } else { 0 }), 0o600)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, bytes)?
+}
+
+/// Puts bytes at the start of the file, over what's there.
+fn write_over(path: str, all: Vec<Vec<u8>>) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    for b in all { std.os.write_all(fd, b)? }
+}
+
+/// The bytes of a block with some rows, counting on from the last ones.
+fn Pen.rows(mut p: Pen, rows: u64) -> Vec<u8> fails { slab.Refused } {
+    let (t, v): (slab.Column, slab.Column) = (slab.Column.new(.I64), slab.Column.new(.F64))
+    for _ in 0..rows { t.push_bits(p.n * 1000); v.push_bits(std.f64.to_bits(p.n.to_f64() * 0.5)); p.n += 1 }
+    let _ = p.w.add(p.channel, [move t, move v])?
+    p.w.take()
+}
+
+fn must(path: str) -> slab.Tail needs { std.sys.Fs, std.os.Libc, slab.Mem, std.test.Asserts } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let t: Option<slab.Tail> = slab.Tail.open(path)?
+    assert t.is_some()
+    match move t { .Some(x) => x, .None => { fail slab.Refused { why: "too short" } } }
+}
+
+/// Takes all there is, and returns the values in it, in the order they came.
+fn drink(mut t: slab.Tail, now: u64) -> Vec<f64> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    let out: Vec<f64> = []
+    loop {
+        match t.next(now)? {
+            .Data { a } => { let s: slab.Slice2 = t.slice(a.block)?; let c: slab.Column = s.column(1)?; for i in 0..c.len() { out.push(slab.plot_value(c.kind, c.bits(i))) } },
+            .Other => {},
+            .Wait | .Over => { return out },
+        }
+    }
+}
+
+fn counting(v: Vec<f64>, from: u64) -> bool { for i in 0..v.len() { if v[i] != (from + i).to_f64() * 0.5 { return false } }; true }
+
+test "tail: takes each row once, as soon as its block is whole, and not before" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-tail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("a.slab")?
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let early: bool = match slab.Tail.open(path)? { .Some(x) => { slab.Tail.close(move x); true }, .None => false }
+        assert !early
+        let p: Pen = Pen.new(path, 7, 64)?
+        let t: slab.Tail = must(path)?
+        defer t.close()
+        assert drink(mut t, 0)?.len() == 0
+        for turn in 0u64..12 {
+            let b: Vec<u8> = p.rows(100)?
+            // Cut in the header, in the directory, and one byte before the end.
+            let cut: u64 = [17u64, 60, b.len() - 1][turn % 3]
+            p.ink(b.slice(0, cut), false)?
+            assert drink(mut t, turn * 10 * T0)?.is_empty()
+            // However long the rest takes, a block that's on its way isn't damage.
+            assert drink(mut t, turn * 10 * T0 + 5 * T0)?.is_empty() && t.pending() == cut
+            p.ink(b.slice(cut, b.len()), false)?
+            let got: Vec<f64> = drink(mut t, turn * 10 * T0 + 6 * T0)?
+            assert got.len() == 100 && counting(got, turn * 100)
+            assert t.lost == 0 && t.lost_blocks == 0 && t.pending() == 0 && !t.over
+        }
+        p.w.close()?
+        p.ink(p.w.take(), false)?
+        assert drink(mut t, 200 * T0)?.is_empty() && t.over && t.lost == 0
+    }
+}
+
+test "tail: a recording that's there already is opened from its index, and goes on without a gap" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-tail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("a.slab")?
+        let p: Pen = Pen.new(path, 8, 4)?
+        for _ in 0u64..23 { p.ink(p.rows(50)?, false)? }
+        // It's opened while a block is half written.
+        let half: Vec<u8> = p.rows(50)?
+        p.ink(half.slice(0, 90), false)?
+        let t: slab.Tail = must(path)?
+        defer t.close()
+        assert t.o.blocks.len() == 23 && t.lost == 0 && t.lost_blocks == 0 && t.pending() == 90
+        assert t.earlier(22).on[0] == .Some(slab.Reach2 { from: 22 * 50 * 1000, to: (23 * 50 - 1) * 1000 })
+        let old: slab.Slice2 = t.slice(t.o.blocks[3])?
+        assert old.column(0)?.bits(0) == 150_000
+        t.let_go()
+        p.ink(half.slice(90, half.len()), false)?
+        for _ in 0u64..9 { p.ink(p.rows(50)?, false)? }
+        let got: Vec<f64> = drink(mut t, 1)?
+        assert got.len() == 500 && counting(got, 1150) && t.lost == 0 && t.lost_blocks == 0
+    }
+}
+
+test "tail: damage is given a moment, then skipped and counted" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-tail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("a.slab")?
+        let p: Pen = Pen.new(path, 9, 64)?
+        p.ink(p.rows(10)?, false)?
+        let t: slab.Tail = must(path)?
+        defer t.close()
+        t.let_go()
+        let bad: Vec<u8> = p.rows(10)?
+        let n: u64 = bad.len()
+        for i in 0..30 { bad[45 + i] = 255 }
+        p.ink(bad, false)?
+        p.ink(p.rows(10)?, false)?
+        assert drink(mut t, T0)?.is_empty() && t.lost == 0
+        assert drink(mut t, T0 + slab.TAIL_GRACE - 1)?.is_empty() && t.lost == 0
+        let got: Vec<f64> = drink(mut t, T0 + slab.TAIL_GRACE)?
+        assert got.len() == 10 && counting(got, 20) && t.lost == n && t.lost_blocks == 1
+        // Bytes that only came late aren't damage: zeros first, then what belongs there.
+        let late: Vec<u8> = p.rows(10)?
+        let at: u64 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len
+        p.ink(Vec.zeroed_u8(late.len()), false)?
+        assert drink(mut t, 5 * T0)?.is_empty()
+        let all: Vec<u8> = std.sys.Fs.read(path)?.slice(0, at)
+        write_over(path, [move all, move late])?
+        assert counting(drink(mut t, 5 * T0 + 1000)?, 30) && t.lost == n
+    }
+}
+
+test "tail: a channel that turns up later, and rows on it" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-tail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("a.slab")?
+        let p: Pen = Pen.new(path, 10, 3)?
+        let t: slab.Tail = must(path)?
+        defer t.close()
+        p.ink(p.rows(5)?, false)?
+        assert drink(mut t, 0)?.len() == 5 && t.o.schemas.len() == 1
+        p.channel = p.lane("/later")?
+        p.ink(p.rows(5)?, false)?
+        assert counting(drink(mut t, 0)?, 5) && t.o.schemas.len() == 2 && t.o.schemas[1].path == "/later"
+        // Naming the recording again replaces what was said about it.
+        let _ = p.w.record(slab.Recording { app: "rig", name: "run", is_layout: false, notes: [("a", "b")] }, .Some(0))?
+        p.ink(p.w.take(), false)?
+        assert drink(mut t, 0)?.is_empty() && t.o.recordings.len() == 1 && t.o.recordings[0].notes.len() == 1
+    }
+}
+
+test "tail: knows when the path is gone, names another file, or got shorter, and when nobody writes" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-tail")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, other): (str, str) = (d.join("a.slab")?, d.join("b.slab")?)
+        slab.ignore_lease_signals()
+        let p: Pen = Pen.new(path, 11, 3)?
+        p.ink(p.rows(5)?, false)?
+        let t: slab.Tail = must(path)?
+        defer t.close()
+        assert t.place() == .Same
+        let pen: std.os.Fd = std.os.open(path, std.os.O_WRONLY, 0)?
+        assert !t.surely_unwritten()
+        std.os.close_quiet(move pen)
+        assert t.surely_unwritten()
+        std.sys.Fs.rename(path, other)?
+        assert t.place() == .Gone
+        // What was open can still be read.
+        assert t.slice(t.o.blocks[0])?.column(1)?.len() == 5
+        let q: Pen = Pen.new(path, 12, 3)?
+        assert t.place() == .Replaced
+        std.sys.Fs.rename(other, path)?
+        assert t.place() == .Same
+        let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY | std.os.O_TRUNC, 0)?
+        std.os.close_quiet(move fd)
+        assert t.place() == .Shorter
+        assert q.n == 0
+    }
+}
+
+/// Puts in block `i` with ten rows, and says where it is if it can't be read: the directory of one, the header of another, and
+/// one that comes later.
+fn Pen.spill(mut p: Pen, i: u64, mut holes: Vec<slab.Hole>) needs { std.sys.Fs, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    let at: u64 = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.path))?.len
+    let b: Vec<u8> = p.rows(10)?
+    if i == 3 || i == 14 { b[60] = b[60] ^ 0xFF }
+    if i == 7 { b[3] = b[3] ^ 0xFF }
+    if i == 3 || i == 7 || i == 14 { holes.push(slab.Hole { from: at, to: at + b.len() }) }
+    p.ink(b, false)?
+}
+
+test "tail: where something can't be read is known, whether it was there before or comes later" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        for index_every in [4u32, 1000] {
+            let d = std.r#test.TempDir.with_prefix("slab-tail")?
+            defer std.r#test.TempDir.close_quiet(move d)
+            let path: str = d.join("a.slab")?
+            let p: Pen = Pen.new(path, 13, index_every)?
+            let holes: Vec<slab.Hole> = []
+            for i in 0u64..11 { p.spill(i, mut holes)? }
+            let t: slab.Tail = must(path)?
+            defer t.close()
+            // An index still knows the blocks and their times, so those turn out to be damaged when they're read.
+            let bad: Vec<slab.Hole> = []
+            for k in t.o.blocks { let got: Option<slab.Slice2> = (try t.slice(k)).ok(); if got.is_none() { bad.push(slab.Hole { from: k.at, to: k.end() }) } }
+            assert (if index_every == 4 { bad } else { t.holes }) == holes
+            assert (if index_every == 4 { t.holes } else { bad }).is_empty()
+            for i in 11u64..20 { p.spill(i, mut holes)? }
+            for k in 0u64..3 { let _ = drink(mut t, k * T0)? }
+            let last: slab.Hole = t.holes[t.holes.len() - 1]
+            assert t.holes.len() == (if index_every == 4 { 1 } else { 3 })
+            assert last.from <= holes[2].from && last.to >= holes[2].to
+        }
+    }
+}
+
+test "tail: a file that's written over in place is noticed, also if it was never seen to be short" {
+    provide { std.sys.Host, std.os.Libc, slab.Mem } {
+        for seen in [true, false] {
+            let d = std.r#test.TempDir.with_prefix("slab-tail")?
+            defer std.r#test.TempDir.close_quiet(move d)
+            let (path, other): (str, str) = (d.join("a.slab")?, d.join("b.slab")?)
+            let p: Pen = Pen.new(path, 14, 64)?
+            p.ink(p.rows(50)?, false)?
+            let t: slab.Tail = must(path)?
+            defer t.close()
+            let q: Pen = Pen.new(other, 15, 64)?
+            for _ in 0u64..20 { q.ink(q.rows(50)?, false)? }
+            let all: Vec<u8> = std.sys.Fs.read(other)?
+            q.path = path.clone()
+            if seen { q.ink(all.slice(0, 40), true)?; assert t.place() == .Shorter }
+            q.ink(all, true)?
+            // It never counts as damage of the old one.
+            for k in 0u64..4 { assert drink(mut t, k * T0)?.is_empty() }
+            assert t.place() == .Rewritten && t.lost == 0 && t.holes.is_empty()
+            // The file is the same one, and only its ID tells them apart.
+            assert slab.recording_at(path) == (t.is, .Some(15u64)) && slab.recording_at(other).0 != t.is
+            q.ink(all.slice(0, 20), true)?
+            assert slab.recording_at(path) == (t.is, .None) && slab.recording_at(d.join("none")?) == (.None, .None)
+        }
+    }
+}

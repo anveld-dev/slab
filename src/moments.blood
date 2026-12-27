@@ -1,0 +1,111 @@
+/// Times as people write them, for the tools.
+///
+/// A clock counts nanoseconds since 1970, nanoseconds since something of its own, or steps of any kind. What
+/// a time can look like depends on which.
+namespace slab
+
+/// How long `text` is in nanoseconds, such as `12.5s`, `250ms` or `1m30s`. Nothing if it isn't a length of
+/// time, or is over 146 years.
+pub fn length_of(text: str) -> Option<i64> {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    let most: u64 = 4_611_686_018_427_387_904
+    let (total, at, last) = (0u64, 0u64, most)
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { at = 1 }
+    if at == b.len() { return .None }
+    while at < b.len() {
+        let from: u64 = at
+        while at < b.len() && (b[at] == '.' || (b[at] >= '0' && b[at] <= '9')) { at += 1 }
+        let to: u64 = at
+        while at < b.len() && b[at] != '.' && (b[at] < '0' || b[at] > '9') { at += 1 }
+        let unit: str = std.text.from_utf8_slice(b[to..at]) catch { _ => return .None }
+        let ns: u64 = match unit { "ns" => 1, "us" | "µs" => 1000, "ms" => 1_000_000, "s" | "sec" => 1_000_000_000, "m" | "min" => 60_000_000_000, "h" => 3_600_000_000_000, _ => return .None }
+        // From big to small, so `30s1m` is a mistake.
+        if ns >= last { return .None }
+        last = ns
+        let (part, dot, digits): (u64, bool, u64) = (0, false, 0)
+        for i in from..to {
+            if b[i] == '.' { if dot { return .None }; dot = true; continue }
+            let d: u64 = (b[i] - '0').to_u64()
+            digits += 1
+            if dot { ns /= 10; part += d * ns } else { if part > most / 10 { return .None }; part = part * 10 + d }
+            // The whole part is counted in units until the dot.
+            if !dot && (i + 1 == to || b[i + 1] == '.') { if part > most / ns { return .None }; part *= ns }
+        }
+        if digits == 0 || part > most - total { return .None }
+        total += part
+    }
+    .Some(if b[0] == '-' { -total.to_i64() } else { total.to_i64() })
+}
+
+pub fn digits_of(s: str) -> Option<i64> { let x: Option<i64> = try std.num.parse_i64(s); x }
+
+/// The moment `text` names on a clock that counts `unit`. `first` is when the recording starts on it.
+///
+/// A whole number is what the clock itself says. A length of time counts from the clock's zero, or from the
+/// start on one that counts from 1970. With a `+` it's always from the start.
+pub fn read_time(text: str, unit: str, first: i64) -> i64 fails { Refused } {
+    let t: str = std.text.trim(text)
+    if digits_of(t) is .Some(x) { if !t.starts_with("+") { return x } }
+    if t.starts_with("+") && unit == COUNT { if digits_of(t[1..t.len()]) is .Some(x) { return later(first, x, text)? } }
+    if length_of(t) is .Some(x) {
+        if unit == COUNT { fail Refused { why: "`$text` is a length of time, but this clock only counts. Give a whole number." } }
+        return if unit == UNIX || t.starts_with("+") { later(first, x, text)? } else { x }
+    }
+    if (try std.num.parse_f64(t)) is .Ok(_) { fail Refused { why: "`$text` needs a unit, such as `${t}s`. Without one it has to be a whole number." } }
+    if date_of(t, first) is .Some(x) {
+        if unit != UNIX { fail Refused { why: "`$text` is a date or a time of day, but this clock doesn't know what day it is. Give a time like `12.5s`." } }
+        return x
+    }
+    fail Refused { why: "`$text` isn't a time. ${forms(unit)}" }
+}
+
+/// What a time can look like on a clock.
+pub fn forms(unit: str) -> str {
+    if unit == COUNT { "This clock only counts, so give a whole number." }
+    else if unit == UNIX { "Times can be like `12.5s` or `1m30s` from the start, `2025-09-02 20:27:14.5` or `20:27:14` in UTC, or nanoseconds since 1970." }
+    else { "Times can be like `12.5s` or `1m30s`, `+12.5s` from the start, or a whole number of nanoseconds." }
+}
+
+fn later(first: i64, x: i64, text: str) -> i64 fails { Refused } {
+    if x > 0 && first > std.i64.MAX - x || x < 0 && first < std.i64.MIN - x { fail Refused { why: "`$text` is out of range." } }
+    first + x
+}
+
+/// A date, a date and time, or a time of day. That's on the day the recording starts, or on the next if it
+/// was later than that when it started. Without a zone it's UTC.
+fn date_of(t: str, first: i64) -> Option<i64> {
+    let s: str = std.text.replace(t, " ", "T")
+    let dated: bool = t.len() > 4 && t.byte(4) == '-'
+    if !s.contains("T") && !s.contains("t") { s = if s.contains(":") { "1970-01-01T$s" } else { "${s}T00:00" } }
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = b.len()
+    if n < 16 { return .None }
+    // Where the zone starts, if there is one.
+    let z: u64 = 11
+    while z < n && b[z] != 'Z' && b[z] != 'z' && b[z] != '+' && b[z] != '-' { z += 1 }
+    let zone: str = if z == n { "Z" } else { s[z..n].clone() }
+    let clock: str = s[11..z].clone()
+    if clock.len() == 5 { clock.push(":00") }
+    let .Ok(x) = try std.time.parse_rfc3339("${s[0..11]}$clock$zone") else { return .None }
+    if dated { return .Some(x.ns) }
+    let day: i64 = 86_400_000_000_000
+    let at: i64 = first - (first % day + day) % day + x.ns
+    .Some(if at < first { at + day } else { at })
+}
+
+/// A time the way `read_time` would take it.
+pub fn show_time(t: i64, unit: str) -> str {
+    if unit == UNIX { return std.time.format_rfc3339(std.time.Timestamp { ns: t }) }
+    if unit == COUNT { return "$t" }
+    show_length(t)
+}
+
+/// A length of time in seconds, to the nanosecond.
+pub fn show_length(ns: i64) -> str {
+    let n: u64 = if ns < 0 { (-(ns + 1)).to_u64() + 1 } else { ns.to_u64() }
+    let s: str = "${if ns < 0 { "-" } else { "" }}${n / 1_000_000_000}"
+    let rest: u64 = n % 1_000_000_000
+    if rest > 0 { let d: str = ""; std.text.push_u64_pad_start(mut d, rest, 9, std.text.Char('0')); while d.ends_with("0") { d = d[0..d.len() - 1].clone() }; s.push("."); s.push(d) }
+    s.push("s")
+    s
+}

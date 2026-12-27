@@ -1,0 +1,635 @@
+/// Leaving out what's in more than one file, when files are joined or go in one MCAP.
+///
+/// The pieces of a recording share rows: what was already true when a piece starts, whatever two cuts both cover, and
+/// everything that isn't on the clock that was cut. Each has to stay exactly as often as it was recorded. Two rows can be
+/// the same to the byte and both be real, so looking the same is never enough. There has to be a reason too, see
+/// `once_kin.blood`.
+///
+/// Even then rows are matched one for one, by everything in them. All rows that are the same have the same times, so a cut
+/// takes all of them or none. The file with the most of them therefore has them all, and the others have nothing to add.
+///
+/// Which copy stays matters too, because at one moment the last row counts. See `once_order.blood`.
+namespace slab
+
+/// A note on channels: the ID of the file that their rows were in before anything was cut. Two files can have the same ID,
+/// so this is a reason to compare rows, and never says by itself that they're the same.
+pub const FROM: str = "slab:from"
+
+/// Nothing if it isn't exactly how we write it.
+fn Schema.origin(s: Schema) -> Option<u64> {
+    let .Some(x) = s.note(FROM) else { return .None }
+    let n: u64 = std.num.parse_u64(x) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    if "$n" == x { .Some(n) } else { .None }
+}
+
+/// The same, or else the file that made up its row IDs, which had all of its rows too.
+fn Schema.began(s: Schema) -> Option<u64> {
+    if s.origin() is .Some(n) { return .Some(n) }
+    let .Some(x) = s.note(NUMBERED) else { return .None }
+    if s.ids { try std.num.parse_u64(x) } else { .None }
+}
+
+fn Schema.forget_origin(mut s: Schema) { s.notes.retain { n => n.0 != FROM } }
+
+/// The channel as it is in its file, whatever is left out of the copy.
+fn Lane.source(l: Lane, parts: view Vec<Part>) -> view Schema from { parts } { parts[l.part].o.schemas[l.channel] }
+
+/// The file a channel's rows were first in. Marked rows are from another one, and older files don't say which.
+fn Lane.origin(l: Lane, parts: Vec<Part>) -> Option<u64> {
+    let s: view Schema = l.source(parts)
+    if s.began() is .Some(n) { return .Some(n) }
+    if s.note(BEFORE).is_some() { .None } else { .Some(parts[l.part].o.id) }
+}
+
+/// Whether the copy leaves out one of its clocks. Rows that weren't the same can then start to look it.
+fn Lane.loses_clock(l: Lane, parts: Vec<Part>) -> bool { l.to.clocks < l.source(parts).clocks }
+
+/// Adds that to channels that are about to be copied, and cut on `clock` if there is one.
+///
+/// Without one of their clocks, rows that weren't the same can start to look it. That's only safe if no cut went by that
+/// clock, so channels that lose one and were cut before, or are cut on it now, start over as rows of the new file. So do
+/// whole channels of separate recordings that are only joined, because otherwise they'd have to stay separate channels.
+///
+/// Without any clock left nothing says that a channel started over, so then it gets a number of its own.
+fn with_origins(parts: Vec<Part>, lanes: Vec<Lane>, clock: str, makes: Vec<Make>) -> Vec<Lane> {
+    let out: Vec<Lane> = [l.clone() for l in lanes]
+    let kinds: Vec<u64> = numbered([l.to.bare_bytes(true) for l in lanes])
+    let new: Vec<(u64, u64)> = []
+    // For every kind, the one file they're from, or nothing if there are several.
+    let sole: Map<u64, Option<u64>> = Map.new()
+    let told: Set<u64> = Set.new()
+    for i in 0..out.len() {
+        let o: view Opened = parts[out[i].part].o
+        let s: view Schema = o.schemas[out[i].channel]
+        if s.role != READINGS || s.clocks == 0 || o.recordings[s.recording.to_u64()].is_layout { continue }
+        let said: Option<u64> = out[i].to.origin()
+        let fewer: bool = out[i].to.clocks < s.clocks
+        // Without a clock the last one written counts. Pieces of a file may have been joined in any order.
+        if fewer && out[i].to.clocks == 0 {
+            let doubt: Vec<str> = if parts.len() > 1 || said.is_some() || s.doubted("") { [""] } else { [] }
+            out[i].to.note_doubt(doubt)
+        }
+        if fewer && out[i].to.clocks == 0 && (said.is_some() || !s.ids) {
+            out[i].to.forget_origin()
+            // Repeats from before a cut stay repeats of anything.
+            if s.note(BEFORE).is_none() { out[i].to.notes.push((FROM, "${stilled(parts, clock, makes)}")) }
+            continue
+        }
+        if said.is_some() && fewer { out[i].to.forget_origin(); continue }
+        if s.ids { continue }
+        let .Some(from) = out[i].origin(parts) else { continue }
+        if fewer && clock != "" && out[i].to.find_clock(clock).is_none() { continue }
+        if said.is_some() { let _ = told.insert(kinds[i]) } else { new.push((i, from)) }
+        sole.insert(kinds[i], if sole.lookup(kinds[i]) is .Some(x) { if x == .Some(from) { x } else { .None } } else { .Some(from) })
+    }
+    for (i, from) in new {
+        if clock == "" && !told.contains(kinds[i]) && (sole.lookup(kinds[i]) ?? .None).is_none() { continue }
+        out[i].to.forget_origin()
+        out[i].to.notes.push((FROM, "$from"))
+    }
+    out
+}
+
+/// A number for what's left of some files once their rows have no clock. Doing the same to the same files again gives the
+/// same one.
+fn stilled(parts: Vec<Part>, clock: str, makes: Vec<Make>) -> u64 {
+    let ids: Vec<u64> = [p.o.id for p in parts]
+    ids.sort()
+    let b: Vec<u8> = std.bytes.of_str("$clock ")
+    for x in ids { b.push_u64_le(x) }
+    for m in makes { for x in m.spans { b.push_u64_le(x.0.to_u64()); b.push_u64_le(x.1.to_u64()) } }
+    sum(b)
+}
+
+/// About how many rows are compared at once. Each takes some 50 bytes while it is. If more rows of one channel than this
+/// have times that overlap from block to block, they're still all compared together.
+priv const ROWS_AT_ONCE: u64 = 4_194_304
+
+/// The blocks of one kind of channel in one file, with or without the mark. `loose` rows are repeats of something, without
+/// saying what. Those that are only there `maybe` make way for the others. `old` ones have no mark or note, and could be
+/// from an older version. `first` and `last` are on the first clock.
+@derive(Copy)
+struct Strand { lane: u64, part: u64, group: u64, marked: bool, loose: bool, maybe: bool, old: bool, first: i64, last: i64 }
+
+/// Rows that may have to be compared: number `take` of all. `rows` has a number for each marked row, from everything in it.
+struct Look { take: u64, strand: u64, first: i64, last: i64, rows: Vec<u64>, times: Vec<i64> }
+
+struct Family { strands: Vec<Strand>, looks: Vec<Look>, marks: Vec<u64> }
+
+/// Unmarked blocks of one group in a family that have times in common. If they're from one file they're `alone`, and then
+/// only the rows matter that have the time of a marked one.
+struct Chunk { family: u64, group: u64, looks: Vec<u64>, alone: bool, rows: u64 }
+
+/// What became of a chunk: which rows of each look stay, if that's not all of them, and how often marked rows are there.
+struct Sorted { left: Vec<Option<Vec<(u64, u64)>>>, seen: Vec<(u64, u64, u64)> }
+
+/// Counts rows for loose ones, which can be repeats of any, and for marked ones, which can be of what an older version cut.
+priv const ANYONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const OLDER: u64 = 0xFFFF_FFFF_FFFF_FFFE
+
+/// Leaves out what's in more than one of the files. Of rows that are the same, unmarked ones stay rather than marked ones,
+/// and then those of the file that has the most. With `copies`, a file that was never cut can be given twice. Otherwise it
+/// was meant to be. If the order of some rows can't be known any more, that's noted on `lanes`. `clock` is the one they're
+/// cut on, if they are.
+fn once_each(parts: Vec<Part>, mut lanes: Vec<Lane>, kits: Kits, move all: Vec<Take>, clock: str, copies: bool) -> Vec<Take> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    if parts.len() < 2 { return all }
+    let kin: Kin = Kin.of(parts, lanes, all, copies)?
+    let left: Vec<Option<Vec<(u64, u64)>>> = Vec.filled(all.len(), Option<Vec<(u64, u64)>>.None)
+    let some: Vec<Family> = families(parts, lanes, kin, all)
+    if !some.is_empty() { match_rows(parts, lanes, kits, kin, all, mut some, mut left)? }
+    settle_order(parts, mut lanes, kits, kin, all, mut left)?
+    let out: Vec<Take> = []
+    let i: u64 = 0
+    for t in move all {
+        if left[i] is .Some(runs) { if !runs.is_empty() { t.runs = runs.clone(); out.push(move t) } } else { out.push(move t) }
+        i += 1
+    }
+    if clock == "" { out } else { doubt_carried(parts, lanes, kits, kin, clock, move out)? }
+}
+
+fn Take.runs_in(t: Take, parts: Vec<Part>) -> Vec<(u64, u64)> { if t.runs.is_empty() { [(0, parts[t.part].o.blocks[t.block].rows.to_u64())] } else { t.runs.clone() } }
+fn Take.size(t: Take, parts: Vec<Part>) -> u64 { let n: u64 = 0; for r in t.runs_in(parts) { n += r.1 - r.0 }; n }
+
+/// How many rows there are together.
+fn rows_of_all(all: Vec<Take>, parts: Vec<Part>) -> u64 { let n: u64 = 0; for t in all { n += t.size(parts) }; n }
+
+/// Channels of one kind in several files, where some rows could be in more than one, going by the index.
+fn families(parts: Vec<Part>, lanes: Vec<Lane>, kin: Kin, all: Vec<Take>) -> Vec<Family> {
+    let out: Vec<Family> = []
+    let known: Map<(u64, u64), u64> = Map.new()
+    let by: Vec<Vec<u64>> = []
+    for i in 0..all.len() {
+        let key: (u64, u64) = (all[i].file, kin.kinds[all[i].lane])
+        let n: u64 = known.lookup(key) ?? by.len()
+        if n == by.len() { known.insert(key, n); by.push([]) }
+        by[n].push(i)
+    }
+    for mine in by {
+        let first: u64 = kin.holders[all[mine[0]].part]
+        if !mine.any({ i => kin.holders[all[i].part] != first }) { continue }
+        let f: Family = Family { strands: [], looks: [], marks: [] }
+        let at: Map<(u64, bool, bool), u64> = Map.new()
+        for i in mine {
+            let (t, l): (view Take, view Lane) = (all[i], lanes[all[i].lane])
+            let s: view Schema = l.source(parts)
+            let marked: bool = t.before || s.note(BEFORE).is_some()
+            let maybe: bool = t.maybe || s.note(MAYBE).is_some()
+            let n: u64 = at.lookup((t.lane, marked, maybe)) ?? f.strands.len()
+            if n == f.strands.len() {
+                at.insert((t.lane, marked, maybe), n)
+                f.strands.push(Strand { lane: t.lane, part: l.part, group: kin.groups[t.lane], marked, loose: marked && l.origin(parts).is_none(), maybe, old: !marked && kin.old[t.lane], first: std.i64.MAX, last: std.i64.MIN })
+            }
+            let (from, to): (i64, i64) = parts[t.part].o.time_of(parts[t.part].o.blocks[t.block])
+            f.strands[n].first = std.num.min(f.strands[n].first, from)
+            f.strands[n].last = std.num.max(f.strands[n].last, to)
+            f.looks.push(Look { take: i, strand: n, first: from, last: to, rows: [], times: [] })
+        }
+        f.only_shared(kin)
+        for i in 0..f.looks.len() { if f.strands[f.looks[i].strand].marked { f.marks.push(i) } }
+        if !f.looks.is_empty() { out.push(move f) }
+    }
+    out
+}
+
+/// The first and last time in a block, on its first clock. All of time if it hasn't got one.
+fn Opened.time_of(o: Opened, k: Block) -> (i64, i64) { if k.still { (std.i64.MIN, std.i64.MAX) } else { (k.first_time, k.last_time) } }
+
+/// Strands in the order they start, to find out whether another file has something from some time. `best` is the latest
+/// end up to there and whose it is, and `next` the latest of any other file.
+struct Ends { firsts: Vec<i64>, best: Vec<(i64, u64)>, next: Vec<(i64, u64)> }
+
+fn Ends.of(f: Family, kin: Kin, which: Vec<u64>) -> Ends {
+    let order: Vec<u64> = which.clone()
+    order.sort_by { a, b => f.strands[a].first.cmp(f.strands[b].first) }
+    let out: Ends = Ends { firsts: [], best: [], next: [] }
+    let (a, b): ((i64, u64), (i64, u64)) = ((std.i64.MIN, ANYONE), (std.i64.MIN, ANYONE))
+    for i in order {
+        let (last, who): (i64, u64) = (f.strands[i].last, kin.holders[f.strands[i].part])
+        if a.1 == ANYONE || who == a.1 { a = (if a.1 == ANYONE { last } else { std.num.max(a.0, last) }, who) }
+        else if last > a.0 { b = a; a = (last, who) }
+        else if b.1 == ANYONE || last > b.0 { b = (last, who) }
+        out.firsts.push(f.strands[i].first); out.best.push(a); out.next.push(b)
+    }
+    out
+}
+
+/// Whether a file other than `who` has something between `from` and `to`.
+fn Ends.has(s: Ends, who: u64, from: i64, to: i64) -> bool {
+    let (lo, hi) = (0u64, s.firsts.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if s.firsts[mid] <= to { lo = mid + 1 } else { hi = mid } }
+    if lo == 0 { return false }
+    let x: (i64, u64) = if s.best[lo - 1].1 == who { s.next[lo - 1] } else { s.best[lo - 1] }
+    x.1 != ANYONE && x.0 >= from
+}
+
+/// Forgets what's from a time that no other file has anything of that it could share.
+fn Family.only_shared(mut f: Family, kin: Kin) {
+    let (every, loose, said, old): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    let groups: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..f.strands.len() {
+        let s: view Strand = f.strands[i]
+        every.push(i)
+        if s.loose { loose.push(i) } else if s.marked { said.push(i) } else if s.old { old.push(i) }
+        if s.group != ALONE && !s.loose { let mine: Vec<u64> = groups.remove(s.group) ?? []; mine.push(i); groups.insert(s.group, move mine) }
+    }
+    let (any, loose, said, old): (Ends, Ends, Ends, Ends) = (Ends.of(f, kin, every), Ends.of(f, kin, loose), Ends.of(f, kin, said), Ends.of(f, kin, old))
+    let shelves: Map<u64, Ends> = Map.new()
+    for e in groups.entries() { shelves.insert(e.0, Ends.of(f, kin, e.1)) }
+    let all: Vec<Look> = std.mem.take(mut f.looks)
+    for l in move all {
+        let s: view Strand = f.strands[l.strand]
+        let who: u64 = kin.holders[s.part]
+        let mine: bool = if shelves.get_view(s.group) is .Some(x) { x.has(who, l.first, l.last) } else { false }
+        if mine || loose.has(who, l.first, l.last) || (s.loose && any.has(who, l.first, l.last)) || (s.marked && old.has(who, l.first, l.last)) || (s.old && said.has(who, l.first, l.last)) { f.looks.push(move l) }
+    }
+}
+
+/// Compares the rows of every family, and puts what's left of the takes in `left`.
+fn match_rows(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, mut some: Vec<Family>, mut left: Vec<Option<Vec<(u64, u64)>>>) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    // Marked rows first. There are only a few, and their times say which other blocks matter.
+    let jobs: Vec<(u64, u64)> = []
+    for f in 0..some.len() { for i in some[f].marks { jobs.push((f, i)) } }
+    let n: u64 = 0
+    for x in move look_at(parts, lanes, kits, kin, all, some, [(x.0, x.1, 0) for x in jobs], [[]])? {
+        let (rows, times) = move x
+        some[jobs[n].0].looks[jobs[n].1].rows = move rows
+        some[jobs[n].0].looks[jobs[n].1].times = move times
+        n += 1
+    }
+    let marks: Vec<Marked> = [Marked.of(f) for f in some]
+    let seen: Vec<Map<(u64, u64), u64>> = [Map.new() for _ in some]
+    let todo: Vec<Chunk> = settle_blocks(parts, kin, all, some, marks, mut left)?
+    let from: u64 = 0
+    while from < todo.len() {
+        let (to, rows): (u64, u64) = (from, 0)
+        while to < todo.len() && (to == from || rows + todo[to].rows <= ROWS_AT_ONCE) { rows += todo[to].rows; to += 1 }
+        let (now, looks, starts): (Vec<Chunk>, Vec<(u64, u64)>, Vec<u64>) = (todo.slice(from, to), [], [])
+        for c in 0..now.len() { starts.push(looks.len()); for i in now[c].looks { looks.push((c, i)) } }
+        let near: Vec<Vec<Vec<i64>>> = [if c.alone { marks[c.family].near(c.group) } else { [] } for c in now]
+        let read: Vec<Vec<u64>> = [x.0.clone() for x in look_at(parts, lanes, kits, kin, all, some, [(now[x.0].family, x.1, x.0) for x in looks], near)?]
+        let order: Vec<u64> = [c for c in 0..now.len()]
+        let done: Vec<Sorted> = std.tasks.par_map_dynamic(order, 1) { c => some[now[c].family].compare(parts, kin, all, marks[now[c].family], now[c], read, starts[c]) }
+        let c: u64 = 0
+        for x in move done {
+            let Sorted { left: mine, seen: again } = move x
+            let k: u64 = 0
+            for y in move mine { if y.is_some() { left[some[now[c].family].looks[now[c].looks[k]].take] = move y }; k += 1 }
+            for y in again { let was: u64 = seen[now[c].family].lookup((y.0, y.1)) ?? 0; if y.2 > was { seen[now[c].family].insert((y.0, y.1), y.2) } }
+            c += 1
+        }
+        from = to
+    }
+    for i in 0..some.len() { some[i].compare_marks(parts, kin, all, seen[i], mut left) }
+}
+
+/// The marked rows of a family: all there are, and in order of time for each group. Those under `ANYONE` are loose, and
+/// `OLDER` has the ones that say which file they're from.
+struct Marked { rows: Set<u64>, times: Map<u64, Vec<i64>> }
+
+fn Marked.of(f: Family) -> Marked {
+    let out: Marked = Marked { rows: Set.new(), times: Map.new() }
+    for i in f.marks {
+        let s: view Strand = f.strands[f.looks[i].strand]
+        for r in f.looks[i].rows { let _ = out.rows.insert(r) }
+        let keys: Vec<u64> = if s.loose { [ANYONE] } else { [s.group, OLDER] }
+        for key in keys {
+            let mine: Vec<i64> = out.times.remove(key) ?? []
+            for t in f.looks[i].times { mine.push(t) }
+            out.times.insert(key, move mine)
+        }
+    }
+    let sorted: Map<u64, Vec<i64>> = Map.new()
+    for e in out.times.entries() {
+        let mine: Vec<i64> = e.1.clone()
+        mine.sort()
+        let once: Vec<i64> = []
+        for t in mine { if once.is_empty() || once[once.len() - 1] != t { once.push(t) } }
+        sorted.insert(e.0, move once)
+    }
+    out.times = move sorted
+    out
+}
+
+/// The times that matter to unmarked rows of a group. Which of them aren't its own only shows once rows are compared.
+fn Marked.near(m: Marked, group: u64) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []
+    for key in [group, ANYONE, OLDER] { if m.times.lookup(key) is .Some(x) { out.push(move x) } }
+    out
+}
+
+fn any_time(some: Vec<Vec<i64>>, from: i64, to: i64) -> bool {
+    for x in some {
+        let i: u64 = first_from(x, from)
+        if i < x.len() && x[i] <= to { return true }
+    }
+    false
+}
+
+/// The first of some sorted times that isn't before `t`.
+fn first_from(x: Vec<i64>, t: i64) -> u64 {
+    let (lo, hi) = (0u64, x.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if x[mid] < t { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Settles what it can by whole blocks, which is most of what pieces share and needs no unpacking. Gives what has to be
+/// read after all.
+fn settle_blocks(parts: Vec<Part>, kin: Kin, all: Vec<Take>, some: Vec<Family>, marks: Vec<Marked>, mut left: Vec<Option<Vec<(u64, u64)>>>) -> Vec<Chunk> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let todo: Vec<Chunk> = []
+    let twins: Vec<(u64, u64, Vec<u64>)> = []
+    for f in 0..some.len() {
+        for g in some[f].touching(kin) {
+            let group: u64 = some[f].strands[some[f].looks[g[0]].strand].group
+            if some[f].could_match(parts, kin, all, g) { twins.push((f, group, g.clone())) } else { todo.push(some[f].chunk(parts, all, f, group, g, false)) }
+        }
+    }
+    let heads: Vec<(u64, u64)> = []
+    for t in twins { for i in t.2 { heads.push((t.0, i)) } }
+    let sums: Vec<u64> = sums_of(parts, [(all[some[x.0].looks[x.1].take].part, all[some[x.0].looks[x.1].take].block) for x in heads])?
+    let at: u64 = 0
+    for (f, group, g) in twins {
+        let mine: Vec<u64> = sums.slice(at, at + g.len())
+        at += g.len()
+        if !some[f].settle(kin, all, g, mine, mut left) { todo.push(some[f].chunk(parts, all, f, group, g, false)) }
+    }
+    // Whatever else has the time of a marked row.
+    let had: Set<(u64, u64)> = Set.new()
+    for c in todo { for i in c.looks { let _ = had.insert((c.family, i)) } }
+    for f in 0..some.len() {
+        if some[f].marks.is_empty() { continue }
+        let by: Map<u64, Vec<u64>> = Map.new()
+        let near: Map<u64, Vec<Vec<i64>>> = Map.new()
+        for i in 0..some[f].looks.len() {
+            let l: view Look = some[f].looks[i]
+            let s: view Strand = some[f].strands[l.strand]
+            if s.marked || left[l.take].is_some() || had.contains((f, i)) { continue }
+            if !near.contains(s.group) { near.insert(s.group, marks[f].near(s.group)) }
+            if near.get_view(s.group) is .Some(x) { if !any_time(x, l.first, l.last) { continue } }
+            let mine: Vec<u64> = by.remove(s.group) ?? []
+            mine.push(i)
+            by.insert(s.group, move mine)
+        }
+        for e in by.entries() { todo.push(some[f].chunk(parts, all, f, e.0, e.1, true)) }
+    }
+    todo
+}
+
+fn Family.chunk(f: Family, parts: Vec<Part>, all: Vec<Take>, family: u64, group: u64, looks: Vec<u64>, alone: bool) -> Chunk {
+    let rows: u64 = 0
+    // Of these only a few rows are kept.
+    for i in looks { rows += all[f.looks[i].take].size(parts) / (if alone { 16 } else { 1 }) }
+    Chunk { family, group, looks: looks.clone(), alone, rows }
+}
+
+/// Unmarked blocks of the same group that several files have, in lists. Those of two lists never have a time in common, so
+/// they never have a row in common.
+fn Family.touching(f: Family, kin: Kin) -> Vec<Vec<u64>> {
+    let order: Vec<u64> = [i for i in 0..f.looks.len() if !f.strands[f.looks[i].strand].marked && f.strands[f.looks[i].strand].group != ALONE]
+    let group: Vec<u64> = [f.strands[l.strand].group for l in f.looks]
+    order.sort_by { a, b => if group[a] != group[b] { group[a].cmp(group[b]) } else if f.looks[a].first != f.looks[b].first { f.looks[a].first.cmp(f.looks[b].first) } else { a.cmp(b) } }
+    let out: Vec<Vec<u64>> = []
+    let last: i64 = std.i64.MIN
+    for n in 0..order.len() {
+        let i: u64 = order[n]
+        if n == 0 || group[i] != group[order[n - 1]] || f.looks[i].first > last { out.push([]); last = f.looks[i].last }
+        let k: u64 = out.len()
+        out[k - 1].push(i)
+        last = std.num.max(last, f.looks[i].last)
+    }
+    // On its own a file has nothing to compare.
+    out.retain { g => g.any({ i => f.holder(kin, i) != f.holder(kin, g[0]) }) }
+    out
+}
+
+fn Family.holder(f: Family, kin: Kin, look: u64) -> u64 { kin.holders[f.strands[f.looks[look].strand].part] }
+
+/// Whether some blocks could be the same ones in every file, going by the index.
+fn Family.could_match(f: Family, parts: Vec<Part>, kin: Kin, all: Vec<Take>, some: Vec<u64>) -> bool {
+    let by: Map<u64, (u64, u64)> = Map.new()
+    for i in some {
+        let t: view Take = all[f.looks[i].take]
+        if !t.runs.is_empty() { return false }
+        let was: (u64, u64) = by.lookup(f.holder(kin, i)) ?? (0, 0)
+        by.insert(f.holder(kin, i), (was.0 + 1, was.1 + t.size(parts)))
+    }
+    let want: (u64, u64) = by.lookup(f.holder(kin, some[0])) ?? (0, 0)
+    !by.entries().any({ e => e.1 != want })
+}
+
+/// If they are, only those of one file stay. `sums` has a number for each of them.
+fn Family.settle(f: Family, kin: Kin, all: Vec<Take>, some: Vec<u64>, sums: Vec<u64>, mut left: Vec<Option<Vec<(u64, u64)>>>) -> bool {
+    let by: Map<u64, Vec<u64>> = Map.new()
+    let best: u64 = f.holder(kin, some[0])
+    for n in 0..some.len() {
+        let who: u64 = f.holder(kin, some[n])
+        let mine: Vec<u64> = by.remove(who) ?? []
+        mine.push(sums[n])
+        by.insert(who, move mine)
+        if kin.seats[who] < kin.seats[best] { best = who }
+    }
+    let want: Vec<u64> = by.lookup(best) ?? []
+    want.sort()
+    for e in by.entries() { let mine: Vec<u64> = e.1.clone(); mine.sort(); if mine != want { return false } }
+    for i in some { if f.holder(kin, i) != best { left[f.looks[i].take] = .Some([]) } }
+    true
+}
+
+/// About how many rows of one file are looked at in one go.
+priv const ROWS_IN_A_GO: u64 = 65_536
+
+/// Blocks in the order they're in their files, in lists of neighbours. Small ones of many channels are packed together,
+/// and going from one channel to the next would unpack all of them for each.
+fn neighbours(parts: Vec<Part>, some: Vec<(u64, u64)>) -> Vec<Vec<u64>> {
+    let order: Vec<(u64, u64, u64)> = [(some[i].0, some[i].1, i) for i in 0..some.len()]
+    order.sort()
+    let out: Vec<Vec<u64>> = []
+    let rows: u64 = 0
+    for n in 0..order.len() {
+        if n == 0 || order[n].0 != order[n - 1].0 || rows >= ROWS_IN_A_GO { out.push([]); rows = 0 }
+        let k: u64 = out.len() - 1
+        out[k].push(order[n].2)
+        rows += parts[order[n].0].o.blocks[order[n].1].rows.to_u64()
+    }
+    out
+}
+
+/// The same things in the order they were asked for.
+fn as_asked<T>(move got: Vec<Vec<T>>, from: Vec<Vec<u64>>, n: u64) -> Vec<T> {
+    let out: Vec<Option<T>> = []
+    for _ in 0..n { out.push(.None) }
+    let k: u64 = 0
+    for some in move got { let j: u64 = 0; for x in move some { out[from[k][j]] = .Some(move x); j += 1 }; k += 1 }
+    let all: Vec<T> = []
+    for x in move out { if move x is .Some(y) { all.push(move y) } }
+    all
+}
+
+/// What `look_in` says of some looks. For each, there's which family it's in, and which of `near` it needs.
+fn look_at(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, some: Vec<Family>, which: Vec<(u64, u64, u64)>, near: Vec<Vec<Vec<i64>>>) -> Vec<(Vec<u64>, Vec<i64>)> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let jobs: Vec<Vec<u64>> = neighbours(parts, [(all[some[x.0].looks[x.1].take].part, all[some[x.0].looks[x.1].take].block) for x in which])
+    as_asked(got_all(std.tasks.par_map_dynamic(jobs, 1) { j => looks_or(parts, lanes, kits, kin, all, some, which, near, j) })?, jobs, which.len())
+}
+
+fn looks_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, all: Vec<Take>, some: Vec<Family>, which: Vec<(u64, u64, u64)>, near: Vec<Vec<Vec<i64>>>, job: Vec<u64>) -> Tried<Vec<(Vec<u64>, Vec<i64>)>> needs { std.os.Libc, Mem } {
+    let kit: Kit = kits.take()
+    let out: Vec<(Vec<u64>, Vec<i64>)> = []
+    try { for i in job { out.push(look_in(parts, lanes, kin, all, some[which[i].0], which[i].1, near[which[i].2], mut kit)?) } } catch { std.os.Errno { code } => { return .Failed(code) }, Damaged { at } => { return .Bad(at) } }
+    kits.give(move kit)
+    .Yes(move out)
+}
+
+/// A number for each row of a look, and for marked ones their times. With `near`, only the rows that have one of those times.
+fn look_in(parts: Vec<Part>, lanes: Vec<Lane>, kin: Kin, all: Vec<Take>, f: Family, i: u64, near: Vec<Vec<i64>>, mut kit: Kit) -> (Vec<u64>, Vec<i64>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: view Take = all[f.looks[i].take]
+    let l: view Lane = lanes[t.lane]
+    let p: view Part = parts[t.part]
+    let k: Block = p.o.blocks[t.block]
+    let (out, times): (Vec<u64>, Vec<i64>) = ([], [])
+    let g: Page = p.page(k, false, mut kit)?
+    let runs: Vec<(u64, u64)> = t.runs_in(parts)
+    if !near.is_empty() && !k.still {
+        let c: Loaded = p.pull(mut g, [0], [], false, mut kit)?
+        let some: Vec<(u64, u64)> = []
+        for r in runs { for row in r.0..r.1 { let at: i64 = kit.bit_u64(c, 0, row).to_i64(); if any_time(near, at, at) { add_row(mut some, row) } } }
+        runs = move some
+        kit.free(c)
+    }
+    // Everything there was, if rows could look the same without it.
+    let want: Vec<u64> = if l.loses_clock(parts) { [] } else { l.fields.clone() }
+    if want.is_empty() { for c in 0..g.cols.len() { want.push(c) } }
+    let s: view Schema = l.source(parts)
+    let clocks: u64 = s.clocks.to_u64()
+    if l.new_ids(parts) { want = [c for c in want if c < clocks || c > clocks + 1] }
+    if !runs.is_empty() {
+        let got: Loaded = p.pull(mut g, want, runs, false, mut kit)?
+        let b: Vec<u8> = []
+        for r in runs {
+            let cols: Vec<Column> = [got.rows_of(kit, c, r.0, r.1) for c in got.tops]
+            for row in 0..r.1 - r.0 {
+                b.clear()
+                for c in 0..cols.len() { if kin.listed && want[c] >= clocks { cols[c].spell_listed(row, mut b) } else { cols[c].spell(row, row + 1, mut b) } }
+                out.push(sum(b))
+                if f.strands[f.looks[i].strand].marked { times.push(if k.still { std.i64.MIN } else { cols[0].bits(row).to_i64() }) }
+            }
+        }
+        kit.free(got)
+    }
+    kit.shut_page(g)
+    (move out, move times)
+}
+
+/// A value as if it were the only one in a list, as `.rrd` has it. A list is one already.
+fn Column.spell_listed(c: Column, row: u64, mut out: Vec<u8>) {
+    if c.kind is .List || c.is_null(row) { c.spell(row, row + 1, mut out); return }
+    out.push(0); out.push_u64_le(1)
+    c.spell(row, row + 1, mut out)
+}
+
+/// Values `a..b` as bytes that are the same for the same values, however they were packed.
+fn Column.spell(c: Column, a: u64, b: u64, mut out: Vec<u8>) {
+    let w: u64 = c.kind.width()
+    let nulls: bool = c.valid.len() > 0 && std.bytes.find_byte_opt(c.valid[a..b], 0).is_some()
+    out.push(if nulls { 1 } else { 0 })
+    if w > 0 && !nulls && c.repr == REPR_PLAIN { out.push_bytes(c.data[a * w..b * w]); return }
+    for i in a..b {
+        if nulls { out.push(c.valid[i]); if c.valid[i] == 0 { continue } }
+        if w > 0 && !(c.kind is .Union) { push_low(mut out, c.bits(i), w); continue }
+        match c.kind {
+            .Text | .Bytes => { let (x, y) = c.span(i); out.push_u64_le(y - x); out.push_bytes(c.data[x..y]) },
+            .List => { let (x, y) = c.span(i); out.push_u64_le(y - x); c.kids[0].spell(x, y, mut out) },
+            .Fixed => { let n: u64 = c.size.to_u64(); c.kids[0].spell(i * n, (i + 1) * n, mut out) },
+            .Union => { let k: u64 = c.data[i].to_u64(); let at: u64 = u32_at(c.ends, i).to_u64(); out.push(c.data[i]); c.kids[k].spell(at, at + 1, mut out) },
+            _ => { for k in c.kids { k.spell(i, i + 1, mut out) } },
+        }
+    }
+}
+
+/// A number for everything in each block, from its check values.
+fn sums_of(parts: Vec<Part>, some: Vec<(u64, u64)>) -> Vec<u64> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let jobs: Vec<Vec<u64>> = neighbours(parts, some)
+    as_asked(got_all(std.tasks.par_map_dynamic(jobs, 1) { j => sums_or(parts, some, j) })?, jobs, some.len())
+}
+
+fn sums_or(parts: Vec<Part>, some: Vec<(u64, u64)>, job: Vec<u64>) -> Tried<Vec<u64>> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = Shelf.new()
+    let out: Vec<u64> = []
+    try {
+        for i in job {
+            let x: Slim = parts[some[i].0].slim(parts[some[i].0].o.blocks[some[i].1], [], mut shelf)?
+            // The first four bytes are the channel's number.
+            out.push(sum(x.dir[4..x.dir.len()]))
+        }
+        .Yes(move out)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// How often a row is in one of the files so far, at most, and in the one that's being looked at. `turn` is which that is.
+@derive(Copy)
+struct Tally { had: u64, mine: u64, turn: u64 }
+
+/// Counts a row, and says whether a file before this one has it at least as often as this one does up to here.
+fn seen_again(mut all: Map<u64, Tally>, row: u64, turn: u64) -> bool {
+    let x: Tally = all.lookup(row) ?? Tally { had: 0, mine: 0, turn }
+    if x.turn != turn { x = Tally { had: std.num.max(x.had, x.mine), mine: 0, turn } }
+    x.mine += 1
+    all.insert(row, x)
+    x.mine <= x.had
+}
+
+/// Works out which unmarked rows to keep. `read` has the rows of its looks from `from` on.
+fn Family.compare(f: Family, parts: Vec<Part>, kin: Kin, all: Vec<Take>, marks: Marked, c: Chunk, read: Vec<Vec<u64>>, from: u64) -> Sorted {
+    let out: Sorted = Sorted { left: Vec.filled(c.looks.len(), Option<Vec<(u64, u64)>>.None), seen: [] }
+    let order: Vec<u64> = [n for n in 0..c.looks.len()]
+    order.sort_by { a, b => let (x, y): (u64, u64) = (kin.seats[f.holder(kin, c.looks[a])], kin.seats[f.holder(kin, c.looks[b])]); if x != y { x.cmp(y) } else { a.cmp(b) } }
+    let tally: Map<u64, Tally> = Map.new()
+    // How often each file has what's also marked somewhere.
+    let mine: Map<(u64, u64), u64> = Map.new()
+    let older: Set<u64> = Set.new()
+    for n in order {
+        let l: view Look = f.looks[c.looks[n]]
+        let who: u64 = f.holder(kin, c.looks[n])
+        let rows: view Vec<u64> = read[from + n]
+        if !marks.rows.items_view().is_empty() {
+            if f.strands[l.strand].old { let _ = older.insert(who) }
+            for i in 0..rows.len() { let r: u64 = rows[i]; if marks.rows.contains(r) { mine.insert((who, r), (mine.lookup((who, r)) ?? 0) + 1) } }
+        }
+        if c.alone { continue }
+        let (left, i, less): (Vec<(u64, u64)>, u64, bool) = ([], 0, false)
+        for r in all[l.take].runs_in(parts) { for row in r.0..r.1 { if seen_again(mut tally, rows[i], who) { less = true } else { add_row(mut left, row) }; i += 1 } }
+        if less { out.left[n] = .Some(move left) }
+    }
+    for e in mine.entries() {
+        out.seen.push((c.group, e.0.1, e.1)); out.seen.push((ANYONE, e.0.1, e.1))
+        if older.contains(e.0.0) { out.seen.push((OLDER, e.0.1, e.1)) }
+    }
+    out
+}
+
+/// Works out which marked rows to keep: those nobody has without the mark, and then loose ones only if nobody else has them
+/// at all. `seen` is how often each is there without the mark.
+fn Family.compare_marks(f: Family, parts: Vec<Part>, kin: Kin, all: Vec<Take>, seen: Map<(u64, u64), u64>, mut left: Vec<Option<Vec<(u64, u64)>>>) {
+    let order: Vec<(bool, bool, u64, u64)> = [(f.strands[f.looks[i].strand].loose, f.strands[f.looks[i].strand].maybe, kin.seats[f.holder(kin, i)], i) for i in f.marks]
+    order.sort()
+    let groups: Map<u64, Map<u64, Tally>> = Map.new()
+    let any: Map<u64, Tally> = Map.new()
+    for (loose, maybe, seat, i) in order {
+        let l: view Look = f.looks[i]
+        let s: view Strand = f.strands[l.strand]
+        let turn: u64 = seat * 4 + (if loose { 2 } else { 0 }) + (if maybe { 1 } else { 0 })
+        let mine: Map<u64, Tally> = groups.remove(s.group) ?? Map.new()
+        let (runs, n, less): (Vec<(u64, u64)>, u64, bool) = ([], 0, false)
+        for r in all[l.take].runs_in(parts) { for row in r.0..r.1 {
+            let x: u64 = l.rows[n]
+            n += 1
+            if !any.contains(x) { any.insert(x, Tally { had: seen.lookup((ANYONE, x)) ?? 0, mine: 0, turn }) }
+            let again: bool = seen_again(mut any, x, turn)
+            if !loose {
+                if !mine.contains(x) { mine.insert(x, Tally { had: std.num.max(seen.lookup((s.group, x)) ?? 0, seen.lookup((OLDER, x)) ?? 0), mine: 0, turn }) }
+                again = seen_again(mut mine, x, turn)
+            }
+            if again { less = true } else { add_row(mut runs, row) }
+        } }
+        groups.insert(s.group, move mine)
+        if less { left[l.take] = .Some(move runs) }
+    }
+}

@@ -1,0 +1,472 @@
+/// To Rerun's format and back.
+namespace slab
+
+fn to_rrd(f: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Refused, Unsupported } { from_parts([f.clone()])?.0 }
+
+/// Several files of ours as one `.rrd`, and how that went.
+fn from_parts(all: Vec<Vec<u8>>) -> (Vec<u8>, slab.rrd.Exported) needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Refused, Unsupported } {
+    let d = std.r#test.TempDir.with_prefix("slab")?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    for f in all { parts.push(Part.new(f.clone())?) }
+    let e: slab.rrd.Exported = slab.rrd.export_by(parts, d.join("out")?, 50_000)?
+    (std.sys.Fs.read(d.join("out")?)?, move e)
+}
+
+fn from_rrd(f: [u8], id: u64) -> Vec<u8> needs { std.tasks.Tasks, Mem } fails { Damaged, Refused } {
+    let w: Writer = Writer.new(id, 2)
+    let _ = slab.rrd.import(f, mut w)?
+    w.take()
+}
+
+fn maybe_from_rrd(f: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks, Mem } { let x: Option<Vec<u8>> = try from_rrd(f, 1); x }
+
+/// Takes values out of the lists of one that Rerun wants them in. A list of bytes comes back as bytes.
+fn out_of_lists(c: Column, want: Column) -> Column {
+    let kid: Column = if c.kind is .Bytes { Column.of(.U8, c.data.clone()) } else { c.kids[0].clone() }
+    let out: Column = want.like()
+    let at: u64 = 0
+    for i in 0..c.len() { let to: u64 = std.bytes.load_u32_le(c.ends, i * 4).to_u64(); if c.is_null(i) { out.push_null() } else { out.append(kid, at, to) }; at = to }
+    out.materialize()
+    out
+}
+
+/// The same values, without what's stored under a null.
+fn plainly(c: Column) -> Column {
+    let out: Column = c.like()
+    for i in 0..c.len() { if c.is_null(i) { out.push_null() } else { out.append(c, i, i + 1) } }
+    out.materialize()
+    out
+}
+
+test "columns of any shape go to Rerun's format and come back exactly" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 777
+        for round in 0u64..200 {
+            let s: Schema = Schema.new(["/thing", "/a thing/b", "odd!", "/__properties/x"][round % 4])
+            if round % 4 != 0 { s.clock("t"); if round % 3 == 0 { s.clock("frame"); s.fields[1].unit = COUNT }; if round % 5 == 0 { s.fields[0].unit = UNIX } }
+            let clocks: u64 = s.fields.len()
+            for k in 0..1 + next_rand(mut seed) % 3 { let f: Field = any_field(3, mut seed); f.name = "v$k"; if k == 1 { f.unit = "m/s" }; s.fields.push(move f) }
+            let w: Writer = Writer.new(round + 1, 2)
+            let _ = w.describe(s)?
+            let kept: Vec<Vec<Column>> = []
+            for b in 0u64..3 {
+                let n: u64 = 1 + next_rand(mut seed) % 30
+                let cols: Vec<Column> = []
+                for k in 0..s.fields.len() {
+                    if k < clocks { let t: Vec<u64> = []; for i in 0..n { t.push(b * 1000 + (if b == 1 { n - i } else { i })) }; cols.push(col(.I64, t)) }
+                    else { cols.push(any_column(s.fields[k], n, mut seed)) }
+                }
+                let _ = w.add(0, cols)?
+                kept.push(move cols)
+            }
+            w.close()?
+            let theirs: Vec<u8> = to_rrd(w.take())?
+            let back: Vec<u8> = from_rrd(theirs, round + 1)?
+            assert check(back)?.perfect()
+            let o: Opened = open(back)?
+            assert o.blocks.len() == 3 && o.schemas.len() == 1 && o.schemas[0].ids && o.schemas[0].clocks == s.clocks
+            for b in 0u64..3 {
+                let cols: Vec<ColumnInfo> = o.columns(back, o.blocks[b])?
+                for k in 0..s.fields.len() {
+                    // Row IDs come after the clocks.
+                    let at: u64 = if k < clocks { k } else { k + 2 }
+                    let (f, got): (Field, Column) = (o.schemas[0].fields[at].clone(), read_column(back, cols[at])?)
+                    got.materialize()
+                    assert f.name == s.fields[k].name && f.unit == s.fields[k].unit
+                    if k < clocks || s.fields[k].kind is .List { assert got.same(kept[b][k]) } else { assert f.kind is .List | .Bytes && out_of_lists(got, kept[b][k]).same(plainly(kept[b][k])) }
+                }
+            }
+            // Once it's in Rerun's terms, nothing changes any more.
+            assert to_rrd(back)? == theirs
+            for _ in 0..6 {
+                let g: Vec<u8> = theirs.clone()
+                g[next_rand(mut seed) % g.len()] ^= (1 + next_rand(mut seed) % 255).to_u8()
+                let _ = maybe_from_rrd(g)
+                let _ = maybe_from_rrd(theirs[0..next_rand(mut seed) % theirs.len()])
+            }
+        }
+    }
+}
+
+test "recordings, layouts and channels with no rows go to Rerun's format too" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let w: Writer = Writer.new(9, 2)
+        let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+        let _ = w.record(Recording { app: "app", name: "run", is_layout: true, notes: [("rerun show", "active=true default=false")] }, .None)?
+        let (a, b, c) = (on_t("/a"), on_t("/b"), on_t("/c"))
+        a.field("x", "", .F64); b.field("y", "", .Text); c.field("z", "", .U16)
+        c.recording = 1
+        let _ = w.describe(a)?
+        let quiet: u32 = w.describe(b)?
+        let _ = w.add(w.describe(c)?, [col(.I64, [5]), col(.U16, [7])])?
+        assert quiet == 1
+        w.close()?
+        let (f, e) = from_parts([w.take()])?
+        assert e.chunks == 3 && e.rows == 1 && e.left_out == 0
+        let back: Vec<u8> = from_rrd(f, 10)?
+        let o: Opened = open(back)?
+        assert o.recordings.len() == 2 && o.recordings[0].name == "run" && !o.recordings[0].is_layout && o.recordings[1].is_layout && o.recordings[1].app == "app"
+        let shown: bool = false
+        for n in o.recordings[1].notes { if n.0 == "rerun show" { shown = n.1 == "active=true default=false" } }
+        assert shown && o.schemas.len() == 3 && o.blocks.len() == 1
+        for s in o.schemas { assert s.recording == (if s.path == "/c" { 1 } else { 0 }) && s.fields[0].name == "t" && s.fields[3].kids[0].kind == (if s.path == "/a" { .F64 } else if s.path == "/b" { .Text } else { .U16 }) }
+    }
+}
+
+test "the hash of Rerun's index gives the published answers" {
+    assert slab.rrd.xxh32(std.bytes.of_str(""), 0) == 0x02CC_5D05
+    assert slab.rrd.xxh32(std.bytes.of_str("abc"), 0) == 0x32D1_53FF
+    assert slab.rrd.xxh32(std.bytes.of_str("Nobody inspects the spammish repetition"), 0) == 0xE229_3B2F
+}
+
+fn typed(kind: Kind, size: u32, was: str) -> Field {
+    let f: Field = Field.new("item", "", kind)
+    if was != "" { f.notes.push(("arrow:type", was.clone())) }
+    f.size = size
+    if kind is .Fixed { f.kids.push(Field.new("", "", .U8)) }
+    if kind is .List { f.kids.push(Field.new("item", "", .I16)) }
+    f
+}
+
+test "every kind of Arrow type goes to Rerun's format and comes back as itself" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let all: Vec<Field> = []
+        for k in ALL { if !(k is .Bytes) { all.push(typed(k, 0, "")) } }
+        for was in ["date32", "time[s]", "time[ms]"] { all.push(typed(.I32, 0, was)) }
+        for was in ["date64", "time[us]", "time[ns]", "timestamp[s]", "timestamp[ms]", "timestamp[us]Europe/London", "timestamp[ns]UTC", "duration[s]", "duration[ms]", "duration[us]", "duration[ns]"] { all.push(typed(.I64, 0, was)) }
+        for was in ["large_string", "string_view"] { all.push(typed(.Text, 0, was)) }
+        for was in ["", "large_binary", "binary_view"] { all.push(typed(.Bytes, 0, was)) }
+        for x in [(4u32, "interval[months]"), (8, "interval[days, ms]"), (16, "interval[months, days, ns]"), (5, "fixed_size_binary"), (4, "decimal32(5, 1)"), (8, "decimal64(12, 0)"), (16, "decimal128(30, 2)"), (32, "decimal256(50, -3)")] { all.push(typed(.Fixed, x.0, x.1)) }
+        for was in ["", "large_list"] { all.push(typed(.List, 0, was)) }
+        all.push(typed(.F16, 0, ""))
+        let seed: u64 = 41
+        for f in all {
+            let s: Schema = on_t("/x")
+            let l: Field = Field.new("v", "", .List)
+            l.kids.push(f.clone())
+            s.fields.push(move l)
+            let w: Writer = Writer.new(3, 2)
+            let c: Vec<Column> = [col(.I64, [1, 2, 3, 4]), any_column(s.fields[1], 4, mut seed)]
+            let _ = w.add(w.describe(s)?, c)?
+            w.close()?
+            let back: Vec<u8> = from_rrd(to_rrd(w.take())?, 3)?
+            let o: Opened = open(back)?
+            // After the clock and the two halves of the row ID.
+            let g: view Field = o.schemas[0].fields[3].kids[0]
+            let same: bool = g.kind == f.kind && g.size == f.size && (g.note("arrow:type") ?? "") == (f.note("arrow:type") ?? "")
+            assert same
+            let got: Column = read_column(back, o.columns(back, o.blocks[0])?[3])?
+            got.materialize()
+            // Lists of the same lengths, with the same values in them.
+            for k in 0..4 { assert got.is_null(k) == c[1].is_null(k) && got.range_at(k) == c[1].range_at(k) }
+            if !(got.kind is .Bytes) { assert plainly(got.kids[0]).same(plainly(c[1].kids[0])) } else { assert got.data == c[1].kids[0].data }
+        }
+    }
+}
+
+/// Says how an import went, or why it didn't.
+fn story_of(e: std.Result<slab.rrd.Imported, slab.rrd.Wrong>) -> str {
+    match e {
+        .Ok(r) => "${r.chunks} chunks, ${r.rows} rows, ${r.empty} empty, ${r.repeats} repeats, ${r.streams} streams, ${r.cut} cut, ${r.channels} channels",
+        .Err(.Bad(at)) => "damaged at $at",
+        .Err(.No(why)) => "refused: $why",
+        .Err(.Nothing) => "",
+    }
+}
+
+fn read_whole(f: [u8], mut w: Writer) -> std.Result<slab.rrd.Imported, slab.rrd.Wrong> needs { std.tasks.Tasks, Mem } {
+    try { .Ok(slab.rrd.import_by(f, 1 << 40, mut w)?) } catch { Damaged { at } => .Err(.Bad(at)), Refused { why } => .Err(.No(why)) }
+}
+
+fn read_file(from: str, to: str, round: u64) -> std.Result<slab.rrd.Imported, slab.rrd.Wrong> needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, Mem } fails { std.os.Errno, Unsupported } {
+    try { .Ok(slab.rrd.import_file_by(from, to, 5, round)?) } catch { Damaged { at } => .Err(.Bad(at)), Refused { why } => .Err(.No(why)), std.os.Errno { code } => { fail std.os.Errno { code } }, Unsupported { major, features } => { fail Unsupported { major, features } } }
+}
+
+/// Whether two files hold the same, block by block, however it's packed.
+fn holds_the_same(a: Vec<u8>, b: Vec<u8>) -> bool fails { Damaged, Unsupported } {
+    let (x, y): (Opened, Opened) = (open(a)?, open(b)?)
+    if x.recordings != y.recordings || x.schemas != y.schemas || x.blocks.len() != y.blocks.len() || !x.clean || !y.clean { return false }
+    for i in 0..x.blocks.len() {
+        if x.blocks[i].channel != y.blocks[i].channel { return false }
+        if !same_columns(all_columns(a, x, i)?, all_columns(b, y, i)?) { return false }
+    }
+    true
+}
+
+fn all_columns(f: Vec<u8>, o: Opened, i: u64) -> Vec<Column> fails { Damaged } {
+    let out: Vec<Column> = []
+    for c in o.columns(f, o.blocks[i])? { let d: Column = read_column(f, c)?; d.materialize(); out.push(move d) }
+    out
+}
+
+fn same_columns(a: Vec<Column>, b: Vec<Column>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].same(b[i]) { return false } }
+    true
+}
+
+/// A recording with a few channels, some of them big enough for several rounds.
+fn some_readings(id: u64, mut seed: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: true, notes: [("rerun show", "active=true default=false")] }, .None)?
+    let made: Vec<u32> = []
+    for k in 0u64..4 {
+        let s: Schema = on_t("/x/$k")
+        s.clock("frame")
+        s.recording = if k == 3 { 1 } else { 0 }
+        s.field("a", "", .F64); s.field("b", "", .Text)
+        made.push(w.describe(s)?)
+    }
+    for i in 0u64..30 {
+        let n: u64 = if i % 7 == 0 { 900 } else { 1 + next_rand(mut seed) % 20 }
+        let cols: [Vec<u64>; 4] = [[], [], [], []]
+        for j in 0..n { cols[0].push(i * 1000 + j); cols[1].push(i * 5000 + 1000 - j); cols[2].push(next_rand(mut seed)); cols[3].push(next_rand(mut seed)) }
+        // The last channel never gets a row.
+        let _ = w.add(made[i % 3], [col(.I64, cols[0]), col(.I64, cols[1]), col(.F64, cols[2]), col(.Text, cols[3])])?
+    }
+    w.close()?
+    w.take()
+}
+
+fn things_in(d: std.r#test.TempDir) -> u64 needs { std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let at: std.os.DirFd = std.os.DirFd.open_dir(folder_of(d.join("x")?))?
+    defer std.os.DirFd.close_quiet(move at)
+    at.list_dir()?.len()
+}
+
+/// Has `f` imported whole and in rounds of a few sizes, and makes sure they agree on everything. Tells how it went.
+fn same_in_rounds(d: std.r#test.TempDir, f: Vec<u8>, rounds: [u64]) -> str needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported } {
+    let (from, to): (str, str) = (d.join("in")?, d.join("out")?)
+    std.os.save_atomic(from, f)?
+    let w: Writer = Writer.new(5, 64)
+    let want: str = story_of(read_whole(f, mut w))
+    let whole: Vec<u8> = w.take()
+    let went_well: bool = !want.starts_with("damaged") && !want.starts_with("refused")
+    for n in rounds {
+        // In memory it goes in rounds too.
+        let v: Writer = Writer.new(5, 64)
+        let same: str = story_of(try { .Ok(slab.rrd.import_by(f, n, mut v)?) } catch { Damaged { at } => .Err(.Bad(at)), Refused { why } => .Err(.No(why)) })
+        if same != want || (went_well && !holds_the_same(whole, v.take())?) { return "whole: $want. In rounds of $n, in memory: $same" }
+        std.os.save_atomic(to, std.bytes.of_str("what was there"))?
+        let got: str = story_of(read_file(from, to, n)?)
+        if got != want { return "whole: $want. In rounds of $n: $got" }
+        let g: Vec<u8> = whole_file(to)?
+        if went_well { if !check(g)?.perfect() || !holds_the_same(whole, g)? { return "rounds of $n hold something else" } }
+        else if g != std.bytes.of_str("what was there") { return "rounds of $n harmed what was there" }
+        // Nothing may stay behind either.
+        if things_in(d)? != 2 { return "rounds of $n left something behind" }
+    }
+    want
+}
+
+/// One message of an `.rrd`, and a whole one of nothing else.
+fn message(kind: u64, body: [u8]) -> Vec<u8> { let b: Vec<u8> = []; b.push_u64_le(kind); b.push_u64_le(body.len); b.push_bytes(body); b }
+
+/// The messages of an `.rrd`, each with its own head, without the index.
+fn messages(f: Vec<u8>) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for x in slab.rrd.scan(f, 0, f.len(), false, 1 << 40).all { out.push(f[x.from - 16..x.to].to_vec()) }; out }
+
+test "an import from disk in rounds of any size holds the same and tells the same story as one in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 4
+        let rounds: [u64; 5] = [1, 700, 9_000, 200_000, 1 << 40]
+        let f: Vec<u8> = to_rrd(some_readings(70, mut seed)?)?
+        let g: Vec<u8> = to_rrd(some_readings(9_000, mut seed)?)?
+        let all: str = same_in_rounds(d, f, rounds)?
+        assert all == "30 chunks, ${rows_in(f)?} rows, 1 empty, 0 repeats, 1 streams, 0 cut, 4 channels"
+        // Joined end to end: something else, the same again, and with an index too big to look at in between.
+        let two: Vec<u8> = f.clone()
+        two.push_bytes(g)
+        assert same_in_rounds(d, two, rounds)?.starts_with("60 chunks, ")
+        two.push_bytes(f)
+        assert same_in_rounds(d, two, rounds)?.contains(" 31 repeats, 3 streams, 0 cut, ")
+        let big: Vec<u8> = f[0..12].to_vec()
+        for m in messages(f) { big.push_bytes(m) }
+        big.push_bytes(message(0, Vec.zeroed_u8(1_200_000)))
+        let bare: Vec<u8> = big.clone()
+        bare.push_bytes(g)
+        assert same_in_rounds(d, bare, rounds)?.contains(", 2 streams, 0 cut, ")
+        big.push_bytes(f[f.len() - 32..f.len()]); big.push_bytes(g)
+        assert same_in_rounds(d, big, rounds)?.contains(", 2 streams, 0 cut, ")
+        // Junk after the end, and less of a file than there should be.
+        two = f.clone()
+        two.push_bytes(Vec.filled(50, 7u8))
+        assert same_in_rounds(d, two, rounds)?.contains(" 50 cut, ")
+        for n in [0u64, 1, 11] { assert same_in_rounds(d, f[0..n].to_vec(), rounds)?.starts_with("refused") }
+        for n in [12u64, 13, 27, 28, 29] { assert same_in_rounds(d, f[0..n].to_vec(), rounds)?.starts_with("0 chunks") }
+        for _ in 0..40 {
+            let cut: Vec<u8> = f[0..12 + next_rand(mut seed) % (f.len() - 12)].to_vec()
+            let how: str = same_in_rounds(d, cut, [1 + next_rand(mut seed) % 2_000, 1 + next_rand(mut seed) % 100_000])?
+            assert how.contains(" 1 streams, ")
+            let bad: Vec<u8> = f.clone()
+            bad[next_rand(mut seed) % bad.len()] ^= (1 + next_rand(mut seed) % 255).to_u8()
+            assert !same_in_rounds(d, bad, [1 + next_rand(mut seed) % 2_000, 1 + next_rand(mut seed) % 100_000])?.starts_with("whole")
+        }
+        // Whatever comes first is what's said, wherever the rounds end: a message of no known kind, then one with a bad chunk.
+        let parts: Vec<Vec<u8>> = messages(f)
+        for swap in [true, false] {
+            let odd: Vec<u8> = f[0..12].to_vec()
+            for m in parts { odd.push_bytes(m) }
+            let at: u64 = odd.len()
+            let (x, y): (Vec<u8>, Vec<u8>) = (message(9, [1, 2, 3]), message(2, [15, 0, 0, 0]))
+            odd.push_bytes(if swap { x } else { y }); odd.push_bytes(if swap { y } else { x })
+            assert same_in_rounds(d, odd, rounds)? == "damaged at ${if swap { at } else { at + 17 }}"
+        }
+    }
+}
+
+test "an import stops as soon as it can't write" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 6
+        let f: Vec<u8> = to_rrd(some_readings(90, mut seed)?)?
+        let at: str = d.join("in")?
+        std.os.save_atomic(at, f)?
+        let fd: std.os.Fd = std.os.open(at, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        // One that's only open for reading.
+        let draft: Draft = Draft { fd: std.os.open(at, std.os.O_RDONLY, 0)?, back: Source.file(std.os.open(at, std.os.O_RDONLY, 0)?), size: 0, loose: false }
+        defer Draft.close(move draft)
+        let r: slab.rrd.Reading = slab.rrd.Reading.new(f.len())
+        let w: Writer = Writer.new(5, 64)
+        let code: i32 = try { r.read_all(fd, mut draft, mut w, 1)?; 0 } catch { std.os.Errno { code } => code, Damaged { .. } | Refused { .. } => -1 }
+        // By then the packers have a few of the 30.
+        assert code == 9 && r.done.chunks < 12
+    }
+}
+
+/// A chunk of numbers that nothing but their own channel would pack like this.
+fn some_numbers(n: u64) -> Vec<Column> { let c: Column = Column.new(.U64); for i in 0..n { c.push_bits((i * i * 2_654_435_761) % 1_000_003) }; [move c] }
+
+test "chunks that are packed elsewhere go to their own channel, in the order they came" {
+    provide { std.tasks.PoolTasks, Mem } {
+        let w: Writer = Writer.new(5, 64)
+        for name in ["/a", "/b", "/c"] { let s: Schema = Schema.new(name); s.field("x", "", .U64); let _ = w.describe(s)? }
+        let packed: std.sync.Channel<slab.rrd.Parcel> = std.sync.Channel.new(3)
+        defer std.sync.Channel.release(move packed)
+        // They're ready in the wrong order. None of them knows what worked in another.
+        for n in [2u64, 0, 1] {
+            let l: slab.rrd.Load = slab.rrd.Load.new(w, 100 * n)
+            l.n = n
+            l.add(w, 2, some_numbers(500 + n))
+            l.add(w, 1, some_numbers(600 + n))
+            l.add(w, 2, some_numbers(700 + n))
+            assert l.w.schemas.len() == 2 && l.w.seq == 100 * n && !l.w.hints.contains(0)
+            let _ = packed.send(slab.rrd.pack(move l))
+        }
+        let early: Vec<slab.rrd.Parcel> = []
+        for n in 0u64..3 { slab.rrd.place(mut w, slab.rrd.take_back(n, packed, mut early)?)? }
+        assert early.len() == 0
+        // The next one gets to know, under its own numbers, and nothing was learnt about a channel that wasn't there.
+        assert !w.hints.contains(0) && w.hints.contains(1 << 32) && w.hints.contains(2 << 32)
+        let l: slab.rrd.Load = slab.rrd.Load.new(w, 9)
+        l.add(w, 2, some_numbers(5))
+        let (was, now): (slab.Hint, slab.Hint) = (w.hints.lookup(2 << 32) ?? Hint { tag: 0, keep: 99 }, l.w.hints.lookup(0) ?? Hint { tag: 0, keep: 98 })
+        assert was.tag == now.tag && was.keep == now.keep
+        w.close()?
+        let f: Vec<u8> = w.take()
+        let o: Opened = open(f)?
+        assert check(f)?.perfect() && o.blocks.len() == 9
+        for i in 0u64..9 {
+            let n: u64 = i / 3 + [500u64, 600, 700][i % 3]
+            assert o.blocks[i].channel == [2u32, 1, 2][i % 3] && o.blocks[i].rows.to_u64() == n
+            assert same_columns(all_columns(f, o, i)?, some_numbers(n))
+        }
+    }
+}
+
+fn rows_in(f: Vec<u8>) -> u64 needs { std.tasks.Tasks, Mem } fails { Damaged, Refused, Unsupported } { let n: u64 = 0; for b in open(from_rrd(f, 1)?)?.blocks { n += b.rows.to_u64() }; n }
+
+test "a draft can be put in place with or without a name to begin with" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("out")?
+        let b: Vec<u8> = Vec.zeroed_u8(70_000)
+        for i in 0..b.len() { b[i] = (i % 251).to_u8() }
+        std.sys.Fs.create_dir(d.join("folder")?)?
+        for named in [false, true] {
+            std.os.save_atomic(to, std.bytes.of_str("before"))?
+            let x: Draft = if named { Draft.unnamed(to)? } else { Draft.nameless(to)? }
+            defer Draft.close(move x)
+            assert x.loose != named && things_in(d)? == 2
+            std.os.write_all(x.fd, b)?
+            x.size = b.len()
+            // Nothing shows until it's put there.
+            assert whole_file(to)? == std.bytes.of_str("before") && things_in(d)? == 2
+            x.place(to, true)?
+            assert whole_file(to)? == b && things_in(d)? == 2
+            // It's a file like any other: it can't be put where there's no folder, and that leaves nothing behind.
+            let gone: bool = try { x.place(d.join("no/such")?, false)?; false } catch { std.os.Errno { .. } => true, _ => false }
+            assert gone && things_in(d)? == 2
+            // Nor over a folder, which only shows once it has a name.
+            let no: bool = try { x.place(d.join("folder")?, false)?; false } catch { std.os.Errno { .. } => true, _ => false }
+            assert no && things_in(d)? == 2
+        }
+    }
+}
+
+test "an export is the same in rounds of any size, and a damaged file harms nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("out")?
+        let seed: u64 = 12
+        let f: Vec<u8> = some_readings(70, mut seed)?
+        let want: Vec<u8> = to_rrd(f)?
+        for sealed in [false, true] {
+            let g: Vec<u8> = if sealed { seal_front(f)? } else { f.clone() }
+            std.os.save_atomic(d.join("in")?, g)?
+            for n in [1u64, 5_000, 1 << 40] {
+                let parts: Vec<Part> = [Part.load(d.join("in")?)?]
+                defer close_all(move parts)
+                let e: slab.rrd.Exported = slab.rrd.export_by(parts, to, n)?
+                assert whole_file(to)? == want && e.size == want.len() && e.chunks == 31 && e.left_out == 0
+            }
+            let harmless: u64 = 0
+            for _ in 0..40 {
+                let bad: Vec<u8> = g.clone()
+                bad[next_rand(mut seed) % bad.len()] ^= (1 + next_rand(mut seed) % 255).to_u8()
+                std.os.save_atomic(d.join("in")?, bad)?
+                std.os.save_atomic(to, std.bytes.of_str("before"))?
+                let partly: bool = false
+                let noticed: bool = try {
+                    let parts: Vec<Part> = [Part.load(d.join("in")?)?]
+                    defer close_all(move parts)
+                    let _ = slab.rrd.export_by(parts, to, 5_000)?
+                    partly = parts[0].o.incomplete()
+                    false
+                } catch { std.os.Errno { code } => { fail std.os.Errno { code } }, std.sys.IoError { .. } => false, _ => true }
+                let now: Vec<u8> = whole_file(to)?
+                // If nobody noticed, there was nothing to notice. With only its index damaged, all rows are there, with
+                // a note that something was wrong.
+                if noticed { assert now == std.bytes.of_str("before") } else if partly { harmless += 1; assert rows_in(now)? == rows_in(want)? && open(from_rrd(now, 1)?)?.recordings.any({ r => r.is_recovered() }) } else { harmless += 1; assert now == want }
+                assert things_in(d)? == 2
+            }
+            assert harmless < 12
+        }
+        // With a block gone and no index to say so, what's left could pass for all of it.
+        let o: Opened = open(f)?
+        let holed: Vec<u8> = f[0..o.blocks[29].end()].to_vec()
+        holed[o.blocks[28].at] ^= 255
+        std.os.save_atomic(d.join("in")?, holed)?
+        let told: bool = try {
+            let parts: Vec<Part> = [Part.load(d.join("in")?)?]
+            defer close_all(move parts)
+            let _ = slab.rrd.export_by(parts, to, 5_000)?
+            false
+        } catch { Damaged { .. } => true, _ => false }
+        assert told
+        // One that was never finished has everything up to where it stops.
+        std.os.save_atomic(d.join("in")?, f[0..f.len() * 2 / 3].to_vec())?
+        let parts: Vec<Part> = [Part.load(d.join("in")?)?]
+        defer close_all(move parts)
+        let e: slab.rrd.Exported = slab.rrd.export_by(parts, to, 5_000)?
+        assert e.chunks > 10 && e.chunks < 31 && rows_in(whole_file(to)?)? == e.rows
+    }
+}

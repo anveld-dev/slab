@@ -1,0 +1,1058 @@
+/// Reads and writes MCAP, the usual file for ROS 2 and protobuf messages.
+namespace slab.mcap
+
+priv const MAGIC: [u8; 8] = [0x89, 77, 67, 65, 80, 0x30, 13, 10]
+
+struct Known { id: u16, d: slab.Definition }
+/// A channel, and its messages that aren't in a block yet. With `rows`, they're rows of something that never
+/// was messages, as our own export writes them, and `m` is only there for the channel and the count.
+struct Topic { id: u16, m: slab.Messages, rows: Option<slab.Keys>, waiting: Vec<Spot>, bytes: u64, kin: Vec<u64>, times: std.Set<i64> }
+
+/// Where a message is: `at` in one of the round's buffers, so it needn't be copied.
+@derive(Copy)
+struct Spot { logged: i64, published: i64, sequence: u32, buffer: u32, at: u64, len: u64 }
+
+/// Messages that make up one block. If they're rows of something else, `cols` is what was in them.
+struct Job { topic: u64, spots: Vec<Spot>, bytes: u64, cols: Vec<slab.Column> }
+/// How many of a block's messages needed a fix.
+@derive(Copy)
+struct Count { fixes: u64, fix_bytes: u64, kept: u64 }
+
+/// A chunk of the file once it's unpacked, which it may have been already.
+enum Chunk { Here(u64, u64), Out(Vec<u8>), Bad, No(str) }
+
+/// The file is read in rounds of about this many bytes, unpacked. In each, chunks are unpacked on
+/// every core, and then blocks are built on every core. The result doesn't depend on how many there are.
+priv const ROUND: u64 = 67_108_864
+/// The part of the file it's from, then what the last round left over, then this round's chunks.
+priv const FILE: u32 = 0
+priv const LEFT: u32 = 1
+priv const CHUNKS: u32 = 2
+
+pub struct Imported { pub messages: u64, pub bytes: u64, pub fixes: u64, pub fix_bytes: u64, pub kept: u64, pub lines: str,
+    /// Rows that never were messages, which our own export put in there.
+    pub rows: u64,
+    /// Damaged pieces that were left out, and how much at the end couldn't be read at all.
+    pub bad: u64, pub cut: u64,
+    /// Whether the file ends the way it should.
+    pub ended: bool,
+    /// Bytes past Data End, including the optional summary and required footer.
+    pub trailer: u64 = 0,
+    /// The check value for the whole file, if there is one, says some of it is wrong. Which part, it can't say.
+    pub doubtful: bool }
+
+struct Reading { known: Vec<Known>, topics: Vec<Topic>, slots: Vec<u32>, recording: u32, others: Vec<(slab.Recording, u32)>, extras: [Option<u32>; 2], noted: [Vec<(str, str)>; 2], bad: u64, jobs: Vec<Job>, left: Vec<u8>, spare: Vec<u8>,
+    /// There are no more records, and whether that's because the file properly ended.
+    over: bool, ended: bool, doubtful: bool }
+
+/// Where attachments and metadata go: two ordinary channels.
+pub const ATTACHED: str = "mcap:attachments"
+pub const METADATA: str = "mcap:metadata"
+/// MCAP has no place for what's noted on those. If the order of their rows is in doubt, a metadata record with this name goes
+/// before them. It has `path` first, and then the notes.
+const NOTED_ON: str = "slab:notes"
+
+fn attached_schema() -> slab.Schema {
+    let s: slab.Schema = slab.Schema.new(ATTACHED)
+    s.clock(slab.LOGGED)
+    s.field("created", slab.UNIX, .I64); s.field("name", "", .Text); s.field("media_type", "", .Text); s.field("data", "", .Bytes)
+    s
+}
+
+fn metadata_schema() -> slab.Schema {
+    let s: slab.Schema = slab.Schema.new(METADATA)
+    s.field("name", "", .Text)
+    for f in ["keys", "values"] { let l: slab.Field = slab.Field.new(f, "", .List); l.kids.push(slab.Field.new("item", "", .Text)); s.fields.push(move l) }
+    s
+}
+
+/// Whether a channel is one of those two. Something else could have the same path. What a cut noted on it has no place in
+/// an MCAP, so pieces that go through one can't be told to have the same attachments.
+fn is_extra(s: slab.Schema) -> bool {
+    if s.path != ATTACHED && s.path != METADATA { return false }
+    let like: slab.Schema = if s.path == ATTACHED { attached_schema() } else { metadata_schema() }
+    like.channel = s.channel
+    like.recording = s.recording
+    like.notes = [n.clone() for n in s.notes if slab.about_cuts(n.0)]
+    s == like
+}
+
+fn need(b: [u8], mut at: u64, n: u64) -> u64 fails { slab.Damaged } {
+    if at > b.len || n > b.len - at { fail slab.Damaged { at } }
+    let was: u64 = at
+    at += n
+    was
+}
+fn u16_of(b: [u8], mut at: u64) -> u16 fails { slab.Damaged } { std.bytes.load_u16_le(b, need(b, mut at, 2)?) }
+fn u32_of(b: [u8], mut at: u64) -> u32 fails { slab.Damaged } { std.bytes.load_u32_le(b, need(b, mut at, 4)?) }
+fn u64_of(b: [u8], mut at: u64) -> u64 fails { slab.Damaged } { std.bytes.load_u64_le(b, need(b, mut at, 8)?) }
+fn text_of(b: [u8], mut at: u64) -> str fails { slab.Damaged } {
+    let n: u64 = u32_of(b, mut at)?.to_u64()
+    let from: u64 = need(b, mut at, n)?
+    std.text.from_utf8_slice(b[from..from + n]) catch { std.Malformed { .. } => { fail slab.Damaged { at: from } } }
+}
+
+/// Copies every message, attachment and metadata record into `w`. Whatever is damaged is left out
+/// and counted, and so is what's missing from a file that was cut short.
+pub fn import(f: [u8], name: str, mut w: slab.Writer) -> Imported needs { std.tasks.Tasks, slab.Mem } fails { slab.Damaged, slab.Refused } { import_by(f, name, ROUND, mut w)? }
+
+fn import_by(f: [u8], name: str, round: u64, mut w: slab.Writer) -> Imported needs { std.tasks.Tasks, slab.Mem } fails { slab.Damaged, slab.Refused } {
+    if f.len < 8 || f[0..8] != MAGIC[0..8] { fail slab.Damaged { at: 0 } }
+    // It rarely gets bigger, and growing this a bit at a time means copying it again and again.
+    w.expect(f.len + f.len / 8)
+    let r: Reading = Reading.new(name, mut w)?
+    let at: u64 = 8
+    let sum: u32 = std.hash.crc32(MAGIC)
+    while !r.over {
+        let x: Round = scan(f[at..f.len], true, round, sum)
+        r.round(f[at..f.len], x, mut w)?
+        at += x.used
+        sum = x.sum
+    }
+    r.told(f.len - at)
+}
+
+/// The same for a file of any size on disk, which goes into a recording at `to`, and says how big that
+/// is. A small file is done in memory. With a bigger one, only the part that's being worked on is, and
+/// the rest waits on disk.
+pub fn import_file(path: str, to: str, id: u64) -> (Imported, u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused, slab.Unsupported } { import_file_by(path, to, id, ROUND, ROUND)? }
+
+fn import_file_by(path: str, to: str, id: u64, round: u64, small: u64) -> (Imported, u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused, slab.Unsupported } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let size: u64 = std.os.regular_file_size(fd)
+    let name: str = if path == slab.IN { "stdin" } else { path.clone() }
+    if size <= small {
+        let w: slab.Writer = slab.Writer.new(id, 64)
+        let t: Imported = import_by(slab.read_span(fd, 0, size)?, name, round, mut w)?
+        w.close()?
+        let out: Vec<u8> = w.take()
+        if !slab.check(out)?.perfect() { fail slab.Damaged { at: 0 } }
+        return (move t, slab.save_sealed(to, out, false)?)
+    }
+    if size < 8 || slab.read_span(fd, 0, 8)? != MAGIC { fail slab.Damaged { at: 0 } }
+    let d: slab.Draft = slab.Draft.new(to)?
+    defer slab.Draft.close(move d)
+    let w: slab.Writer = slab.Writer.new(id, 64)
+    let r: Reading = Reading.new(name, mut w)?
+    let at: u64 = 8
+    let now: Ready = ready(fd, at, round, size, round, std.hash.crc32(MAGIC))?
+    // What the round before made.
+    let made: Vec<u8> = []
+    while !r.over {
+        at += now.x.used
+        let (over, sum): (bool, u32) = (now.x.over, now.x.sum)
+        // Packed data makes for a big round from little file, so the next one probably doesn't need as much.
+        let ask: u64 = std.num.max(now.x.used + now.x.used / 4, 1024)
+        // While this round is built, the next one is read, and the one before is checked and written.
+        let (next, put, done) = scope {
+            let a = fork { if over { nothing(sum) } else { ready(fd, at, ask, size, round, sum)? } }
+            let b = fork { put_or(d, made, id) }
+            let c: std.Result<(), slab.Refused> = try r.round(now.f, now.x, mut w)
+            (std.tasks.Task.join(move a), std.tasks.Task.join_ok(move b), move c)
+        }
+        let _ = done?
+        match put { .Yes => {}, .Failed(code) => { fail std.os.Errno { code } }, .Bad(at) => { fail slab.Damaged { at } } }
+        now = next?
+        d.size += made.len()
+        made = w.swap(move made)
+    }
+    w.close()?
+    made.push_bytes(w.take())
+    d.put(made, id)?
+    d.size += made.len()
+    (r.told(size - at), d.save(to, false)?)
+}
+
+/// How writing part of a draft went. Work that runs beside other work can only fail in one way.
+enum Put { Yes, Failed(i32), Bad(u64) }
+fn put_or(d: slab.Draft, b: Vec<u8>, id: u64) -> Put needs { std.tasks.Tasks, std.os.Libc } { try { d.put(b, id)?; .Yes } catch { std.os.Errno { code } => .Failed(code), slab.Damaged { at } => .Bad(at) } }
+
+/// Part of a file, and what's in it.
+struct Ready { f: Vec<u8>, x: Round }
+fn nothing(sum: u32) -> Ready needs { std.tasks.Tasks } { Ready { f: [], x: scan([], true, 0, sum) } }
+
+/// Reads about `ask` bytes from `at`, or however many it takes to have one whole record.
+fn ready(fd: std.os.Fd, at: u64, ask: u64, size: u64, round: u64, sum: u32) -> Ready needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno } {
+    let n: u64 = std.num.min(ask, size - at)
+    loop {
+        let f: Vec<u8> = slab.read_span(fd, at, n)?
+        let x: Round = scan(f, at + n == size, round, sum)
+        if x.used > 0 || x.over { return Ready { f: move f, x: move x } }
+        if n < 9 { n = std.num.min(1024, size - at); continue }
+        n = 9 + std.num.min(std.bytes.load_u64_le(f, 1), size)
+        // It's bigger than what's left, so the file was cut short.
+        if n > size - at { return nothing(sum) }
+    }
+}
+
+/// Some records, and the chunks among them unpacked. `used` is how many bytes they take up, and `sum`
+/// the check value of the file up to there. After the last ones it's `over`, whether or not the file
+/// ended the way it should.
+struct Round { records: Vec<(u8, u64, u64)>, chunks: Vec<Chunk>, used: u64, sum: u32, over: bool, ended: bool, doubtful: bool }
+
+/// Finds about `round` bytes' worth of records from the start of `f`. Unless it's `last`, there's more
+/// file after `f`. None at all means the first one isn't all there.
+fn scan(f: [u8], last: bool, round: u64, sum: u32) -> Round needs { std.tasks.Tasks } {
+    let x: Round = Round { records: [], chunks: [], used: 0, sum, over: false, ended: false, doubtful: false }
+    let packs: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let size: u64 = 0
+    while size < round || at == 0 {
+        let was: u64 = at
+        let .Ok((op, from)) = try record_at(f, mut at) else { at = was; x.over = last; break }
+        if op == 15 {
+            x.over = true
+            x.ended = true
+            let crc: u32 = if at - from >= 4 { std.bytes.load_u32_le(f, from) } else { 0 }
+            x.doubtful = crc != 0 && std.hash.crc32_from(sum, f[0..was]) != crc
+            break
+        }
+        x.records.push((op, from, at))
+        size += at - from
+        if op == 6 { packs.push((from, at)); if at - from >= 24 { size += std.num.min(std.bytes.load_u64_le(f, from + 16), round) } }
+    }
+    x.used = at
+    if !x.over { x.sum = std.hash.crc32_from(sum, f[0..at]) }
+    x.chunks = std.tasks.par_map_dynamic(packs, 1) { p => unpack(f, p.0, p.1) }
+    x
+}
+
+fn Reading.new(name: str, mut w: slab.Writer) -> Reading fails { slab.Refused } {
+    let n: u32 = w.record(slab.Recording { app: "mcap", name: name.clone(), is_layout: false, notes: [] }, .None)?
+    Reading { known: [], topics: [], slots: Vec.filled(65536, 0u32), recording: n, others: [], extras: [.None, .None], noted: [[], []], bad: 0, jobs: [], left: [], spare: [], over: false, ended: false, doubtful: false }
+}
+
+/// Does the records that were found in `f`, and builds every block that's ready.
+fn Reading.round(mut r: Reading, f: [u8], x: Round, mut w: slab.Writer) needs { std.tasks.Tasks } fails { slab.Refused } {
+    let next: u64 = 0
+    for q in x.records {
+        // Its length was fine, so whatever is wrong with it, the next one can be read.
+        let good: bool = try {
+            if q.0 == 6 { next += 1; r.chunk(f, x.chunks[next - 1], (next - 1).to_u32() + CHUNKS, mut w)? }
+            else { r.record(q.0, f, q.1, q.2, mut w)? }
+            true
+        } catch { slab.Damaged { .. } => false, slab.Refused { why } => { fail slab.Refused { why } } }
+        if !good { r.bad += 1 }
+    }
+    r.over = x.over; r.ended = x.ended; r.doubtful = x.doubtful
+    if r.over { for k in 0..r.topics.len() { r.settle(k) } }
+    r.build(f, x.chunks, mut w)?
+    r.keep(f, x.chunks)
+}
+
+/// How it went. `rest` is how much of the file came after the last record we could use.
+fn Reading.told(r: Reading, rest: u64) -> Imported {
+    let t: Imported = Imported { messages: 0, bytes: 0, fixes: 0, fix_bytes: 0, kept: 0, lines: "", rows: 0, bad: r.bad, cut: if r.ended { 0 } else { rest }, ended: r.ended, trailer: rest, doubtful: r.doubtful }
+    for k in 0..r.topics.len() {
+        let m: view slab.Messages = r.topics[k].m
+        if r.topics[k].rows.is_some() { t.rows += m.count; continue }
+        t.messages += m.count; t.fixes += m.fixes; t.fix_bytes += m.fix_bytes; t.kept += m.kept
+        if m.fixes + m.kept > 0 { t.lines.push("  ${m.schema.path}: ${m.count} messages, ${m.fixes} fixed with ${m.fix_bytes} bytes, ${m.kept} kept whole\n") }
+    }
+    t
+}
+
+/// The bytes of a round's buffer.
+fn buffer(f: [u8], left: Vec<u8>, chunks: Vec<Chunk>, n: u32) -> [u8] {
+    if n == FILE { return f }
+    if n == LEFT { return left[0..left.len()] }
+    match chunks[(n - CHUNKS).to_u64()] { .Out(b) => b[0..b.len()], _ => f[0..0] }
+}
+
+/// What a topic has waiting becomes a block.
+fn Reading.settle(mut r: Reading, k: u64) {
+    if r.topics[k].waiting.len() == 0 { return }
+    r.jobs.push(Job { topic: k, spots: std.mem.take(mut r.topics[k].waiting), bytes: r.topics[k].bytes, cols: [] })
+    r.topics[k].bytes = 0
+    if !r.topics[k].kin.is_empty() { r.topics[k].times = std.Set.new() }
+}
+
+/// Builds and packs every block that's ready, on every core, then adds them in order.
+fn Reading.build(mut r: Reading, f: [u8], chunks: Vec<Chunk>, mut w: slab.Writer) needs { std.tasks.Tasks } fails { slab.Refused } {
+    let all: Vec<Job> = std.mem.take(mut r.jobs)
+    let read: Vec<(Vec<slab.Column>, u64)> = std.tasks.par_map_dynamic(all, 1) { j => rows_of(r.topics[j.topic], j, f, r.left, chunks) }
+    let jobs: Vec<Job> = []
+    let i: u64 = 0
+    for x in move read {
+        let (cols, bad) = move x
+        let spots: Vec<Spot> = std.mem.take(mut all[i].spots)
+        r.bad += bad
+        // If none of its rows are any good, there's no block.
+        if bad == 0 || bad < spots.len() { jobs.push(Job { topic: all[i].topic, spots: move spots, bytes: all[i].bytes, cols: move cols }) }
+        i += 1
+    }
+    let channels: Vec<u32> = []
+    for j in jobs { channels.push(r.topics[j.topic].m.number(mut w)?) }
+    let p: slab.Turns = w.turns(channels)
+    // The biggest first, so that there isn't one left to wait for at the end. They're still added in order.
+    p.lines.sort_by { a, b => size_of(jobs, b).cmp(size_of(jobs, a)) }
+    let made: Vec<Vec<slab.Made<Count>>> = std.tasks.par_map_dynamic(p.lines, 1) { l => make_line(r.topics[jobs[l[0]].topic].m, w, jobs, p, l, f, r.left, chunks) }
+    let done: Vec<Count> = w.place_all(p, move made)?
+    for k in 0..jobs.len() { r.topics[jobs[k].topic].m.tally(if jobs[k].cols.len() > 0 { jobs[k].cols[0].len() } else { jobs[k].spots.len() }, done[k].fixes, done[k].fix_bytes, done[k].kept) }
+}
+
+fn size_of(jobs: Vec<Job>, l: Vec<u64>) -> u64 { let n: u64 = 0; for i in l { n += jobs[i].bytes }; n }
+
+fn make_line(like: slab.Messages, w: slab.Writer, jobs: Vec<Job>, p: slab.Turns, l: Vec<u64>, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> Vec<slab.Made<Count>> needs { std.tasks.Tasks } {
+    let out: Vec<slab.Made<Count>> = [make(like, w, jobs[l[0]], p.start(l[0]), f, left, chunks)]
+    let rest: Vec<slab.Made<Count>> = std.tasks.par_map_dynamic(l.slice(1, l.len()), 1) { i => make(like, w, jobs[i], p.after(i, out[0]), f, left, chunks) }
+    for m in move rest { out.push(move m) }
+    out
+}
+
+/// Reads the messages of a job that are really rows of something else, and counts the ones that turn out not to be.
+fn rows_of(t: Topic, j: Job, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> (Vec<slab.Column>, u64) {
+    let .Some(k) = t.rows else { return ([], 0) }
+    let cols: Vec<slab.Column> = []
+    let least: u64 = 0
+    for x in t.m.schema.fields { cols.push(slab.Column.blank(x)); least = std.num.max(least, x.least()) }
+    // Short rows can stand for a lot of nulls, if whoever wrote this wants us to run out of memory.
+    if least >= slab.MAX_BLOB_BYTES / j.spots.len() { return ([], j.spots.len()) }
+    let spare: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad: u64 = 0
+    for s in j.spots { if !k.take(buffer(f, left, chunks, s.buffer)[s.at..s.at + s.len], t.m.schema.clocks.to_u64(), mut cols, mut spare) { bad += 1 } }
+    (move cols, bad)
+}
+
+fn make(like: slab.Messages, w: slab.Writer, j: Job, start: slab.Start, f: [u8], left: Vec<u8>, chunks: Vec<Chunk>) -> slab.Made<Count> {
+    if j.cols.len() > 0 {
+        let .Some(c) = like.channel else { return .No("a channel that isn't described yet") }
+        return try { .Yes(w.pack(c, j.cols, start)?, Count { fixes: 0, fix_bytes: 0, kept: 0 }) } catch { slab.Refused { why } => .No(why) }
+    }
+    let m: slab.Messages = like.another()
+    for s in j.spots { m.push(s.logged, s.published, s.sequence, buffer(f, left, chunks, s.buffer)[s.at..s.at + s.len]) }
+    try { .Yes(m.pack(w, start)?, Count { fixes: m.fixes, fix_bytes: m.fix_bytes, kept: m.kept }) } catch { slab.Refused { why } => .No(why) }
+}
+
+/// Copies messages that are still waiting, before the round's buffers go.
+fn Reading.keep(mut r: Reading, f: [u8], chunks: Vec<Chunk>) {
+    let kept: Vec<u8> = std.mem.take(mut r.spare)
+    kept.clear()
+    for k in 0..r.topics.len() {
+        for i in 0..r.topics[k].waiting.len() {
+            let s: Spot = r.topics[k].waiting[i]
+            r.topics[k].waiting[i].buffer = LEFT
+            r.topics[k].waiting[i].at = kept.len()
+            kept.push_bytes(buffer(f, r.left, chunks, s.buffer)[s.at..s.at + s.len])
+        }
+    }
+    r.spare = std.mem.replace(mut r.left, move kept)
+}
+
+/// What kind of record comes next and where it starts. `at` moves to its end.
+fn record_at(b: [u8], mut at: u64) -> (u8, u64) fails { slab.Damaged } {
+    let op: u8 = b[need(b, mut at, 1)?]
+    let size: u64 = u64_of(b, mut at)?
+    (op, need(b, mut at, size)?)
+}
+
+/// Unpacks the chunk at `a..b`.
+fn unpack(f: [u8], a: u64, b: u64) -> Chunk { try { unpack_or(f, a, b)? } catch { slab.Damaged { .. } => .Bad, slab.Refused { why } => .No(why) } }
+
+fn unpack_or(f: [u8], a: u64, b: u64) -> Chunk fails { slab.Damaged, slab.Refused } {
+    let x: [u8] = f[a..b]
+    let i: u64 = 0
+    let _ = need(x, mut i, 16)?
+    let full: u64 = u64_of(x, mut i)?
+    let crc: u32 = u32_of(x, mut i)?
+    let how: str = text_of(x, mut i)?
+    let n: u64 = u64_of(x, mut i)?
+    let k: u64 = need(x, mut i, n)?
+    if full > 2_000_000_000 { fail slab.Damaged { at: k } }
+    let raw: Vec<u8> = []
+    if how == "zstd" { raw = std.compress.zstd.decompress(x[k..k + n], full) catch { _ => { fail slab.Damaged { at: k } } } }
+    else if how == "lz4" { unframe(x[k..k + n], full, mut raw)? }
+    else if how != "" { fail slab.Refused { why: "a kind of packing we don't know" } }
+    let b: [u8] = if how == "" { x[k..k + n] } else { raw[0..raw.len()] }
+    // 0 means whoever wrote it didn't work it out.
+    if b.len != full || (crc != 0 && std.hash.crc32(b) != crc) { fail slab.Damaged { at: k } }
+    if how == "" { .Here(a + k, a + k + n) } else { .Out(move raw) }
+}
+
+/// Goes through the records in a chunk. `n` is its buffer.
+fn Reading.chunk(mut r: Reading, f: [u8], c: Chunk, n: u32, mut w: slab.Writer) fails { slab.Damaged, slab.Refused } {
+    match c {
+        .Bad => { fail slab.Damaged { at: 0 } },
+        .No(why) => { fail slab.Refused { why: why.clone() } },
+        .Here(a, b) => { let at: u64 = a; while at < b { let (op, from) = record_at(f[0..b], mut at)?; r.inside(op, f, from, at, FILE, mut w)? } },
+        .Out(b) => { let at: u64 = 0; while at < b.len() { let (op, from) = record_at(b, mut at)?; r.inside(op, b, from, at, n, mut w)? } },
+    }
+}
+
+/// The record at `a..z` of the file, outside any chunk.
+fn Reading.record(mut r: Reading, op: u8, f: [u8], a: u64, z: u64, mut w: slab.Writer) fails { slab.Damaged, slab.Refused } {
+    let x: [u8] = f[a..z]
+    let i: u64 = 0
+    if op == 9 {
+        let (logged, made) = (u64_of(x, mut i)?, u64_of(x, mut i)?)
+        let (name, media) = (text_of(x, mut i)?, text_of(x, mut i)?)
+        let n: u64 = u64_of(x, mut i)?
+        let k: u64 = need(x, mut i, n)?
+        let crc: u32 = u32_of(x, mut i)?
+        if crc != 0 && std.hash.crc32(x[0..i - 4]) != crc { fail slab.Damaged { at: k } }
+        let c: Vec<slab.Column> = [slab.Column.new(.I64), slab.Column.new(.I64), slab.Column.new(.Text), slab.Column.new(.Text), slab.Column.new(.Bytes)]
+        c[0].push_bits(logged); c[1].push_bits(made); c[2].push_blob(std.bytes.of_str(name)); c[3].push_blob(std.bytes.of_str(media)); c[4].push_blob(x[k..k + n])
+        r.extra(0, attached_schema(), c, mut w)?
+    } else if op == 12 {
+        let name: str = text_of(x, mut i)?
+        let end: u64 = u32_of(x, mut i)?.to_u64() + i
+        let s: slab.Schema = metadata_schema()
+        let c: Vec<slab.Column> = []
+        for f in s.fields { c.push(slab.Column.blank(f)) }
+        c[0].push_blob(std.bytes.of_str(name))
+        if name == NOTED_ON { if noted_there(x[i..end])? is .Some(q) { r.noted[q.0] = q.1.clone(); r.extras[q.0] = .None; return } }
+        let n: u32 = 0
+        while i < end { for k in 1..3 { c[k].kids[0].push_blob(std.bytes.of_str(text_of(x, mut i)?)) }; n += 1 }
+        for k in 1..3 { c[k].ends.push_u32_le(n) }
+        r.extra(1, s, c, mut w)?
+    } else if op == 0 || (op > 15 && op < 128) { fail slab.Damaged { at: 0 } }
+    else { r.inside(op, f, a, z, FILE, mut w)? }
+}
+
+/// Whether they're about attachments or metadata, and what's noted on those. Nothing if it isn't one of our records.
+priv fn noted_there(b: [u8]) -> Option<(u64, Vec<(str, str)>)> fails { slab.Damaged } {
+    let (at, all): (u64, Vec<(str, str)>) = (0, [])
+    while at < b.len { let key: str = text_of(b, mut at)?; let value: str = text_of(b, mut at)?; all.push((move key, move value)) }
+    if all.len() < 2 || all[0].0 != "path" { return .None }
+    let which: u64 = if all[0].1 == ATTACHED { 0 } else if all[0].1 == METADATA { 1 } else { return .None }
+    for x in all[1..] { if x.0 != slab.UNORDERED && x.0 != slab.MAYBE { return .None } }
+    .Some((which, all[1..].to_vec()))
+}
+
+fn Reading.extra(mut r: Reading, which: u64, s: slab.Schema, c: Vec<slab.Column>, mut w: slab.Writer) fails { slab.Refused } {
+    if r.extras[which].is_none() { let d: slab.Schema = s.clone(); d.recording = r.recording; for x in r.noted[which] { d.notes.push(x.clone()) }; r.extras[which] = .Some(w.describe(d)?) }
+    let _ = w.add(r.extras[which] ?? 0, c)?
+}
+
+/// Records that can also be in a chunk. This one is at `a..z` of buffer `n`, which is `b`.
+fn Reading.inside(mut r: Reading, op: u8, b: [u8], a: u64, z: u64, n: u32, mut w: slab.Writer) fails { slab.Damaged, slab.Refused } {
+    let x: [u8] = b[a..z]
+    let i: u64 = 0
+    if op == 5 {
+        let id: u16 = u16_of(x, mut i)?
+        let sequence: u32 = u32_of(x, mut i)?
+        let logged: u64 = u64_of(x, mut i)?
+        let published: u64 = u64_of(x, mut i)?
+        let slot: u32 = r.slots[id.to_u64()]
+        if slot == 0 { fail slab.Damaged { at: 0 } }
+        let k: u64 = slot.to_u64() - 1
+        if !r.topics[k].kin.is_empty() { r.go_first(k, logged.to_i64(), published.to_i64()) }
+        r.topics[k].waiting.push(Spot { logged: logged.to_i64(), published: published.to_i64(), sequence, buffer: n, at: a + i, len: x.len - i })
+        r.topics[k].bytes += x.len - i
+        // Most rows are smaller than most messages.
+        let most: u64 = if r.topics[k].rows.is_some() { 16 } else { 1 }
+        if slab.enough(r.topics[k].waiting.len() / most, r.topics[k].bytes) { r.settle(k) }
+    } else if op == 3 {
+        let id: u16 = u16_of(x, mut i)?
+        let name: str = text_of(x, mut i)?
+        let encoding: str = text_of(x, mut i)?
+        let n: u64 = u32_of(x, mut i)?.to_u64()
+        let k: u64 = need(x, mut i, n)?
+        for q in r.known { if q.id == id { return } }
+        let d: slab.Definition = slab.Definition { name, encoding, data: x[k..k + n].to_vec() }
+        // Ours say what rows look like in JSON, and there's no more use for that once they're rows again.
+        if !d.is_ours() { let _ = w.define(d)? }
+        r.known.push(Known { id, d: move d })
+    } else if op == 4 {
+        let id: u16 = u16_of(x, mut i)?
+        if r.slots[id.to_u64()] > 0 { return }
+        let of: u16 = u16_of(x, mut i)?
+        let topic: str = text_of(x, mut i)?
+        let encoding: str = text_of(x, mut i)?
+        let end: u64 = u32_of(x, mut i)?.to_u64() + i
+        let notes: Vec<(str, str)> = []
+        while i < end { let key: str = text_of(x, mut i)?; notes.push((key, text_of(x, mut i)?)) }
+        let d: Option<slab.Definition> = .None
+        for q in r.known { if q.id == of { d = .Some(q.d.clone()) } }
+        if of != 0 && d.is_none() { fail slab.Damaged { at: 0 } }
+        let (from, ours): (u32, bool) = r.whose(mut notes, mut w)?
+        let was: Option<slab.Schema> = if encoding == "json" { what(notes) } else { .None }
+        if was is .Some(s) {
+            s.recording = from
+            let m: slab.Messages = slab.Messages.new(topic, from, encoding, .None, [])
+            m.channel = .Some(w.describe(s)?)
+            r.topics.push(Topic { id, rows: .Some(slab.Keys.of(s.fields)), m, waiting: [], bytes: 0, kin: [], times: std.Set.new() })
+            r.topics[r.topics.len() - 1].m.schema = move s
+        } else {
+            if d is .Some(x) { if x.is_ours() { let _ = w.define(x)? } }
+            let m = slab.Messages.new(topic, from, encoding, d, notes)
+            read_units(mut m.schema, ours)?
+            r.topics.push(Topic { id, m: move m, rows: .None, waiting: [], bytes: 0, kin: [], times: std.Set.new() })
+        }
+        r.slots[id.to_u64()] = r.topics.len().to_u32()
+        r.meet()
+    }
+}
+
+/// Finds channels that a reader puts in order together with the newest one: those of the same path, and a clear on a path
+/// above with what it's about.
+fn Reading.meet(mut r: Reading) {
+    let n: u64 = r.topics.len() - 1
+    let s: slab.Schema = r.topics[n].m.schema.clone()
+    if s.ids || s.role != slab.READINGS { return }
+    for i in 0..n {
+        let x: slab.Schema = r.topics[i].m.schema.clone()
+        if x.ids || x.role != slab.READINGS || x.recording != s.recording { continue }
+        if x.path == s.path || (x.find(slab.CLEAR).is_some() && slab.under(s.path, x.path)) || (s.find(slab.CLEAR).is_some() && slab.under(x.path, s.path)) {
+            r.topics[i].kin.push(n)
+            r.topics[n].kin.push(i)
+        }
+    }
+}
+
+/// A block is written once it's full, so a row that came later could end up before one that's still waiting on another
+/// channel. If both are at one moment, that changes which is last. So what's waiting there goes first. Rows in JSON
+/// can have any clock, so for those that's always.
+fn Reading.go_first(mut r: Reading, k: u64, logged: i64, published: i64) {
+    let kin: Vec<u64> = r.topics[k].kin.clone()
+    let rows: bool = r.topics[k].rows.is_some()
+    for i in kin {
+        if r.topics[i].waiting.is_empty() { continue }
+        if rows || r.topics[i].rows.is_some() || r.topics[i].times.contains(logged) || r.topics[i].times.contains(published) { r.settle(i) }
+    }
+    if !rows { let _ = r.topics[k].times.insert(logged); let _ = r.topics[k].times.insert(published) }
+}
+
+fn slab.Definition.is_ours(d: slab.Definition) -> bool { d.encoding == "jsonschema" && d.name.starts_with(OURS) }
+
+fn unpacked(notes: Vec<(str, str)>, key: str) -> Option<Vec<u8>> {
+    for n in notes { if n.0 == key { return try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(n.1), .Standard)?) } catch { std.Malformed { .. } => .None } } }
+    .None
+}
+
+/// The recording a channel is from, if our own export wrote it. Those notes have then done their job.
+fn Reading.whose(mut r: Reading, mut notes: Vec<(str, str)>, mut w: slab.Writer) -> (u32, bool) fails { slab.Refused } {
+    let .Some(b) = unpacked(notes, ABOUT) else { return (r.recording, false) }
+    let .Ok((_, about)) = try slab.read_recording(b) else { return (r.recording, false) }
+    notes.retain { n => n.0 != ABOUT && n.0 != APP && n.0 != RECORDING }
+    for x in r.others {
+        if !x.0.same_run(about) { continue }
+        let out = w.recordings[x.1.to_u64()].clone()
+        let before = out.notes.len()
+        out.add_notes(about)
+        if out.notes.len() > before { let _ = w.record(out, .Some(x.1))? }
+        return (x.1, true)
+    }
+    // The first takes the place of the one that was named after this file.
+    let n: u32 = w.record(about, if r.others.is_empty() { .Some(r.recording) } else { .None })?
+    r.others.push((move about, n))
+    (n, true)
+}
+
+/// MCAP's two nanosecond timestamps don't say where the clock starts.
+/// Only interpret our private channel metadata with a valid recording.
+priv const ELAPSED_CLOCKS: str = "slab:elapsed-clocks"
+
+priv fn read_units(mut s: slab.Schema, ours: bool) fails { slab.Refused } {
+    if !ours { return }
+    let seen = false
+    for n in s.notes {
+        if n.0 != ELAPSED_CLOCKS { continue }
+        if seen || !(n.1 is "log_time" | "publish_time" | "log_time,publish_time") {
+            fail slab.Refused { why: "Conflicting or unknown elapsed clocks on ${s.path}." }
+        }
+        seen = true
+        if n.1 != slab.PUBLISHED { s.fields[0].unit = slab.ELAPSED }
+        if n.1 != slab.LOGGED { s.fields[1].unit = slab.ELAPSED }
+    }
+    if seen { s.notes.retain { n => n.0 != ELAPSED_CLOCKS } }
+}
+
+priv fn elapsed_clocks(s: slab.Schema) -> str fails { slab.Refused } {
+    if s.clocks < 2 || s.fields.len() < 2 { fail slab.Refused { why: "Missing message clocks on ${s.path}." } }
+    let names: Vec<str> = []
+    for i in 0u64..2 {
+        if s.fields[i].unit == slab.UNIX { continue }
+        if s.fields[i].unit != slab.ELAPSED { fail slab.Refused { why: "The message clock on ${s.path} isn't in nanoseconds." } }
+        names.push(if i == 0 { slab.LOGGED.clone() } else { slab.PUBLISHED.clone() })
+    }
+    std.text.join(names, ",")
+}
+
+/// What a channel was before our own export made JSON of it, if it says.
+fn what(notes: Vec<(str, str)>) -> Option<slab.Schema> {
+    let .Some(b) = unpacked(notes, SCHEMA) else { return .None }
+    let .Ok(s) = try slab.read_schema(b) else { return .None }
+    if s.role == slab.DEFINITIONS || s.message.is_some() { .None } else { .Some(move s) }
+}
+
+/// Unpacks an LZ4 frame.
+fn unframe(b: [u8], size: u64, mut out: Vec<u8>) fails { slab.Damaged } {
+    let i: u64 = 0
+    if u32_of(b, mut i)? != 0x184D_2204 { fail slab.Damaged { at: 0 } }
+    let flags: u8 = b[need(b, mut i, 2)?]
+    if flags & 8 != 0 { let _ = need(b, mut i, 8)? }
+    if flags & 1 != 0 { fail slab.Damaged { at: 4 } }
+    let _ = need(b, mut i, 1)?
+    loop {
+        let n: u32 = u32_of(b, mut i)?
+        if n == 0 { return }
+        let len: u64 = (n & 0x7FFF_FFFF).to_u64()
+        let k: u64 = need(b, mut i, len)?
+        if n & 0x8000_0000 != 0 { out.push_bytes(b[k..k + len]) } else { slab.rrd.unlz4_onto(b[k..k + len], size, mut out)? }
+        if flags & 16 != 0 { let _ = need(b, mut i, 4)? }
+    }
+}
+
+fn put_text(mut b: Vec<u8>, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+fn put_blob(mut b: Vec<u8>, x: [u8]) { b.push_u32_le(x.len.to_u32()); b.push_bytes(x) }
+fn put(mut out: Vec<u8>, op: u8, body: [u8]) { out.push(op); out.push_u64_le(body.len); out.push_bytes(body) }
+
+// ---- Writing ----
+
+/// What an MCAP says about itself first.
+fn opening() -> Vec<u8> {
+    let out: Vec<u8> = MAGIC.to_vec()
+    let b: Vec<u8> = []
+    put_text(mut b, ""); put_text(mut b, "slab")
+    put(mut out, 1, b)
+    out
+}
+
+/// How long the rest is, after the check value for everything before it.
+fn ending(sum: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: Vec<u8> = []
+    b.push_u32_le(sum)
+    put(mut out, 15, b)
+    b.clear(); b.push_u64_le(0); b.push_u64_le(0); b.push_u32_le(0)
+    put(mut out, 2, b)
+    out.push_bytes(MAGIC)
+    out
+}
+
+/// Channels that hold what isn't messages have these with their other notes: exactly what the channel was,
+/// and the recording it's from. Both are base64 of what our own files say. The names are there for people.
+priv const SCHEMA: str = "slab:schema"
+priv const ABOUT: str = "slab:about"
+priv const APP: str = "slab:app"
+priv const RECORDING: str = "slab:recording"
+/// And their definitions have a name that starts with this.
+priv const OURS: str = "slab."
+
+/// How a channel's rows become records: messages as they were, JSON, or attachments and metadata.
+enum Way { Message(Option<slab.Codec>), Json(Told), Attached, Noted }
+/// Which clock a row's time comes from, if it has one.
+struct Told { keys: slab.Keys, clock: Option<u64> }
+
+/// A channel that goes in the file. `head` is what has to come before its rows.
+struct Line { part: u64, channel: u64, id: u16, way: Way, head: Vec<u8> }
+
+/// Part of a line: what comes before its rows, or a block of them. The first of those is its row number `from`. If not
+/// all of the block goes in, `runs` are the rows that do.
+struct Piece { line: u64, block: Option<u64>, from: u64, heft: u64, runs: Vec<(u64, u64)> }
+
+/// About how much is made at a time, before it's written.
+priv const HEAP: u64 = 50_331_648
+
+/// What was written, and what an MCAP has no place for.
+pub struct Saved { pub bytes: u64, pub messages: u64,
+    /// Rows that never were messages, and how many channels they're in.
+    pub rows: u64, pub told: u64,
+    /// Messages and rows that were left out, because another of the files has them too. See `mcap_once.blood`.
+    pub repeats: u64,
+    /// Message definitions that no channel uses. They're left out.
+    pub unused: u64,
+    /// How many recordings the messages are from. If it's more than one, the file doesn't say which are whose.
+    pub mixed: u64 }
+
+/// Writes recordings as an MCAP file: plain, one channel after another, with no index. If that changes which row of a moment
+/// is last, the channels say that their order is in doubt. Messages, attachments and
+/// metadata are the same ones as in the file they came from. Everything else becomes messages in JSON, that
+/// `import` knows how to turn back. What several of the recordings are known to share goes in once. It's done a piece at
+/// a time, so the recordings can be any size, and whatever was at `to` is only replaced once the new file is whole.
+pub fn save(parts: Vec<slab.Part>, to: str) -> Saved needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    for p in parts { p.all_here()? }
+    let done: Saved = Saved { bytes: 0, messages: 0, rows: 0, told: 0, repeats: 0, unused: 0, mixed: 0 }
+    let selected: Vec<u64> = slab.capture_inputs(parts)?
+    let n: u64 = 0
+    for i in selected { for s in parts[i].o.schemas { if s.role != slab.DEFINITIONS && !is_extra(s) { n += 1 } } }
+    // Better now than after comparing them all. The first is number 0.
+    if n > 0 { let _ = small(n - 1)? }
+    let once: Once = Once.of(parts, selected)?
+    done.repeats = once.repeats
+    once.note_moves(parts, selected)?
+    let clocks: Clocks = Clocks.of(parts)
+    let lines: Vec<Line> = plan(parts, selected, once, clocks, mut done)?
+    let pieces: Vec<Piece> = cut(parts, lines, once, mut done)?
+    let s: slab.Swap = slab.Swap.file(to)?
+    errdefer s.drop()
+    {
+        let fd: std.os.Fd = s.open()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let pen: Pen = Pen { sum: 0, bytes: 0 }
+        let made: Vec<Vec<u8>> = [opening()]
+        let next: u64 = 0
+        while next < pieces.len() || made.len() > 0 {
+            let to: u64 = next
+            let n: u64 = 0
+            while to < pieces.len() && (to == next || n + pieces[to].heft <= HEAP) { n += pieces[to].heft; to += 1 }
+            // While these are made, the ones before are written.
+            let (now, put) = scope {
+                let a = fork { std.tasks.par_map_dynamic(pieces.slice(next, to), 1) { q => make_records(parts, lines, clocks, q) } }
+                let b: std.Result<(), std.sys.IoError> = try pen.put(s, fd, made)
+                (std.tasks.Task.join_ok(move a), move b)
+            }
+            let _ = put?
+            made = []
+            for x in move now { made.push(slab.Got.out(move x)?) }
+            next = to
+        }
+        pen.put(s, fd, [ending(pen.sum)])?
+        done.bytes = pen.bytes
+        s.place(fd)?
+    }
+    done
+}
+
+/// How big the file is by now, and its check value.
+struct Pen { sum: u32, bytes: u64 }
+
+fn Pen.put(mut o: Pen, s: slab.Swap, fd: std.os.Fd, made: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Small pieces go together.
+    let small: Vec<u8> = []
+    for b in made {
+        o.sum = std.hash.crc32_from(o.sum, b)
+        o.bytes += b.len()
+        if small.len() > 0 && small.len() + b.len() > 65_536 { s.write(fd, small)?; small.clear() }
+        if b.len() > 65_536 { s.write(fd, b)? } else { small.push_bytes(b) }
+    }
+    s.write(fd, small)?
+}
+
+/// Which clock an MCAP's times are on. Every message has one, so rows without get the earliest there is.
+struct Clocks { unit: str, first: i64 }
+
+fn Clocks.of(parts: Vec<slab.Part>) -> Clocks {
+    let c: Clocks = Clocks { unit: slab.UNIX, first: 0 }
+    // If nothing in the recording knows the date, times count from when it started.
+    for unit in [slab.UNIX, slab.ELAPSED] {
+        let first: i64 = std.i64.MAX
+        for p in parts {
+            for s in p.o.schemas {
+                if s.role != slab.READINGS || p.o.recordings[s.recording.to_u64()].is_layout || is_extra(s) { continue }
+                for k in 0..s.clocks.to_u64() {
+                    if s.fields[k].unit != unit { continue }
+                    for b in p.by_channel[s.channel.to_u64()] { if p.o.range(p.o.blocks[b], k) is .Some(r) { first = std.num.min(first, r.1.to_i64()) } }
+                }
+            }
+        }
+        if first < std.i64.MAX { c.unit = unit.clone(); c.first = std.num.max(first, 0); return c }
+    }
+    c
+}
+
+/// When row `i` is, as far as an MCAP is concerned.
+fn Clocks.at(c: Clocks, t: Told, cols: Vec<slab.Column>, i: u64) -> u64 {
+    let at: i64 = c.first
+    if t.clock is .Some(k) { at = cols[k].bits(i).to_i64() }
+    std.num.max(at, 0).to_u64()
+}
+
+/// MCAP counts channels in 16 bits, and definitions too.
+fn small(n: u64) -> u16 fails { slab.Refused } {
+    if n > 65_535 { fail slab.Refused { why: "over 65,535 channels, which is more than fit in an MCAP" } }
+    n.to_u16()
+}
+
+fn definition_record(id: u16, name: str, encoding: str, data: [u8], mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u16_le(id); put_text(mut b, name); put_text(mut b, encoding); b.push_u32_le(data.len.to_u32()); b.push_bytes(data)
+    put(mut out, 3, b)
+}
+
+fn channel_record(id: u16, of: u16, topic: str, encoding: str, notes: Vec<(str, str)>, mut out: Vec<u8>) {
+    let b: Vec<u8> = []
+    b.push_u16_le(id); b.push_u16_le(of); put_text(mut b, topic); put_text(mut b, encoding)
+    let n: Vec<u8> = []
+    for x in notes { put_text(mut n, x.0); put_text(mut n, x.1) }
+    b.push_u32_le(n.len().to_u32()); b.push_bytes(n)
+    put(mut out, 4, b)
+}
+
+/// Which recording something is from, for the notes of its channel.
+fn whose(r: slab.Recording) -> Vec<(str, str)> {
+    [(ABOUT, std.enc.base64_str(r.packed(0), .Standard)), (APP, r.app.clone()), (RECORDING, r.name.clone())]
+}
+
+/// Native MCAP messages normally pass through unchanged. As soon as one
+/// recording needs a provenance note, name all of them so an unlabelled
+/// channel cannot accidentally attach to that same recording on import.
+fn Origins.name_channels(x: Origins, parts: Vec<slab.Part>, selected: Vec<u64>, count: u64, described: bool) -> bool {
+    if count > 1 && described { return true }
+    // Without a name, pieces that go through MCAPs of their own would be separate recordings afterwards.
+    for i in selected { if parts[i].o.schemas.any({ s => s.note(slab.FROM).is_some() && !is_extra(s) }) { return true } }
+    for i in selected { if parts[i].o.schemas.any({ s => has_elapsed_messages(s) }) { return true } }
+    for i in selected { for r in parts[i].o.recordings { if x.doubts.about(r) || r.loss() != "" || r.claims() { return true } } }
+    false
+}
+
+priv fn has_elapsed_messages(s: slab.Schema) -> bool {
+    s.message.is_some() && s.fields.len() >= 2 && (s.fields[0].unit == slab.ELAPSED || s.fields[1].unit == slab.ELAPSED)
+}
+
+priv fn Origins.message_notes(x: Origins, part: u64, o: slab.Opened, s: slab.Schema, apart: bool) -> Vec<(str, str)> fails { slab.Refused } {
+    let elapsed = elapsed_clocks(s)?
+    let notes: Vec<(str, str)> = s.notes.clone()
+    if !apart { return move notes }
+    if notes.any({ n => n.0 == ELAPSED_CLOCKS }) { fail slab.Refused { why: "${s.path} already has a note named $ELAPSED_CLOCKS." } }
+    for n in move whose(x.recording(part, o, s)) { notes.push(move n) }
+    if elapsed != "" { notes.push((ELAPSED_CLOCKS, move elapsed)) }
+    notes
+}
+
+/// What to say of the recordings that channels are from. An MCAP has no other place for it, so what a file notes on a
+/// recording it has no channels of goes on the ones other files have. `silent` are those.
+/// `settled` are what's left of the receipts, where rows were left out.
+struct Origins { doubts: slab.Doubts, silent: Vec<slab.Recording>, settled: std.Map<(u64, u32), slab.Standing> }
+
+fn Origins.of(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once) -> Origins needs { std.os.Libc, slab.Mem } {
+    let x: Origins = Origins { doubts: slab.doubts_in(parts), silent: [], settled: once.settled.clone() }
+    for i in selected {
+        let o: view slab.Opened = parts[i].o
+        for j in 0..o.recordings.len() {
+            if !o.schemas.any({ s => s.recording.to_u64() == j && s.role != slab.DEFINITIONS && !is_extra(s) }) { x.silent.push(o.recordings[j].clone()) }
+        }
+    }
+    x
+}
+
+/// `s` is a channel of file `part`.
+fn Origins.recording(x: Origins, part: u64, o: slab.Opened, s: slab.Schema) -> slab.Recording {
+    let r: slab.Recording = o.recordings[s.recording.to_u64()].clone()
+    if r.claims() { if x.settled.lookup((part, s.recording)) is .Some(left) { r.restate(left) } }
+    for y in x.silent { if y.same_run(r) { r.add_notes(y) } }
+    r.for_copy(x.doubts.about(r))
+}
+
+/// Every channel there's going to be.
+fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, mut done: Saved) -> Vec<Line> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let kit: slab.Kit = slab.Kit.new()
+    let from: std.Set<(str, str)> = std.Set.new()
+    for i in selected {
+        let p: view slab.Part = parts[i]
+        for s in p.o.schemas {
+            if s.role == slab.DEFINITIONS || is_extra(s) { continue }
+            let r: view slab.Recording = p.o.recordings[s.recording.to_u64()]
+            let _ = from.insert((r.app.clone(), r.name.clone()))
+            if s.message.is_none() { done.told += 1 }
+        }
+    }
+    // Delivery warnings must stay with the right recording.
+    let origins: Origins = Origins.of(parts, selected, once)
+    let apart: bool = origins.name_channels(parts, selected, from.len(), done.told > 0)
+    if !apart { done.mixed = from.len() }
+    let out: Vec<Line> = []
+    let keys: Vec<u64> = []
+    for i in selected {
+        let p: view slab.Part = parts[i]
+        for s in p.o.schemas {
+            let .Some(m) = s.message else { continue }
+            let codec: Option<slab.Codec> = slab.codec_for(parts, s, mut kit)?
+            let head: Vec<u8> = []
+            let of: u16 = 0
+            for j in 0..keys.len() { if keys[j] == m.definition { of = small(j + 1)? } }
+            if of == 0 && m.definition != 0 {
+                let .Some(d) = slab.definition(parts, m.definition, mut kit)? else { fail slab.Damaged { at: 0 } }
+                keys.push(m.definition)
+                of = small(keys.len())?
+                definition_record(of, d.name, d.encoding, d.data, mut head)
+            }
+            let notes = origins.message_notes(i, p.o, once.channel(i, s), apart)?
+            let id: u16 = small(out.len())?
+            channel_record(id, of, s.path, m.encoding, notes, mut head)
+            out.push(Line { part: i, channel: s.channel.to_u64(), id, way: .Message(move codec), head: move head })
+        }
+    }
+    done.unused = unused(parts, keys)?
+    let of: u64 = keys.len()
+    for i in selected {
+        for s in parts[i].o.schemas {
+            if s.role == slab.DEFINITIONS || s.message.is_some() || is_extra(s) { continue }
+            of += 1
+            out.push(json_line(origins.recording(i, parts[i].o, s), i, once.channel(i, s), clocks, small(out.len())?, small(of)?))
+        }
+    }
+    for i in selected { for s in parts[i].o.schemas { if is_extra(s) { out.push(Line { part: i, channel: s.channel.to_u64(), id: 0, way: if s.path == ATTACHED { .Attached } else { .Noted }, head: noted_on(once.channel(i, s)) }) } } }
+    out
+}
+
+/// The record that says what's in doubt about attachments or metadata. Mostly that's nothing, and there's none.
+priv fn noted_on(s: slab.Schema) -> Vec<u8> {
+    let n: Vec<u8> = []
+    for key in [slab.UNORDERED, slab.MAYBE] { if s.note(key) is .Some(v) { put_text(mut n, key); put_text(mut n, v) } }
+    let out: Vec<u8> = []
+    if n.is_empty() { return out }
+    let (b, m): (Vec<u8>, Vec<u8>) = ([], [])
+    put_text(mut b, NOTED_ON)
+    put_text(mut m, "path"); put_text(mut m, s.path); m.push_bytes(n)
+    put_blob(mut b, m)
+    put(mut out, 12, b)
+    out
+}
+
+/// How many definitions there are that aren't one of these.
+fn unused(parts: Vec<slab.Part>, keys: Vec<u64>) -> u64 needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    let shelf: slab.Shelf = slab.Shelf.new()
+    let seen: std.Set<u64> = std.Set.new()
+    let n: u64 = 0
+    for k in keys { let _ = seen.insert(k) }
+    for p in parts {
+        for s in p.o.schemas {
+            if s.role != slab.DEFINITIONS { continue }
+            for b in p.by_channel[s.channel.to_u64()] {
+                let c: Vec<slab.Column> = p.columns(p.o.blocks[b], 0, 1, mut shelf)?
+                for i in 0..c[0].len() { if seen.insert(c[0].bits(i)) { n += 1 } }
+            }
+        }
+    }
+    n
+}
+
+fn json_line(r: slab.Recording, part: u64, s: slab.Schema, clocks: Clocks, id: u16, of: u16) -> Line {
+    let path: str = if s.path.starts_with("/") { s.path.clone() } else { "/${s.path}" }
+    let topic: str = if r.is_layout { "/layout$path" } else { s.path.clone() }
+    let fields: Vec<slab.Field> = s.fields.clone()
+    let keys: slab.Keys = slab.Keys.of(fields)
+    let head: Vec<u8> = []
+    definition_record(of, "${OURS}Row", "jsonschema", keys.schema(topic, "A row of something that never was messages. A field that's missing has no value. Numbers that JSON has no way to write are text: NaN, Infinity and -Infinity.", fields), mut head)
+    // The numbers it has in this file mean nothing in the next one.
+    let same: slab.Schema = s.clone()
+    same.channel = 0
+    same.recording = 0
+    let notes: Vec<(str, str)> = [(SCHEMA, std.enc.base64_str(same.packed(), .Standard))]
+    for x in move whose(r) { notes.push(move x) }
+    // What the channel and the recording say about themselves is in there too, but this way anyone can read it.
+    for l in [s.notes.clone(), r.notes.clone()] { for x in l { let had: bool = false; for n in notes { if n.0 == x.0 { had = true } }; if !had { notes.push((x.0.clone(), x.1.clone())) } } }
+    channel_record(id, of, topic, "json", notes, mut head)
+    let clock: Option<u64> = .None
+    for k in 0..s.clocks.to_u64() { if clock.is_none() && s.fields[k].unit == clocks.unit { clock = .Some(k) } }
+    Line { part, channel: s.channel.to_u64(), id, way: .Json(Told { keys: move keys, clock }), head: move head }
+}
+
+/// Splits what there is to write into pieces.
+fn cut(parts: Vec<slab.Part>, lines: Vec<Line>, once: Once, mut done: Saved) -> Vec<Piece> needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let rooms: Vec<Vec<u64>> = []
+    for p in parts {
+        let every: Vec<slab.Got<u64>> = std.tasks.par_map_dynamic(p.o.blocks, 16) { k => room(p, k) }
+        let l: Vec<u64> = []
+        for x in move every { l.push(slab.Got.out(move x)?) }
+        rooms.push(move l)
+    }
+    let out: Vec<Piece> = []
+    for i in 0..lines.len() {
+        let l: view Line = lines[i]
+        let p: view slab.Part = parts[l.part]
+        out.push(Piece { line: i, block: .None, from: 0, heft: l.head.len(), runs: [] })
+        let from: u64 = 0
+        for b in p.by_channel[l.channel] {
+            let (n, runs) = once.goes_in(l.part, b, p.o.blocks[b].rows.to_u64())
+            if n == 0 { continue }
+            // As text, numbers are longer, and every row has all the keys.
+            let heft: u64 = match l.way { .Json(t) => { let k: u64 = 64; for q in t.keys.quoted { k += q.len() }; rooms[l.part][b] * 3 + n * k }, _ => rooms[l.part][b] + n * 31 }
+            out.push(Piece { line: i, block: .Some(b), from, heft, runs: move runs })
+            from += n
+        }
+        match l.way { .Json(_) => { done.rows += from }, .Message(_) => { done.messages += from }, _ => {} }
+    }
+    out
+}
+
+fn room(p: slab.Part, k: slab.Block) -> slab.Got<u64> needs { std.os.Libc, slab.Mem } {
+    try {
+        let shelf: slab.Shelf = slab.Shelf.new()
+        let n: u64 = 0
+        for c in p.listing(k, mut shelf)? { n += c.room() }
+        .Yes(n)
+    } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+fn make_records(parts: Vec<slab.Part>, lines: Vec<Line>, clocks: Clocks, q: Piece) -> slab.Got<Vec<u8>> needs { std.os.Libc, slab.Mem } {
+    let l: view Line = lines[q.line]
+    let .Some(b) = q.block else { return .Yes(l.head.clone()) }
+    let p: view slab.Part = parts[l.part]
+    let k: slab.Block = p.o.blocks[b]
+    let s: view slab.Schema = p.o.schemas[l.channel]
+    try {
+        let shelf: slab.Shelf = slab.Shelf.new()
+        let c: Vec<slab.Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
+        if q.runs.len() > 0 { c = thinned(c, q.runs) }
+        .Yes(match l.way {
+            .Message(codec) => messages(s, c, codec, l.id, q.heft)?,
+            .Json(t) => told(c, t, clocks, l.id, q),
+            .Attached => attachments(c),
+            .Noted => metadata(c),
+        })
+    } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+/// Starts a message. How long it is comes later, from `sized`.
+fn start(mut out: Vec<u8>, id: u16, sequence: u32, logged: u64, published: u64) -> u64 {
+    out.push(5); out.push_u64_le(0)
+    let from: u64 = out.len()
+    out.push_u16_le(id); out.push_u32_le(sequence); out.push_u64_le(logged); out.push_u64_le(published)
+    from
+}
+fn sized(mut out: Vec<u8>, from: u64) { let n: u64 = out.len() - from; std.bytes.store_u64_le(mut out.items, from - 8, n) }
+
+/// The messages in a block, as they were. `codec` puts them back together, if they were ever taken apart.
+fn messages(s: slab.Schema, c: Vec<slab.Column>, codec: Option<slab.Codec>, id: u16, heft: u64) -> Vec<u8> fails { slab.Damaged } {
+    let (.Some(sequence), .Some(fix)) = (s.find(slab.SEQUENCE), s.find(slab.FIX)) else { fail slab.Damaged { at: 0 } }
+    if codec is .Some(x) { if x.top.len() + 4 != c.len() { fail slab.Damaged { at: 0 } } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(heft)
+    for i in 0..c[0].len() {
+        let from: u64 = start(mut out, id, c[sequence].bits(i).to_u32(), c[0].bits(i), c[1].bits(i))
+        if codec is .Some(x) { x.give(c, 2, i, mut out) }
+        if !c[fix].is_null(i) {
+            let made: Vec<u8> = out[from + 22..out.len()].to_vec()
+            out.truncate(from + 22)
+            out.push_bytes(slab.fixed(move made, c[fix].blob(i))?)
+        }
+        sized(mut out, from)
+    }
+    out
+}
+
+/// The rows of a block as messages in JSON.
+fn told(c: Vec<slab.Column>, t: Told, clocks: Clocks, id: u16, q: Piece) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(q.heft)
+    for i in 0..c[0].len() {
+        let at: u64 = clocks.at(t, c, i)
+        b.push_byte(5); b.push_u64_le(0)
+        let from: u64 = b.len()
+        b.push_u16_le(id); b.push_u32_le(((q.from + i) & 0xFFFF_FFFF).to_u32()); b.push_u64_le(at); b.push_u64_le(at)
+        t.keys.put(c, i, mut b)
+        let n: u64 = b.len() - from
+        b.put_u64_le(from - 8, n)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn attachments(c: Vec<slab.Column>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..c[0].len() {
+        let b: Vec<u8> = []
+        b.push_u64_le(c[0].bits(i)); b.push_u64_le(c[1].bits(i))
+        for x in 2..4 { put_blob(mut b, c[x].blob(i)) }
+        let t: Vec<u8> = c[4].blob(i)
+        b.push_u64_le(t.len()); b.push_bytes(t)
+        b.push_u32_le(std.hash.crc32(b))
+        put(mut out, 9, b)
+    }
+    out
+}
+
+fn metadata(c: Vec<slab.Column>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..c[0].len() {
+        let b: Vec<u8> = []
+        put_blob(mut b, c[0].blob(i))
+        let m: Vec<u8> = []
+        let (a, z) = c[1].range_at(i)
+        for j in a..z { for x in 1..3 { put_blob(mut m, c[x].kids[0].blob(j)) } }
+        put_blob(mut b, m)
+        put(mut out, 12, b)
+    }
+    out
+}

@@ -1,0 +1,970 @@
+/// `compare` against a slow model: every value of a small recording as a line of text, and a line for the order
+/// wherever values share a moment. Two recordings are the same if their lines are.
+namespace slab
+
+/// A row, by names. `lump` rows count whole.
+struct PlainRow { of: str, path: str, role: u8, lump: bool, clocks: Vec<(str, i64)>, id: (u64, u64), vals: Vec<(str, str)> }
+
+/// A value as text. Any NaN is the same.
+fn say_plainly(c: Column, i: u64, mut out: str) {
+    if c.is_null(i) { out.push("~"); return }
+    match c.kind {
+        .Text | .Bytes => { let b: Vec<u8> = c.blob(i); out.push("<${b.len()}:${sum(b)}>") },
+        .List => { let (a, b) = c.span(i); out.push("["); for j in a..b { say_plainly(c.kids[0], j, mut out); out.push(" ") }; out.push("]") },
+        .Fixed => { out.push("("); for j in 0..c.size.to_u64() { say_plainly(c.kids[0], i * c.size.to_u64() + j, mut out); out.push(" ") }; out.push(")") },
+        .Struct => { out.push("{"); for k in c.kids { say_plainly(k, i, mut out); out.push(" ") }; out.push("}") },
+        .Union => { let k: u64 = c.data[i].to_u64(); out.push("$k="); say_plainly(c.kids[k], std.bytes.load_u32_le(c.ends, i * 4).to_u64(), mut out) },
+        .F64 | .F32 | .F16 => { let v: f64 = plot_value(c.kind, c.bits(i)); if v != v { out.push("nan") } else { out.push("${c.bits(i)}") } },
+        _ => { out.push("${c.bits(i)}") },
+    }
+}
+
+fn plain_rows(parts: Vec<Part>) -> Vec<PlainRow> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<PlainRow> = []
+    for p in parts { for k in p.o.blocks {
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        let r: view Recording = p.o.recordings[s.recording.to_u64()]
+        let cols: Vec<Column> = p.everything(k)?
+        for c in mut cols { c.materialize() }
+        let n: u64 = s.clocks.to_u64()
+        for i in 0..k.rows.to_u64() {
+            let l: PlainRow = PlainRow { of: "${r.app}|${r.name}|${r.is_layout}", path: s.path.clone(), role: s.role, lump: s.role != READINGS || s.message.is_some(), clocks: [], id: (0, 0), vals: [] }
+            for c in 0..n { l.clocks.push((s.fields[c].name.clone(), cols[c].bits(i).to_i64())) }
+            l.clocks.sort_by { a, b => a.0.cmp(b.0) }
+            if s.ids { l.id = (cols[n].bits(i), cols[n + 1].bits(i)) }
+            for c in s.first_value()..cols.len() { if !cols[c].is_null(i) { let x: str = ""; say_plainly(cols[c], i, mut x); l.vals.push((s.fields[c].name.clone(), move x)) } }
+            l.vals.sort_by { a, b => a.0.cmp(b.0) }
+            if l.role == DEFINITIONS { l.of = ""; l.path = "" }
+            out.push(move l)
+        }
+    } }
+    out
+}
+
+fn PlainRow.val(l: PlainRow, name: str) -> Option<str> { for v in l.vals { if v.0 == name { return .Some(v.1.clone()) } }; .None }
+
+/// Where and when a row is, the way it counts.
+fn PlainRow.spot(l: PlainRow) -> str {
+    let out: str = "${l.of} ${l.role} ${l.path}"
+    for c in l.clocks { out.push(" @${c.0}=${c.1}") }
+    out
+}
+
+/// What a row says, field by field, or all at once.
+fn PlainRow.cells(l: PlainRow) -> Vec<(str, str)> {
+    if !l.lump { return l.vals.clone() }
+    let all: str = ""
+    for v in l.vals { all.push(" ${v.0}=${v.1}") }
+    [("row", move all)]
+}
+
+/// Everything that counts, one line each, in order.
+fn plain_facts(parts: Vec<Part>, ordered: bool) -> Vec<str> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let rows: Vec<PlainRow> = plain_rows(parts)?
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let solid: Set<str> = Set.new()
+    for l in rows { if l.lump || l.vals.len() > 0 { let _ = solid.insert(l.spot()) } }
+    for l in rows {
+        for c in l.cells() {
+            let x: str = "${l.spot()} ${c.0}=${c.1}"
+            // A row that was there already, going by its ID, or a definition that was.
+            if (l.id.0 | l.id.1 != 0 || l.role == DEFINITIONS) && !seen.insert("$x ${l.id.0}.${l.id.1}") { continue }
+            out.push(move x)
+        }
+        if !l.lump && l.vals.len() == 0 && !solid.contains(l.spot()) && seen.insert("${l.spot()} empty") { out.push("${l.spot()} empty") }
+    }
+    let spots: Set<str> = Set.new()
+    for i in 0..rows.len() {
+        let l: view PlainRow = rows[i]
+        if l.role == DEFINITIONS || !ordered { continue }
+        let ons: Vec<(str, i64)> = if l.clocks.len() == 0 { [("", 0i64)] } else { l.clocks.clone() }
+        for on in ons {
+            let where_: str = "${l.of} ${l.role} ${l.path} ${on.0} ${on.1}"
+            if !spots.insert(where_.clone()) { continue }
+            // Everyone who's there at that moment, in the order readers have them.
+            let who: Vec<(u64, bool)> = []
+            for j in 0..rows.len() {
+                let m: view PlainRow = rows[j]
+                let there: bool = if on.0 == "" { m.clocks.len() == 0 } else { m.clocks.contains(on) }
+                if !there || m.of != l.of || m.role != l.role { continue }
+                if m.path == l.path { who.push((j, false)) }
+                else if l.role == READINGS && under(l.path, m.path) && m.val(CLEAR) == .Some("1") { who.push((j, true)) }
+            }
+            who.sort_by { a, b => if rows[a.0].id.0 != rows[b.0].id.0 { rows[a.0].id.0.cmp(rows[b.0].id.0) } else if rows[a.0].id.1 != rows[b.0].id.1 { rows[a.0].id.1.cmp(rows[b.0].id.1) } else { a.0.cmp(b.0) } }
+            let fields: Vec<str> = []
+            for w in who { if !w.1 { for c in rows[w.0].cells() { if !fields.contains(c.0) { fields.push(c.0.clone()) } } } }
+            for f in fields {
+                let said: Vec<str> = []
+                let had: Set<str> = Set.new()
+                for w in who { for c in rows[w.0].cells() {
+                    let m: view PlainRow = rows[w.0]
+                    if c.0 != f && (m.lump || c.0 != CLEAR) { continue }
+                    if w.1 && c.0 != CLEAR { continue }
+                    let x: str = "${m.spot()} ${c.0}=${c.1}"
+                    if m.id.0 | m.id.1 != 0 && !had.insert("$x ${m.id.0}.${m.id.1}") { continue }
+                    said.push(move x)
+                } }
+                if said.len() > 1 { out.push("order $where_ $f: ${std.text.join(said, " | ")}") }
+            }
+        }
+    }
+    // What's said about fields that have something in them.
+    for p in parts { for c in 0..p.o.schemas.len() {
+        let s: view Schema = p.o.schemas[c]
+        if p.by_channel[c].len() == 0 { continue }
+        let r: view Recording = p.o.recordings[s.recording.to_u64()]
+        for i in 0..s.fields.len() {
+            let any: bool = false
+            for b in p.by_channel[c] { if !p.o.all_null(p.o.blocks[b], i) { any = true } }
+            if !any || (i >= s.clocks.to_u64() && i < s.first_value()) { continue }
+            let x: str = "about ${r.app}|${r.name} ${s.path} ${s.fields[i].name} unit ${s.fields[i].unit}"
+            if s.fields[i].unit != "" && seen.insert(x.clone()) { out.push(move x) }
+        }
+    } }
+    out.sort()
+    out
+}
+
+/// What a file was written from: its channels and chunks, in order.
+struct Script { recordings: Vec<Recording>, schemas: Vec<Schema>, chunks: Vec<(u64, Vec<Column>)> }
+
+fn written_in(f: Vec<u8>) -> Script fails { Damaged, Unsupported } {
+    let o: Opened = open(f)?
+    let w: Script = Script { recordings: o.recordings.clone(), schemas: o.schemas.clone(), chunks: [] }
+    for k in o.blocks {
+        let cols: Vec<Column> = [read_column(f, c)? for c in o.columns(f, k)?]
+        for c in mut cols { c.materialize() }
+        w.chunks.push((k.channel.to_u64(), move cols))
+    }
+    w
+}
+
+/// Writes it again in some other way: chunks cut in other places, fields of a channel on two channels, clocks
+/// the other way round, and fields with nothing in them. What it says stays the same.
+fn Script.anew(w: Script, id: u64, mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks, Mem } fails { Refused, Damaged, Unsupported } {
+    let to: Writer = Writer.new(id, 1 + (next_rand(mut seed) % 5).to_u32())
+    for r in w.recordings { let _ = to.record(r, .None)? }
+    let ways: Vec<Vec<(u32, Vec<u64>, bool)>> = []
+    for s in w.schemas {
+        let keep: Vec<Vec<u64>> = [[]]
+        for i in 0..s.fields.len() { keep[0].push(i) }
+        let first: u64 = s.first_value()
+        if s.role == READINGS && s.message.is_none() && s.fields.len() > first + 1 && next_rand(mut seed) % 2 == 0 {
+            let at: u64 = first + 1 + next_rand(mut seed) % (s.fields.len() - first - 1)
+            let (x, y): (Vec<u64>, Vec<u64>) = ([], [])
+            for i in 0..s.fields.len() { if i < first || i < at { x.push(i) }; if i < first || i >= at { y.push(i) } }
+            keep = [move x, move y]
+        }
+        if s.clocks == 2 && next_rand(mut seed) % 2 == 0 { for k in mut keep { k[0] = 1; k[1] = 0 } }
+        let mine: Vec<(u32, Vec<u64>, bool)> = []
+        for k in keep {
+            let x: Schema = s.clone()
+            x.fields = [s.fields[i].clone() for i in k]
+            let more: bool = s.role == READINGS && s.message.is_none() && next_rand(mut seed) % 3 == 0
+            if more { x.field("never", "m", .F32) }
+            mine.push((to.describe(x)?, k.clone(), more))
+        }
+        ways.push(move mine)
+    }
+    for c in w.chunks {
+        let n: u64 = c.1[0].len()
+        let from: u64 = 0
+        while from < n {
+            let upto: u64 = std.num.min(n, from + 1 + next_rand(mut seed) % (if next_rand(mut seed) % 2 == 0 { 3 } else { 40 }))
+            for x in ways[c.0] {
+                let cols: Vec<Column> = []
+                for i in x.1 { let y: Column = c.1[i].like(); y.append(c.1[i], from, upto); cols.push(move y) }
+                if x.2 { let y: Column = Column.new(.F32); y.push_nulls(upto - from); cols.push(move y) }
+                let _ = to.add(x.0, cols)?
+            }
+            from = upto
+        }
+    }
+    // This generator changes storage only. Tidying a file that was
+    // never closed would also change its source-loss evidence.
+    let finish = next_rand(mut seed) % 4 > 0
+    let group = next_rand(mut seed) % 3 == 0
+    if finish || group { to.close()? }
+    let f: Vec<u8> = to.take()
+    if group { f = tidied(f, false)? }
+    if next_rand(mut seed) % 3 == 0 && open(f)?.clean { f = seal_front(f)? }
+    f
+}
+
+fn one_more(c: Column, i: u64) -> Column { let y: Column = c.like(); y.append(c, i, i + 1); y }
+
+/// Column `c` with row `i` the way row `j` of `v` is.
+fn with_row(c: Column, i: u64, v: Column, j: u64) -> Column { let y: Column = c.like(); y.append(c, 0, i); y.append(v, j, j + 1); y.append(c, i + 1, c.len()); y }
+
+/// Changes one thing, and says what.
+fn Script.spoil(mut w: Script, mut seed: u64) -> str {
+    let k: u64 = next_rand(mut seed) % w.chunks.len()
+    let ch: u64 = w.chunks[k].0
+    let s: Schema = w.schemas[ch].clone()
+    let n: u64 = w.chunks[k].1[0].len()
+    let r: u64 = next_rand(mut seed) % n
+    let first: u64 = s.first_value()
+    let c: u64 = first + next_rand(mut seed) % std.num.max(1, s.fields.len() - first)
+    let what: u64 = next_rand(mut seed) % 14
+    if what < 5 && c < s.fields.len() {
+        // Another value, or a null.
+        let v: Column = any_column(s.fields[c], 6, mut seed)
+        w.chunks[k].1[c] = with_row(w.chunks[k].1[c], r, v, 5)
+        return "value ${s.path} ${s.fields[c].name}"
+    }
+    if what == 5 && s.clocks > 0 { let q: u64 = next_rand(mut seed) % s.clocks.to_u64(); w.chunks[k].1[q] = with_row(w.chunks[k].1[q], r, col(.I64, [next_rand(mut seed) % 45]), 0); return "time" }
+    if what == 6 && n > 1 { for x in mut w.chunks[k].1 { let y: Column = x.like(); y.append(x, 0, r); y.append(x, r + 1, n); x = move y }; return "row gone" }
+    if what == 7 { for x in mut w.chunks[k].1 { let y: Column = one_more(x, r); x.append(y, 0, 1) }; return "row again" }
+    if what == 8 && n > 1 { let q: u64 = next_rand(mut seed) % n; for x in mut w.chunks[k].1 { let (a, b) = (one_more(x, r), one_more(x, q)); x = with_row(with_row(x, r, b, 0), q, a, 0) }; return "rows swapped" }
+    if what == 9 && s.ids { let q: u64 = first - 1; w.chunks[k].1[q] = with_row(w.chunks[k].1[q], r, col(.U64, [next_rand(mut seed) % 60]), 0); return "id" }
+    if what == 10 { w.schemas[ch].path = "/a/other"; return "path" }
+    if what == 11 && c < s.fields.len() { w.schemas[ch].fields[c].name = "other"; return "field" }
+    if what == 12 && c < s.fields.len() { w.schemas[ch].fields[c].unit = "furlong"; return "unit" }
+    if what == 13 && k + 1 < w.chunks.len() { w.chunks.swap(k, k + 1); return "chunks swapped" }
+    if s.clocks > 0 && what % 2 == 0 { w.schemas[ch].fields[0].name = "clock"; return "clock" }
+    w.recordings[0].name = "jog"
+    "name"
+}
+
+fn lines_of(v: Verdict) -> str { let out: str = ""; for f in v.found { out.push("${f.what} ${f.total}\n"); for l in f.lines { out.push("  $l\n") } }; out }
+
+/// The first few lines that only one of two lots has.
+fn unlike(a: Vec<str>, b: Vec<str>) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for x in a { if !b.contains(x) && n < 4 { out.push("- $x\n"); n += 1 } }
+    for x in b { if !a.contains(x) && n < 8 { out.push("+ $x\n"); n += 1 } }
+    out
+}
+
+fn two(a: Vec<u8>, b: Vec<u8>) -> Vec<Part> fails { Damaged, Unsupported } { [Part.new(a.clone())?, Part.new(b.clone())?] }
+
+/// Stores a recording in many ways, and changes one thing in it each time. `compare` has to agree with the slow
+/// way each time. Gives back how often they were the same after the change, and how often not.
+fn agree(was: Script, rounds: u64, mut seed: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Stdio, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    let (same, other): (u64, u64) = (0, 0)
+    let a: Vec<u8> = was.anew(1, mut seed)?
+    let x: Vec<Part> = [Part.new(a.clone())?]
+    defer close_all(move x)
+    let facts: Vec<Vec<str>> = [plain_facts(x, false)?, plain_facts(x, true)?]
+    let (plain, strict, loose): (Terms, Terms, Terms) = (Terms.new(), Terms.new(), Terms.new())
+    plain.show = 1000
+    strict.ids = true
+    loose.no_order = true
+    loose.show = 1000
+    for round in 0..rounds {
+        let b: Vec<u8> = was.anew(2, mut seed)?
+        let p: Vec<Part> = two(a, b)?
+        defer close_all(move p)
+        let y: Vec<Part> = [Part.new(b.clone())?]
+        defer close_all(move y)
+        // Tidying puts channels one after another. Without row IDs, that can change which of two rows on one path
+        // and at one moment is the last. Then they really aren't the same.
+        let sure: bool = was.schemas[0].ids || facts[1] == plain_facts(y, true)?
+        for t in [plain.clone(), strict.clone(), loose.clone()] {
+            let v: Verdict = compare_parts(p, 1, t)?
+            if v.same() != (sure || t.no_order) { std.sys.Stdio.eprintln("round $round\n${lines_of(v)}") }
+            assert v.same() == (sure || t.no_order)
+        }
+
+        let now: Script = was.clone()
+        let what: str = now.spoil(mut seed)
+        // Messages need their own fields.
+        for k in 0..was.schemas.len() { if !now.schemas[k].sound() { now.schemas[k] = was.schemas[k].clone(); now.schemas[k].path = "/a/other"; what = "path" } }
+        let c: Vec<u8> = now.anew(3, mut seed)?
+        let q: Vec<Part> = two(a, c)?
+        defer close_all(move q)
+        let z: Vec<Part> = [Part.new(c.clone())?]
+        defer close_all(move z)
+        for ordered in [true, false] {
+            let (theirs, which): (Vec<str>, u64) = (plain_facts(z, ordered)?, if ordered { 1 } else { 0 })
+            let truth: bool = facts[which] == theirs
+            let v: Verdict = compare_parts(q, 1, if ordered { plain } else { loose })?
+            if truth != v.same() { std.sys.Stdio.eprintln("round $round $what, in order: $ordered, really the same: $truth\n${lines_of(v)}${unlike(facts[which], theirs)}") }
+            assert truth == v.same()
+            if truth { same += 1 } else { other += 1 }
+            // It has to say where it is, too.
+            if !truth && !ordered && what.starts_with("value ") { let w: Vec<str> = what.split(" "); let said: str = lines_of(v); if !said.contains(w[1]) || !said.contains(w[2]) { std.sys.Stdio.eprintln("round $round $what\n$said") }; assert said.contains(w[1]) && said.contains(w[2]) }
+        }
+    }
+    (same, other)
+}
+
+fn agree_on_any(from: u64) needs { std.tasks.Tasks, std.sys.Stdio, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    let other: u64 = 0
+    let seed: u64 = from
+    for round in 0u64..16 {
+        let shapes: Vec<Field> = some_shapes(mut seed)
+        let was: Script = written_in(any_part(round + 1, shapes, mut seed)?)?
+        other += agree(was, 3, mut seed)?.1
+    }
+    assert other > 45
+}
+
+test "the same however it's stored, and different after a change, just as the slow way says" { provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } { agree_on_any(1234)? } }
+test "the same goes for other random recordings" { provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } { agree_on_any(98765)? } }
+test "and for a third lot" { provide { std.tasks.Tasks.Deterministic, std.sys.Host, std.os.Libc, Mem } { agree_on_any(31337)? } }
+test "and for a fourth" { provide { std.tasks.Tasks.Deterministic, std.sys.Host, std.os.Libc, Mem } { agree_on_any(271828)? } }
+test "and for a fifth" { provide { std.tasks.Tasks.Deterministic, std.sys.Host, std.os.Libc, Mem } { agree_on_any(161803)? } }
+test "and for a sixth" { provide { std.tasks.Tasks.Deterministic, std.sys.Host, std.os.Libc, Mem } { agree_on_any(577215)? } }
+
+test "messages and their definitions compare whole" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 77
+        let was: Script = written_in(unseal(a_bag(9, mut seed)?)?)?
+        // Fewer of them, because the slow way really is.
+        for c in mut was.chunks { for x in mut c.1 { if x.len() > 40 { let y: Column = x.like(); y.append(x, 0, 40); x = move y } } }
+        let r: (u64, u64) = agree(was, 40, mut seed)?
+        assert r.1 > 40
+        // What kind of message it is counts too.
+        let a: Vec<u8> = was.anew(1, mut seed)?
+        for k in 0..was.schemas.len() { if was.schemas[k].message is .Some(m) {
+            let now: Script = was.clone()
+            now.schemas[k].message = .Some(Message { encoding: "other", ..m.clone() })
+            let p: Vec<Part> = two(a, now.anew(2, mut seed)?)?
+            defer close_all(move p)
+            let v: Verdict = compare_parts(p, 1, Terms.new())?
+            assert v.count(.About) == 1 && lines_of(v).contains("kind of message")
+        } }
+    }
+}
+
+test "rows of a kind this version doesn't know are compared whole, and their order counts" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 55
+        for ids in [true, false] {
+            let w: Writer = Writer.new(5, 4)
+            let s: Schema = Schema.new("/new")
+            s.role = 77
+            if ids { s.ids = true; s.field("id:hi", "", .U64); s.field("id:lo", "", .U64) }
+            s.field("what", "", .Text); s.field("start", "", .I64)
+            let c: u32 = w.describe(s)?
+            for k in 0u64..3 {
+                let cols: Vec<Column> = [Column.blank(f) for f in s.fields]
+                let first: u64 = s.first_value()
+                for i in k * 20..k * 20 + 20 {
+                    if ids { cols[0].push_bits(3); cols[1].push_bits(i) }
+                    cols[first].push_text("${i % 7}"); cols[first + 1].push_bits(next_rand(mut seed) % 9)
+                }
+                let _ = w.add(c, cols)?
+            }
+            w.close()?
+            let r: (u64, u64) = agree(written_in(w.take())?, 40, mut seed)?
+            assert r.0 > 0 && r.1 > 20
+        }
+    }
+}
+
+/// A file with one channel on `/p` that has `x`, for a table of small cases.
+fn small(f: Field, c: Column, id: u64) -> Vec<u8> fails { Refused } {
+    let s: Schema = on_t("/p")
+    let g: Field = f.clone()
+    g.name = "x"
+    s.fields.push(move g)
+    s.field("y", "", .U8)
+    let (t, y): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..c.len() { t.push(i * 5); y.push(1) }
+    let w: Writer = Writer.new(id, 4)
+    let _ = w.add(w.describe(s)?, [col(.I64, t), c.clone(), col(.U8, y)])?
+    w.close()?
+    w.take()
+}
+
+fn list_of(kind: Kind, lists: Vec<Option<Vec<u64>>>) -> (Field, Column) {
+    let f: Field = Field.new("x", "", .List)
+    f.kids.push(Field.new("", "", kind))
+    let c: Column = Column.blank(f)
+    for l in lists { if l is .Some(v) { for x in v { c.kids[0].push_bits(x) }; c.end_list() } else { c.push_null() } }
+    (move f, move c)
+}
+
+/// One list in which some are missing. For text it's how long each one is.
+fn with_gaps(kind: Kind, all: Vec<Option<u64>>) -> (Field, Column) {
+    let (f, c) = list_of(kind, [])
+    for x in all { if x is .Some(v) { if kind is .Text { c.kids[0].push_blob(Vec.filled(v, 97u8)) } else { c.kids[0].push_bits(v) } } else { c.kids[0].push_null() } }
+    c.end_list()
+    (move f, move c)
+}
+
+/// One value with two numbers in it.
+fn two_of(a: u64, b: u64) -> (Field, Column) {
+    let f: Field = Field.new("x", "", .Struct)
+    for n in ["a", "b"] { f.kids.push(Field.new(n, "", .I32)) }
+    let c: Column = Column.blank(f)
+    c.kids[0].push_bits(a); c.kids[1].push_bits(b)
+    (move f, move c)
+}
+
+test "what counts as the same value" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let (nan, odd_nan, minus): (u64, u64, u64) = (0x7FF8_0000_0000_0000, 0xFFF0_0000_0000_0001, 0x8000_0000_0000_0000)
+        let d: Field = Field.new("x", "", .F64)
+        let nulls: Column = Column.new(.F64)
+        nulls.push_bits(0); nulls.push_null()
+        let cases: Vec<((Field, Column), (Field, Column), bool)> = [
+            ((d.clone(), col(.F64, [nan, 1])), (d.clone(), col(.F64, [odd_nan, 1])), true),
+            ((d.clone(), col(.F64, [0, 1])), (d.clone(), col(.F64, [minus, 1])), false),
+            ((d.clone(), col(.F64, [0, 0])), (d.clone(), nulls.clone()), false),
+            // One bit off is a change, however small.
+            ((d.clone(), col(.F64, [0x3FF0_0000_0000_0000])), (d.clone(), col(.F64, [0x3FF0_0000_0000_0001])), false),
+            ((Field.new("x", "", .F32), col(.F32, [0x7FC0_0000, 7])), (Field.new("x", "", .F32), col(.F32, [0xFF80_0001, 7])), true),
+            ((Field.new("x", "", .F16), col(.F16, [0x7E00, 7])), (Field.new("x", "", .F16), col(.F16, [0xFC01, 7])), true),
+            // The same bits, but not the same thing.
+            ((Field.new("x", "", .F32), col(.F32, [7, 7])), (Field.new("x", "", .U32), col(.U32, [7, 7])), false),
+            // An empty list says something, and a null doesn't.
+            (list_of(.F64, [.Some([1]), .Some([])]), list_of(.F64, [.Some([1]), .None]), false),
+            (list_of(.F64, [.Some([nan, 1]), .Some([2, 3, odd_nan, 5])]), list_of(.F64, [.Some([odd_nan, 1]), .Some([2, 3, nan, 5])]), true),
+            (list_of(.F64, [.Some([nan, 1]), .Some([2, 3])]), list_of(.F64, [.Some([nan]), .Some([1, 2, 3])]), false),
+            (list_of(.U8, [.Some([0, 0]), .Some([0])]), list_of(.U8, [.Some([0]), .Some([0, 0])]), false),
+            (list_of(.U8, [.Some([0]), .Some([0])]), list_of(.U8, [.Some([0]), .Some([0, 0])]), false),
+            // A missing one in a list isn't a zero, or any other number, and it counts which one it is.
+            (with_gaps(.I64, [.None]), with_gaps(.I64, [.Some(0)]), false),
+            (with_gaps(.I64, [.None, .Some(0)]), with_gaps(.I64, [.Some(0), .None]), false),
+            (with_gaps(.U8, [.None, .Some(7)]), with_gaps(.U8, [.Some(NOTHING & 255), .Some(7)]), false),
+            (with_gaps(.Text, [.None]), with_gaps(.Text, [.Some(0)]), false),
+            (with_gaps(.Text, [.None, .Some(3)]), with_gaps(.Text, [.None, .Some(3)]), true),
+            // So does which part of a value has which number.
+            (two_of(1, 2), two_of(2, 1), false),
+            (two_of(1, 2), two_of(1, 2), true),
+        ]
+        for i in 0..cases.len() {
+            let (a, b, same): (view (Field, Column), view (Field, Column), bool) = (cases[i].0, cases[i].1, cases[i].2)
+            for t in [false, true] {
+                let p: Vec<Part> = two(small(a.0, a.1, 1)?, if t { small(b.0, b.1, 2)? } else { tidied(small(b.0, b.1, 2)?, false)? })?
+                defer close_all(move p)
+                let v: Verdict = compare_parts(p, 1, Terms.new())?
+                if v.same() != same { std.sys.Stdio.eprintln("case $i\n${lines_of(v)}") }
+                assert v.same() == same
+            }
+        }
+        // A list that never had anything in it goes with any other list of the same length.
+        let (f, c) = list_of(.U8, [.Some([]), .None])
+        let g: Field = f.clone()
+        g.kids[0].notes.push(("arrow:type", "null"))
+        let (h, e) = list_of(.F64, [.Some([]), .None])
+        let p: Vec<Part> = two(small(g, c, 1)?, small(h, e, 2)?)?
+        defer close_all(move p)
+        assert compare_parts(p, 1, Terms.new())?.same()
+        // A field that's sometimes one kind of number and sometimes another: the bits alone don't say which.
+        for turned in [false, true] {
+            let p: Vec<Part> = two(both_kinds(0, 5, 1)?, if turned { both_kinds(5, 0, 2)? } else { both_kinds(0, 5, 2)? })?
+            defer close_all(move p)
+            let v: Verdict = compare_parts(p, 1, Terms.new())?
+            assert v.same() != turned && v.count(.About) == 0
+        }
+    }
+}
+
+/// `x` on `/p` with the same bits as an F32 at one time and as a U32 at another.
+fn both_kinds(t: u64, u: u64, id: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    for k in [(Kind.F32, t), (Kind.U32, u)] {
+        let s: Schema = on_t("/p")
+        s.field("x", "", k.0)
+        let _ = w.add(w.describe(s)?, [col(.I64, [k.1]), col(k.0, [7])])?
+    }
+    w.close()?
+    w.take()
+}
+
+/// A long recording with two clocks and two fields, in chunks of `cut` rows. `change` has a row, a field and
+/// a value each, by row.
+fn long_one(n: u64, cut: u64, ids: bool, id: u64, change: [(u64, u64, u64)]) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused, Damaged, Unsupported } {
+    let s: Schema = on_t("/imu")
+    s.clock("u")
+    s.ids = ids
+    if ids { s.field("hi", "", .U64); s.field("lo", "", .U64) }
+    s.field("x", "", .F64)
+    s.field("y", "", .U32)
+    let w: Writer = Writer.new(id, 16)
+    let c: u32 = w.describe(s)?
+    let all: Vec<Vec<u64>> = [[], [], [], [], [], []]
+    let next: u64 = 0
+    for i in 0..n {
+        let h: u64 = i * 0x9E37_79B9
+        let row: [u64; 6] = [i / 2 * 1000, i * 7, 1, i, h & 0xFFFF_FFFF_FFFF, (h >> 7) & 1023]
+        while next < change.len && change[next].0 == i { row[change[next].1] = change[next].2; next += 1 }
+        for k in 0..6 { all[k].push(row[k]) }
+    }
+    let from: u64 = 0
+    while from < n {
+        let to: u64 = std.num.min(n, from + cut)
+        let cols: Vec<Column> = [col(.I64, all[0][from..to]), col(.I64, all[1][from..to])]
+        if ids { cols.push(col(.U64, all[2][from..to])); cols.push(col(.U64, all[3][from..to])) }
+        cols.push(col(.F64, all[4][from..to])); cols.push(col(.U32, all[5][from..to]))
+        let _ = w.add(c, cols)?
+        from = to
+    }
+    w.close()?
+    w.take()
+}
+
+fn verdict_on(a: Vec<u8>, b: Vec<u8>, t: Terms) -> Verdict needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    let p: Vec<Part> = two(a, b)?
+    defer close_all(move p)
+    compare_parts(p, 1, t)?
+}
+
+/// The same recording twice, in other chunks and with some changes in the second.
+fn long_pair(n: u64, ids: bool, change: [(u64, u64, u64)], t: Terms) -> Verdict needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    verdict_on(long_one(n, 5000, ids, 1, [])?, long_one(n, 7001, ids, 2, change)?, t)?
+}
+
+fn long_values(ids: bool) needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    // Two rows share each moment on `t`, so the order of all of them has to be looked at.
+    assert long_pair(200_000, ids, [], Terms.new())?.same()
+    // Far apart, and one at each end.
+    let v: Verdict = long_pair(200_000, ids, [(0, 4, 5), (77_777, 4, 5), (77_778, 5, 5000), (199_999, 5, 5000)], Terms.new())?
+    assert v.found.len() == 1 && v.count(.Changed) == 4 && v.found[0].lines.len() == 4
+    assert v.found[0].lines[0].starts_with("/imu at t 0s, u 0s: x is 0 in A, and ") && v.found[0].lines[3].starts_with("/imu at t 0.099999s, u 0.001399993s: y is ") && v.found[0].lines[3].ends_with(" in A, and 5000 in B")
+}
+
+fn long_times(ids: bool) needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    // A time on one of the clocks, and on both.
+    let v: Verdict = long_pair(200_000, ids, [(150_000, 1, 3)], Terms.new())?
+    assert v.found.len() == 1 && v.count(.Moved) == 1 && v.found[0].lines[0].contains("at t 0.075s: x ") && v.found[0].lines[0].contains(" is at u 0.00105s in A, and 0.000000003s in B")
+    let v: Verdict = long_pair(200_000, ids, [(150_000, 0, 3), (150_000, 1, 3)], Terms.new())?
+    assert v.found.len() == 1 && v.count(.Moved) == 1
+}
+
+/// Every time on one clock.
+fn long_shift(ids: bool) needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Damaged, Unsupported } {
+    let n: u64 = 200_000
+    let every: Vec<(u64, u64, u64)> = [(i, 1u64, i * 7 + 1) for i in 0..n / 8]
+    let v: Verdict = long_pair(n, ids, every, Terms.new())?
+    assert v.found.len() == 1 && v.count(.Moved) == n / 8 && v.found[0].lines.len() == 5 && v.notes.len() == 1 && v.notes[0].contains("--ignore-clock u")
+    let bare: Terms = Terms.new()
+    bare.no_clocks = ["u"]
+    assert long_pair(n, ids, every, bare)?.same()
+    // Rows at the end that the other doesn't have.
+    let v: Verdict = verdict_on(long_one(n, 5000, ids, 1, [])?, long_one(n - 3, 7001, ids, 2, [])?, Terms.new())?
+    assert v.found.len() == 1 && v.count(.OnlyA) == 3
+}
+
+test "in a long recording changed values are found where they are" { provide { std.tasks.PoolTasks, std.os.Libc, Mem } { long_values(true)? } }
+test "and without row IDs" { provide { std.tasks.PoolTasks, std.os.Libc, Mem } { long_values(false)? } }
+test "in a long recording changed times are found" { provide { std.tasks.PoolTasks, std.os.Libc, Mem } { long_times(true)?; long_times(false)? } }
+test "a clock that's off for a while, and rows that are gone" { provide { std.tasks.PoolTasks, std.os.Libc, Mem } { long_shift(true)?; long_shift(false)? } }
+
+test "row IDs only count if asked, but the order they give always does" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        let (n, t): (u64, Terms) = (20_000, Terms.new())
+        t.ids = true
+        let change: [(u64, u64, u64); 2] = [(1234, 2, 0), (1235, 2, 9)]
+        assert long_pair(n, true, change, Terms.new())?.same()
+        let v: Verdict = long_pair(n, true, change, t)?
+        assert v.found.len() == 1 && v.count(.Moved) == 2 && v.found[0].lines[0].contains("row ID 000000000000000100000000000004d2 in A, and 000000000000000000000000000004d2 in B")
+        // Now the first of two rows at one moment is the last.
+        let v: Verdict = long_pair(n, true, [(1234, 2, 9)], Terms.new())?
+        assert v.found.len() == 1 && v.count(.Order) == 2
+    }
+}
+
+/// A chunk for each value of `x`, all at the same moment.
+fn at_once(all: Vec<u64>, id: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    let s: Schema = on_t("/p")
+    s.field("x", "", .U32)
+    let c: u32 = w.describe(s)?
+    for x in all { let _ = w.add(c, [col(.I64, [5]), col(.U32, [x])])? }
+    w.close()?
+    w.take()
+}
+
+test "the same chunks the other way round are another order" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        let (a, b): (Vec<u8>, Vec<u8>) = (at_once([1, 2], 1)?, at_once([2, 1], 2)?)
+        let v: Verdict = verdict_on(a, b, Terms.new())?
+        assert v.found.len() == 1 && v.count(.Order) == 1 && v.alike == 2
+        let t: Terms = Terms.new()
+        t.no_order = true
+        assert verdict_on(a, b, t)?.same() && verdict_on(a, at_once([1, 2], 2)?, Terms.new())?.same()
+    }
+}
+
+test "every moment is in one window, whatever they're cut at" {
+    let (a, b): (Aim, Aim) = (Aim.whole(0), Aim.whole(0))
+    a.to = 20
+    b.from = 20
+    for t in [std.i64.MIN, 0, 19, 20, 21, std.i64.MAX] { assert a.has(t) == (t < 20) && b.has(t) != a.has(t) }
+}
+
+test "rows that are there twice" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        let t: Terms = Terms.new()
+        for ids in [true, false] {
+            let (a, b): (Vec<u8>, Vec<u8>) = (long_one(3000, 500, ids, 1, [])?, long_one(3000, 700, ids, 2, [])?)
+            // The second side has everything again in other chunks. With IDs a reader skips those.
+            let p: Vec<Part> = [Part.new(a.clone())?, Part.new(a.clone())?, Part.new(b.clone())?]
+            defer close_all(move p)
+            let v: Verdict = compare_parts(p, 1, t)?
+            assert v.same() == ids
+            if !ids { assert v.found.len() == 1 && v.count(.OnlyB) == 3000 }
+            // One row again, with an ID of its own.
+            let more: Vec<u8> = long_one(1, 1, ids, 3, [(0, 3, 9_999_999)])?
+            let q: Vec<Part> = [Part.new(a.clone())?, Part.new(a.clone())?, Part.new(more.clone())?]
+            defer close_all(move q)
+            let v: Verdict = compare_parts(q, 1, t)?
+            assert v.found.len() == 1 && v.count(.OnlyB) == 1
+        }
+    }
+}
+
+test "keyframe marks that tidying adds aren't a difference, but others are" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        for ids in [true, false] {
+            let f: Vec<u8> = a_film([true, false, false, true, false], [], ids)?
+            let v: Verdict = verdict_on(f, tidied(f, true)?, Terms.new())?
+            assert v.same() && v.notes.len() == 1 && v.notes[0].contains("Only B says which pictures on /cam are keyframes")
+            let g: Vec<u8> = a_film([true, false, false, true, false], [0, 3], ids)?
+            assert verdict_on(g, tidied(g, false)?, Terms.new())?.same()
+            assert verdict_on(g, a_film([true, false, false, true, false], [0, 2], ids)?, Terms.new())?.found.len() > 0
+        }
+    }
+}
+
+/// A recording whose numbers can't be packed, so they're in long runs, and in short ones too.
+fn noisy(n: u64, cut: u64, id: u64) -> Vec<u8> fails { Refused } {
+    let s: Schema = on_t("/noise")
+    s.field("x", "", .F32)
+    s.field("y", "", .F64)
+    s.field("z", "", .U8)
+    let w: Writer = Writer.new(id, 4)
+    let c: u32 = w.describe(s)?
+    let seed: u64 = 77
+    let all: Vec<Vec<u64>> = [[], [], [], []]
+    for i in 0..n { all[0].push(i * 10); all[1].push(next_rand(mut seed) & 0x7F7F_FFFF); all[2].push(next_rand(mut seed) & 0x7FEF_FFFF_FFFF_FFFF); all[3].push(next_rand(mut seed) & 255) }
+    let from: u64 = 0
+    while from < n {
+        let to: u64 = std.num.min(n, from + cut)
+        let _ = w.add(c, [col(.I64, all[0][from..to]), col(.F32, all[1][from..to]), col(.F64, all[2][from..to]), col(.U8, all[3][from..to])])?
+        from = to
+    }
+    w.close()?
+    w.take()
+}
+
+test "so does a bit at the ends of long runs, or in between them" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        let a: Vec<u8> = noisy(20_003, 5001, 1)?
+        // The same blocks, and others.
+        for b in [noisy(20_003, 5001, 2)?, noisy(20_003, 7001, 2)?] {
+            assert verdict_on(a, b, Terms.new())?.same()
+            let (runs, gaps, short): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+            let p: Part = Part.new(b.clone())?
+            defer Part.close(move p)
+            let kit: Kit = Kit.new()
+            for k in p.o.blocks {
+                let seen: u64 = k.at + k.head()
+                for i in 0u64..4 { short.push(seen - k.small.to_u64() + i * k.small.to_u64() / 4) }
+                for r in p.slim(k, [], mut kit.shelf)?.runs {
+                    for at in seen..r.from { gaps.push(at) }
+                    for at in [r.from, r.from + r.size / 2, r.from + r.size - 1] { runs.push(at) }
+                    seen = r.from + r.size
+                }
+            }
+            assert runs.len() >= 18 && gaps.len() >= 18
+            for at in runs { gaps.push(at) }
+            for i in 0..gaps.len() {
+                let g: Vec<u8> = b.clone()
+                g[gaps[i]] = g[gaps[i]] ^ (1u8 << (i % 8).to_u8())
+                for turned in [false, true] {
+                    let bad: bool = try { let _ = if turned { verdict_on(g, a, Terms.new())? } else { verdict_on(a, g, Terms.new())? }; false } catch { Damaged { .. } => true, _ => ? }
+                    assert bad
+                }
+            }
+            // What's left out has to be in one piece too, as long as it's in a block with something that isn't.
+            let t: Terms = Terms.new()
+            t.no_fields.push(("", "z"))
+            for at in short {
+                let g: Vec<u8> = b.clone()
+                g[at] = g[at] ^ 4
+                let bad: bool = try { let _ = verdict_on(a, g, t)?; false } catch { Damaged { .. } => true, _ => ? }
+                assert bad
+            }
+        }
+    }
+}
+
+test "nor does one anywhere in a file that isn't sealed" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let a: Vec<u8> = at_once([1, 2, 3], 1)?
+        let b: Vec<u8> = at_once([1, 2, 3], 2)?
+        // The names are in there twice, and so is where every block is. Without the index or the end, all of it can
+        // still be read, and with them, nobody needs the names in between the blocks.
+        for at in 0..b.len() {
+            let g: Vec<u8> = b.clone()
+            g[at] = g[at] ^ (1u8 << (at % 8).to_u8())
+            // The command says so itself if the end is torn.
+            let bad: bool = (try { open(g)?.lost > 0 } catch { _ => true }) || (try { let _ = verdict_on(a, g, Terms.new())?; false } catch { Damaged { .. } | Unsupported { .. } => true, _ => ? })
+            if !bad { std.sys.Stdio.eprintln("byte $at of ${b.len()}") }
+            assert bad
+        }
+        // Names that are whole, but say something else than the index does.
+        let (m, s): (Vec<u8>, Vec<u8>) = (small(Field.new("x", "m", .U8), col(.U8, [1, 2]), 2)?, small(Field.new("x", "s", .U8), col(.U8, [1, 2]), 2)?)
+        let n: u64 = open(m)?.blocks[0].at
+        let mixed: Vec<u8> = s.slice(0, n)
+        mixed.push_bytes(m[n..m.len()])
+        assert mixed != m && verdict_on(m, m, Terms.new())?.same()
+        assert try { let _ = verdict_on(m, mixed, Terms.new())?; false } catch { Damaged { .. } => true, _ => ? }
+    }
+}
+
+/// One reading on a clock, by a recorder that said `notes` about it.
+fn one_reading(notes: Vec<(str, str)>, x: u64, id: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    let _ = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: notes.clone() }, .None)?
+    let s: Schema = Schema.new("/p")
+    s.clock(LOGGED)
+    s.field("x", "", .U8)
+    let _ = w.add(w.describe(s)?, [col(.I64, [5]), col(.U8, [x])])?
+    w.close()?
+    w.take()
+}
+
+fn is_damaged(a: Vec<u8>, b: Vec<u8>) -> bool needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Refused, Unsupported } {
+    try { let _ = verdict_on(a, b, Terms.new())?; false } catch { Damaged { .. } => true, _ => ? }
+}
+
+test "what a claim about delivery comes to isn't damage, and doesn't hide any" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let claim: (str, str) = (DELIVERY_NOTE, "proven")
+        let good: str = Receipt { capture: 1, level: "proven", of: 1, rows: 1, clock: LOGGED, spans: [ALL_TIME] }.text()
+        let off: str = Receipt { capture: 1, level: "proven", of: 2, rows: 2, clock: LOGGED, spans: [ALL_TIME] }.text()
+        let part: str = Receipt { capture: 1, level: "proven", of: 2, rows: 1, clock: LOGGED, spans: [(0, 9)] }.text()
+        // Opening adds a receipt, takes the claim away, or puts the notes in another order.
+        let cases: Vec<(Vec<(str, str)>, str)> = [
+            ([claim.clone(), ("received", "1"), ("rejected", "0")], "proven"),
+            ([(DELIVERY_NOTE, "assumed"), ("received", "1"), ("rejected", "0")], "assumed"),
+            ([claim.clone()], "unproven"),
+            ([(RECEIPT_NOTE, "nonsense"), claim.clone()], "unproven"),
+            ([(RECEIPT_NOTE, off), claim.clone()], "unproven"),
+            ([(RECEIPT_NOTE, part)], "unproven"),
+            ([(RECEIPT_NOTE, good), claim.clone(), ("z", "last")], "proven"),
+        ]
+        for (notes, want) in cases {
+            let a: Vec<u8> = one_reading(notes, 3, 1)?
+            let p: Part = Part.new(a.clone())?
+            defer Part.close(move p)
+            assert p.o.recordings[0].delivery() == want && p.o.recordings[0].notes != notes
+            assert check(a)?.perfect()
+            for b in [a.clone(), one_reading(notes, 3, 2)?, seal_front(a)?, tidied(a, false)?] { assert verdict_on(a, b, Terms.new())?.same() && verdict_on(b, a, Terms.new())?.same() }
+            assert verdict_on(a, one_reading(notes, 4, 1)?, Terms.new())?.count(.Changed) == 1
+            // Without its end it's the same rows, but not the same claim.
+            let cut: Vec<u8> = a.slice(0, open(a)?.blocks[0].end())
+            assert verdict_on(cut, cut, Terms.new())?.same()
+            std.sys.Fs.write("$dir/a.slab", a)?
+            let torn: u64 = 0
+            for at in 0..a.len() {
+                let g: Vec<u8> = a.clone()
+                g[at] = g[at] ^ (1u8 << (at % 8).to_u8())
+                let lost: u64 = try { open(g)?.lost } catch { Damaged { .. } | Unsupported { .. } => { continue } }
+                if lost == 0 {
+                    let bad: bool = is_damaged(a, g)?
+                    if !bad { std.sys.Stdio.eprintln("byte $at of ${a.len()}") }
+                    assert bad
+                    continue
+                }
+                // Without the end the claim may not hold, but that's no difference to be sure of.
+                torn += 1
+                if torn % 10 != 1 { continue }
+                std.sys.Fs.write("$dir/b.slab", g)?
+                let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
+                if r.0 != 2 { std.sys.Stdio.eprintln("byte $at of ${a.len()}: $r") }
+                assert r.0 == 2 && !r.1.contains("These are different")
+            }
+            assert torn > 0
+            // A value is one, whatever the end said.
+            let other: Vec<u8> = one_reading(notes, 4, 1)?
+            other.push_bytes([1, 2, 3])
+            std.sys.Fs.write("$dir/b.slab", other)?
+            let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
+            assert r.0 == 1 && r.1.starts_with("These are different.") && r.1.contains("1 value changed")
+        }
+        // The index and the blocks don't say the same here, even though it comes to the same.
+        let (x, y): (Vec<u8>, Vec<u8>) = (one_reading([claim.clone(), ("a", "b")], 3, 1)?, one_reading([("a", "b"), claim], 3, 1)?)
+        let n: u64 = open(x)?.blocks[0].at
+        let mixed: Vec<u8> = y.slice(0, n)
+        mixed.push_bytes(x[n..x.len()])
+        assert x.len() == y.len() && mixed != x && mixed != y && verdict_on(x, y, Terms.new())?.same()
+        assert !check(mixed)?.perfect() && is_damaged(x, mixed)? && is_damaged(mixed, mixed)?
+    }
+}
+
+test "a flipped bit never passes as the same" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 4242
+        let shapes: Vec<Field> = some_shapes(mut seed)
+        let live: Vec<u8> = long_one(40_000, 5000, true, 1, [])?
+        // The first ones are the same byte for byte. In the last, all blocks are cut elsewhere.
+        let (tidy, few, noise): (Vec<u8>, Vec<u8>, Vec<u8>) = (tidied(live, false)?, tidied(any_part(5, shapes, mut seed)?, false)?, seal_front(noisy(9000, 3001, 1)?)?)
+        for x in [(seal_front(live)?, seal_front(live)?), (tidy.clone(), tidy.clone()), (few.clone(), few.clone()), (noise.clone(), noise.clone()), (noise.clone(), seal_front(noisy(9000, 4001, 2)?)?), (tidy.clone(), live.clone())] {
+            let f: view Vec<u8> = x.1
+            std.sys.Fs.write("$dir/a.slab", x.0)?
+            std.sys.Fs.write("$dir/b.slab", f)?
+            assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 0
+            let fd: std.os.Fd = std.os.open("$dir/b.slab", std.os.O_WRONLY, 0)?
+            defer std.os.close_quiet(move fd)
+            for round in 0u64..100 {
+                // The index is in the front, or at the end of one that isn't sealed, so half of them go there.
+                let some: u64 = std.num.min(f.len(), if round % 2 == 0 { f.len() } else { 3000 })
+                let at: u64 = next_rand(mut seed) % some + (if round % 4 == 3 { f.len() - some } else { 0 })
+                let _ = fd.lseek(at.to_i64(), std.os.SEEK_SET)?
+                std.os.write_all(fd, [f[at] ^ (1u8 << (next_rand(mut seed) % 8).to_u8())])?
+                let r: (u8, str) = typed_in(if round % 3 == 0 { ["compare", "$dir/b.slab", "$dir/a.slab"] } else { ["compare", "$dir/a.slab", "$dir/b.slab"] })?
+                if r.0 != 2 { std.sys.Stdio.eprintln("byte $at of ${f.len()}: $r") }
+                assert r.0 == 2 && !r.1.contains("The same")
+                let _ = fd.lseek(at.to_i64(), std.os.SEEK_SET)?
+                std.os.write_all(fd, [f[at]])?
+            }
+            assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 0
+            // The end missing.
+            for n in [f.len() - 1, f.len() / 2, 100, 0] {
+                std.sys.Fs.write("$dir/b.slab", f.slice(0, n))?
+                assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 2
+            }
+        }
+        // One that was never finished can be the same, but not if its last block is torn.
+        let w: Vec<u8> = live.slice(0, open(live)?.blocks[5].end())
+        // The very same six blocks, with the writer closed normally.
+        let finished = long_one(30_000, 5000, true, 1, [])?
+        assert finished[0..w.len()] == w
+        std.sys.Fs.write("$dir/a.slab", tidied(finished, false)?)?
+        std.sys.Fs.write("$dir/b.slab", w)?
+        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
+        assert r.0 == 0 && r.1.contains("$dir/b.slab was never finished")
+        // Tidying the open prefix instead keeps the same readings but
+        // records the uncertainty. Comparing must show that single change.
+        let recovered = verdict_on(w, tidied(w, false)?, Terms.new())?
+        assert !recovered.same() && recovered.found.len() == 1 && recovered.count(.About) == 1
+        assert lines_of(recovered).contains(LOSS_NOTE) && lines_of(recovered).contains(INCOMPLETE_PARENT)
+        let torn: Vec<u8> = w.clone()
+        torn.push_bytes(live[w.len()..w.len() + 700])
+        std.sys.Fs.write("$dir/b.slab", torn)?
+        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
+        assert r.0 == 2 && r.1.starts_with("There's no telling. All that can be read is the same, but the last 700 bytes can't be.")
+        // What's missing could be in the torn part, but only on that side.
+        std.sys.Fs.write("$dir/a.slab", tidied(live, false)?)?
+        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
+        assert r.0 == 2 && r.1.starts_with("There's no telling. The last 700 bytes of B can't be read, and that could be all these are.") && r.1.contains("rows only in A")
+        std.sys.Fs.write("$dir/a.slab", live.slice(0, open(live)?.blocks[2].end()))?
+        assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 1 && typed_in(["compare", "$dir/b.slab", "$dir/a.slab"])?.0 == 1
+    }
+}
+
+test "comparing from the command line" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 3
+        let run: str = "$dir/run.slab"
+        let was: Vec<u8> = little(1, ["a"], false, mut seed)?
+        std.sys.Fs.write(run, was)?
+        // Cut up and put together again, tidied, or copied.
+        assert typed_in(["split", "$run", "-o", "$dir/p", "--parts", "3"])?.0 == 0
+        assert typed_in(["combine", "$dir/p/run_2.slab", "$dir/p/run_1.slab", "$dir/p/run_3.slab", "-o", "$dir/back.slab"])?.0 == 0
+        std.sys.Fs.write("$dir/tidy.slab", tidied(unseal(was.clone())?, false)?)?
+        for f in ["back", "tidy", "run"] { let r: (u8, str) = typed_in(["compare", "$run", "$dir/$f.slab"])?; assert r.0 == 0 && r.1 == "The same: 600 rows on 3 paths.\n" }
+        let r: (u8, str) = typed_in(["compare", "$run", "$dir/p/run_1.slab"])?
+        assert r.0 == 1 && r.1.starts_with("These are different. A is $run, and B is $dir/p/run_1.slab.\n") && r.1.contains(" rows only in A, on 3 paths:\n    ") && r.1.contains("\n    and ")
+        let few: (u8, str) = typed_in(["compare", "$run", "$dir/p/run_1.slab", "--show", "1"])?
+        assert few.0 == 1 && few.1.lines().len() < r.1.lines().len()
+
+        // One value, somewhere, and each of the ways not to mind it.
+        let w: Script = written_in(unseal(was.clone())?)?
+        let s: Schema = w.schemas[w.chunks[1].0].clone()
+        let c: u64 = s.first_value()
+        let now: Script = w.clone()
+        let v: Column = any_column(s.fields[c], 6, mut seed)
+        now.chunks[1].1[c] = with_row(now.chunks[1].1[c], 3, v, 5)
+        std.sys.Fs.write("$dir/now.slab", now.anew(2, mut seed)?)?
+        let r: (u8, str) = typed_in(["compare", "$run", "$dir/now.slab"])?
+        assert r.0 == 1 && r.1.contains("${s.path} at t ") && r.1.contains(": ${s.fields[c].name} is ") && r.1.contains(" in A, and ")
+        for x in [["--ignore-path", "${s.path}"], ["--ignore-path", "${s.path}/"], ["--ignore-field", "${s.path}:${s.fields[c].name}"], ["--ignore-field", "${s.fields[c].name}"], ["--ignore-path=/", "--show=3"]] {
+            let a: Vec<str> = ["compare", "$run", "$dir/now.slab"]
+            for y in x { a.push(y.clone()) }
+            assert typed_in(a)?.0 == 0
+        }
+        assert typed_in(["compare", "$run", "$dir/now.slab", "--ignore-path", "/nowhere", "--ignore-field", "/nowhere:${s.fields[c].name}"])?.0 == 1
+
+        // What it's called, and a clock.
+        let named: Script = w.clone()
+        named.recordings[0].name = "later"
+        for x in mut named.schemas { if x.clocks > 0 { x.fields[0].name = "log_time" } }
+        std.sys.Fs.write("$dir/named.slab", named.anew(2, mut seed)?)?
+        let r: (u8, str) = typed_in(["compare", "$run", "$dir/named.slab"])?
+        assert r.0 == 1 && r.1.contains("later")
+        assert typed_in(["compare", "$run", "$dir/named.slab", "--new-run"])?.0 == 1
+        assert typed_in(["compare", "$run", "$dir/named.slab", "--new-run", "--ignore-clock", "t"])?.0 == 0
+        assert typed_in(["compare", "$run", "$dir/named.slab", "--ignore-name", "--ignore-clock", "t", "--ignore-clock", "log_time"])?.0 == 0
+        assert typed_in(["compare", "$run", "$run", "--ignore-clock", "tt"])? == (0, "The same: 600 rows on 3 paths.\nNeither has a clock called tt.\n")
+
+        std.sys.Fs.write("$dir/junk", [1, 2, 3])?
+        let wrong: Vec<(Vec<str>, str)> = [
+            (["compare"], "slab compare A B"),
+            (["compare", "$run"], "Give two recordings to compare."),
+            (["compare", "$run", "$run", "$run"], "Give two recordings to compare."),
+            (["compare", "$run", "$dir/nope.slab"], "There's no file at $dir/nope.slab."),
+            (["compare", "$run", "$dir"], "$dir is a folder."),
+            (["compare", "$dir/junk", "$run"], "$dir/junk is empty, or too short to be a recording."),
+            (["compare", "$run", "$run", "--ignore-colour", "x"], "There's no option --ignore-colour here."),
+            (["compare", "$run", "$run", "--show", "many"], "--show needs a whole number, not `many`."),
+            (["compare", "$run", "$run", "--ignore-field", "/a"], "`/a` needs a field after the path, like /path:field."),
+        ]
+        for x in wrong { let r: (u8, str) = typed_in(x.0)?; if r.0 != 2 || !r.1.starts_with(x.1) { std.sys.Stdio.eprintln("${x.0}: $r") }; assert r.0 == 2 && r.1.starts_with(x.1) }
+        assert typed_in(["compare", "--help"])?.0 == 0
+    }
+}
+
+fn blob_of(f: Field, b: Vec<u8>) -> Column { let c: Column = Column.blank(f); c.push_blob(b); c }
+
+test "what's said about a changed value is short, and says where it is" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let bytes: Field = Field.new("x", "", .Bytes)
+        let long: Vec<u8> = [(i % 251).to_u8() for i in 0u64..5000]
+        let other: Vec<u8> = long.clone()
+        other[4321] = 9
+        let many: Vec<u64> = [i for i in 0u64..5000]
+        let odd: Vec<u64> = many.clone()
+        odd[4000] = 7
+        let deep: Field = Field.new("x", "", .List)
+        let pair: Field = Field.new("", "", .Struct)
+        pair.kids.push(Field.new("id", "", .U16)); pair.kids.push(Field.new("label", "", .Text))
+        deep.kids.push(move pair)
+        let classes: Vec<Column> = []
+        for id in [40u64, 41] {
+            let c: Column = Column.blank(deep)
+            for i in 0u64..50 { c.kids[0].kids[0].push_bits(if i == 40 { id } else { i }); c.kids[0].kids[1].push_text("class $i"); if c.kids[0].valid.len() > 0 { c.kids[0].valid.push(1) } }
+            c.end_list()
+            classes.push(move c)
+        }
+        let cases: Vec<((Field, Column), (Field, Column), str)> = [
+            ((bytes.clone(), blob_of(bytes, long)), (bytes.clone(), blob_of(bytes, other)), "x differs at byte 4321 of 5000: 54 in A, and 9 in B"),
+            ((bytes.clone(), blob_of(bytes, long)), (bytes.clone(), blob_of(bytes, long.slice(0, 4000))), "x is 5000 bytes in A, and 4000 bytes in B"),
+            ((bytes.clone(), blob_of(bytes, [1, 2])), (bytes.clone(), blob_of(bytes, [1, 3])), "x is [1, 2] in A, and [1, 3] in B"),
+            (list_of(.U32, [.Some(many)]), list_of(.U32, [.Some(odd)]), "x differs at [4000]: 4000 in A, and 7 in B"),
+            (list_of(.U32, [.Some([7])]), list_of(.U32, [.Some([8])]), "x is 7 in A, and 8 in B"),
+            (list_of(.U32, [.Some([1, 2])]), list_of(.U32, [.Some([])]), "x is [1, 2] in A, and [] in B"),
+            ((deep.clone(), classes[0].clone()), (deep.clone(), classes[1].clone()), "x differs at [40].id: 40 in A, and 41 in B"),
+        ]
+        for i in 0..cases.len() {
+            let v: Verdict = verdict_on(small(cases[i].0.0, cases[i].0.1, 1)?, small(cases[i].1.0, cases[i].1.1, 2)?, Terms.new())?
+            let said: str = v.found[0].lines[0].clone()
+            if !said.contains(cases[i].2) || said.len() > 200 { std.sys.Stdio.eprintln("case $i: $said") }
+            assert said.contains(cases[i].2) && said.len() <= 200
+        }
+    }
+}
+
+fn Column.push_nulls(mut c: Column, n: u64) { for _ in 0..n { c.push_null() } }
+
+/// Ends a list after its values were pushed.
+fn Column.end_list(mut c: Column) { c.ends.push_u32_le(c.kids[0].len().to_u32()); if c.valid.len() > 0 { c.valid.push(1) } }

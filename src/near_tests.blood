@@ -1,0 +1,154 @@
+/// Big runs that came with opening a file from far away are used where they are.
+namespace slab
+
+struct Held { part: u64, block: u64, runs: Vec<(u64, u64)>, page: Page, got: Loaded }
+
+/// Random numbers and bytes, which are stored as they are, next to numbers and text that pack well. In `/b`, every
+/// block has the same random bytes. No block can be packed on its own, but together they can.
+fn mixed_file(id: u64, blocks: u64, mut seed: u64) -> Vec<u8> fails { Refused } {
+    let s: Schema = on_t("/a")
+    s.field("raw", "", .U64); s.field("blob", "", .Bytes); s.field("steady", "", .U64); s.field("byte", "", .U8); s.field("words", "", .Text)
+    let w: Writer = Writer.new(id, 1)
+    let channel: u32 = w.describe(s)?
+    let other: u32 = { let x: Schema = on_t("/b"); x.field("same", "", .U8); w.describe(x)? }
+    let same: Vec<u64> = []
+    for _ in 0..17_000 { same.push(next_rand(mut seed) % 256) }
+    for b in 0..blocks {
+        let u: Vec<u64> = []
+        for i in 0..same.len() { u.push(b * 20_000 + i) }
+        let _ = w.add(other, [col(.I64, u), col(.U8, same)])?
+        let n: u64 = 6_000 + next_rand(mut seed) % 3_000
+        let (t, raw, steady, byte): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+        let (blob, words) = (Column.new(.Bytes), Column.new(.Text))
+        for i in 0..n {
+            t.push(b * 10_000 + i); raw.push(next_rand(mut seed)); steady.push(i * 3 + next_rand(mut seed) % 1000); byte.push(next_rand(mut seed) % 256)
+            let some: Vec<u8> = []
+            for _ in 0..next_rand(mut seed) % 40 { some.push((next_rand(mut seed) % 256).to_u8()) }
+            blob.push_blob(some)
+            words.push_blob(std.bytes.of_str(if i % 7 == 0 { "hello" } else { "row" }))
+        }
+        let _ = w.add(channel, [col(.I64, t), col(.U64, raw), move blob, col(.U64, steady), col(.U8, byte), move words])?
+    }
+    w.close()?
+    w.take()
+}
+
+/// As if it had just been opened from far away, with the first `near` bytes in the first reply. No server needed.
+fn in_hand(f: Vec<u8>, near: u64) -> Part needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let w: Web = Web.new(Address.read("http://nowhere")?, Vec.new_linear<Trust>(), PATIENCE)
+    w.size = f.len()
+    let cut: u64 = std.num.min(near, f.len())
+    for r in [(0u64, cut), (cut, f.len())] {
+        if r.0 >= r.1 { continue }
+        w.add(r.0, r.1)
+        let i: u64 = w.pieces.len() - 1
+        w.pieces[i].at = r.1
+        let m: Berth = w.pieces[i].mem
+        let _ = std.slice.copy_bytes(mut w.mem.all[m.arena].mem.slice_mut(m.at, m.at + r.1 - r.0), f[r.0..r.1])
+    }
+    w.have = [(0, f.len())]
+    w.stay = w.pieces.len()
+    Part.from(Source.web(move w))?
+}
+
+/// Every column of every block, read the simple way.
+fn all_of(f: Vec<u8>) -> Vec<Vec<Column>> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let p: Part = Part.new(f.clone())?
+    defer Part.close(move p)
+    let all: Vec<Vec<Column>> = []
+    for k in p.o.blocks { all.push(p.everything(k)?) }
+    all
+}
+
+fn right(kit: Kit, h: Held, want: Vec<Vec<Column>>) -> bool {
+    for c in 0..h.got.tops.len() {
+        let x: Bit = h.got.bits[h.got.tops[c]]
+        // Whoever gets numbers counts on this.
+        if x.data.from == 1 && x.kind is .U64 && (x.data.at - kit.raw.all[x.data.arena.to_u64()].skip) % 64 != 0 { return false }
+        for r in h.runs {
+            let some: Column = Column.new(want[h.block][c].kind)
+            some.append(want[h.block][c], r.0, r.1)
+            if !h.got.rows_of(kit, h.got.tops[c], r.0, r.1).same(some) { return false }
+        }
+    }
+    true
+}
+
+/// Rows from one block, in one or two stretches, or all of it.
+fn some_rows(p: Part, part: u64, block: u64, mut kit: Kit, mut seed: u64) -> Held needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let n: u64 = p.o.blocks[block].rows.to_u64()
+    let runs: Vec<(u64, u64)> = []
+    if next_rand(mut seed) % 4 > 0 {
+        let a: u64 = next_rand(mut seed) % n
+        runs.push((a, a + 1 + next_rand(mut seed) % (n - a)))
+        if runs[0].1 + 1 < n && next_rand(mut seed) % 2 == 0 { let c: u64 = runs[0].1 + 1 + next_rand(mut seed) % (n - runs[0].1 - 1); runs.push((c, c + 1 + next_rand(mut seed) % (n - c))) }
+    }
+    let page: Page = p.page(p.o.blocks[block], false, mut kit)?
+    let every: Vec<u64> = []
+    for i in 0..page.cols.len() { every.push(i) }
+    let got: Loaded = p.pull(mut page, every, runs, false, mut kit) catch { std.os.Errno { code } => { kit.shut_page(page); fail std.os.Errno { code } }, Damaged { at } => { kit.shut_page(page); fail Damaged { at } } }
+    if runs.len() == 0 { runs.push((0, n)) }
+    Held { part, block, runs: move runs, page: move page, got: move got }
+}
+
+test "what came with opening a file is used in place, and never for another file" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 8080
+        let (parts, want, from): (Vec<Part>, Vec<Vec<Vec<Column>>>, Vec<u64>) = ([], [], [])
+        defer close_all(move parts)
+        // The first two have the same ID, like two versions of one file.
+        for i in 0u64..6 {
+            let f: Vec<u8> = mixed_file(std.num.max(i, 1), if i == 5 { 9 } else { 3 }, mut seed)?
+            want.push(all_of(f)?)
+            let sent: Vec<u8> = if i % 3 == 1 { move f } else { seal_front(f)? }
+            for _ in 0..3 { parts.push(in_hand(sent, if i == 5 { 700_001 } else { PREVIEW })?); from.push(i) }
+        }
+        let kit: Kit = Kit.new()
+        let held: Vec<Held> = []
+        let (in_place, copied, came): (u64, u64, u64) = (0, 0, 0)
+        for go in 0u64..900 {
+            // Stay with a few files for a while, then move on.
+            let p: u64 = (go / 60 + next_rand(mut seed) % (if go % 300 < 150 { 4 } else { parts.len() })) % parts.len()
+            let h: Held = some_rows(parts[p], p, next_rand(mut seed) % parts[p].o.blocks.len(), mut kit, mut seed)?
+            for r in h.got.raws { if r.len == 1 { in_place += 1 } else { copied += 1 } }
+            held.push(move h)
+            let most: u64 = if go % 200 < 100 { 14 } else { 2 }
+            while held.len() > most {
+                if (try held.swap_remove(next_rand(mut seed) % held.len())) is .Ok(x) { assert right(kit, x, want[from[x.part]]); let Held { page, got, .. } = move x; kit.done(move page, move got) }
+            }
+            if kit.near.len() > 0 { let newest: u64 = kit.near[kit.near.len() - 1].opened; if newest != came { came = newest; copied += 1 } }
+            assert kit.near.len() <= NEARS
+        }
+        for x in move held { assert right(kit, x, want[from[x.part]]); let Held { page, got, .. } = move x; kit.done(move page, move got) }
+        assert in_place > 900 && copied > 50 && kit.near.len() == NEARS
+        for x in kit.near { assert kit.raw.all[x.arena].live == 1 }
+    }
+}
+
+test "damage in what came with opening a file is noticed" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 8181
+        let f: Vec<u8> = mixed_file(3, 2, mut seed)?
+        let want: Vec<Vec<Column>> = all_of(f)?
+        for sealed in [false, true] {
+            let noticed: u64 = 0
+            for go in 0u64..60 {
+                let g: Vec<u8> = if sealed { seal_front(f)? } else { f.clone() }
+                if go > 0 { g[FILE_HEADER + next_rand(mut seed) % (g.len() - FILE_HEADER)] ^= (1 + next_rand(mut seed) % 255).to_u8() }
+                let q: Option<Part> = try in_hand(g, PREVIEW)
+                let .Some(p) = move q else { noticed += 1; continue }
+                defer Part.close(move p)
+                let kit: Kit = Kit.new()
+                let bad: bool = p.o.blocks.len() != want.len()
+                for b in 0..p.o.blocks.len() {
+                    if bad { break }
+                    let r: Option<Held> = try some_rows(p, 0, b, mut kit, mut 0)
+                    if move r is .Some(h) { assert right(kit, h, want) } else { bad = true }
+                }
+                assert go > 0 || !bad
+                if bad { noticed += 1 }
+            }
+            assert noticed > 50
+        }
+    }
+}

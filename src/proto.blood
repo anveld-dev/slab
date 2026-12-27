@@ -1,0 +1,319 @@
+/// Protobuf messages. The definition is a compiled `FileDescriptorSet` with everything they use.
+namespace slab
+
+/// How a value is packed. These are the numbers Protobuf's own descriptors use.
+priv const DOUBLE: u8 = 1
+priv const FLOAT: u8 = 2
+priv const INT64: u8 = 3
+// bandage-ignore-next-line unused-const -- the list is what Protobuf has, whether we need it or not
+priv const UINT64: u8 = 4
+priv const INT32: u8 = 5
+priv const FIXED64: u8 = 6
+priv const FIXED32: u8 = 7
+priv const BOOL: u8 = 8
+priv const PTEXT: u8 = 9
+priv const MESSAGE: u8 = 11
+priv const PBYTES: u8 = 12
+// bandage-ignore-next-line unused-const -- the list is what Protobuf has, whether we need it or not
+priv const UINT32: u8 = 13
+priv const ENUM: u8 = 14
+priv const SFIXED32: u8 = 15
+priv const SFIXED64: u8 = 16
+priv const SINT32: u8 = 17
+priv const SINT64: u8 = 18
+/// Added to those: several in a row, and whether they share one tag.
+priv const REPEATED: u8 = 32
+priv const ONE_TAG: u8 = 64
+/// A message kept as its bytes: one that can hold itself, has nothing in it, or is nested too deep.
+priv const SEALED: u8 = 128
+
+/// A field as the descriptor gives it.
+struct Told { name: str, number: u32, label: u64, how: u8, of: str, packed: Option<bool>, choice: bool, optional: bool }
+struct Kinds { names: Vec<str>, fields: Vec<Vec<Told>>, modern: Vec<u8> }
+
+/// One value on the wire: its number and kind, and its number or where its bytes are.
+@derive(Copy)
+struct WireBit { tag: u32, wire: u8, value: u64, from: u64, to: u64 }
+
+fn wire_varint(b: [u8], mut at: u64) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= b.len || shift > 63 { return .None }
+        let x: u64 = b[at].to_u64()
+        at += 1
+        if shift == 63 && x > 1 { return .None }
+        v |= (x & 127) << shift
+        if x < 128 { return .Some(v) }
+        shift += 7
+    }
+}
+
+/// The value at `at`, or nothing if the bytes don't make sense.
+fn next_bit(b: [u8], mut at: u64) -> Option<WireBit> {
+    let .Some(head) = wire_varint(b, mut at) else { return .None }
+    if head >> 3 == 0 || head >> 3 > 536_870_911 { return .None }
+    let x: WireBit = WireBit { tag: (head >> 3).to_u32(), wire: (head & 7).to_u8(), value: 0, from: at, to: at }
+    if x.wire == 0 { let .Some(v) = wire_varint(b, mut at) else { return .None }; x.value = v; x.to = at; return .Some(x) }
+    let n: u64 = 0
+    if x.wire == 1 { n = 8 } else if x.wire == 5 { n = 4 }
+    else if x.wire == 2 { let .Some(v) = wire_varint(b, mut at) else { return .None }; n = v; x.from = at }
+    else { return .None }
+    if n > b.len - at { return .None }
+    at += n
+    x.to = at
+    if x.wire != 2 { x.value = bits_at(b[x.from..x.to], 0, n) }
+    .Some(x)
+}
+
+fn all_bits(b: [u8]) -> Option<Vec<WireBit>> {
+    let out: Vec<WireBit> = []
+    let at: u64 = 0
+    while at < b.len { let .Some(x) = next_bit(b, mut at) else { return .None }; out.push(x) }
+    .Some(move out)
+}
+
+fn text_in(b: [u8], x: WireBit) -> str { std.text.from_utf8_slice(b[x.from..x.to]) catch { std.Malformed { .. } => "" } }
+
+/// Every message type in a compiled `FileDescriptorSet`.
+fn Kinds.of(data: [u8]) -> Option<Kinds> {
+    let k: Kinds = Kinds { names: [], fields: [], modern: [] }
+    let .Some(files) = all_bits(data) else { return .None }
+    for f in files { if f.tag == 1 && f.wire == 2 { if !k.learn_file(data[f.from..f.to]) { return .None } } }
+    .Some(move k)
+}
+
+fn Kinds.learn_file(mut k: Kinds, b: [u8]) -> bool {
+    let .Some(parts) = all_bits(b) else { return false }
+    let (package, modern): (str, u8) = ("", 2)
+    for x in parts { if x.tag == 2 { package = text_in(b, x) } else if x.tag == 12 { modern = if text_in(b, x) == "proto3" { 3 } else { 4 } } }
+    for x in parts { if x.tag == 4 && x.wire == 2 { if !k.learn(b[x.from..x.to], if package == "" { "" } else { ".$package" }, modern) { return false } } }
+    true
+}
+
+fn proto_shapes(d: Definition) -> Option<Vec<Shape>> {
+    let .Some(k) = Kinds.of(d.data) else { return .None }
+    let at: Option<u64> = k.find(".${d.name}")
+    let .Some(i) = at else { return .None }
+    let inside: Vec<u64> = []
+    k.shapes(i, 1, mut inside)
+}
+
+fn Kinds.find(k: Kinds, name: str) -> Option<u64> { for i in 0..k.names.len() { if k.names[i] == name { return .Some(i) } }; .None }
+
+/// Reads a message type and those defined inside it.
+fn Kinds.learn(mut k: Kinds, b: [u8], home: str, modern: u8) -> bool {
+    let .Some(parts) = all_bits(b) else { return false }
+    let name: str = ""
+    for x in parts { if x.tag == 1 { name = "$home.${text_in(b, x)}" } }
+    let fields: Vec<Told> = []
+    for x in parts {
+        if x.tag == 3 && x.wire == 2 { if !k.learn(b[x.from..x.to], name, modern) { return false } }
+        if x.tag != 2 || x.wire != 2 { continue }
+        let f: [u8] = b[x.from..x.to]
+        let .Some(bits) = all_bits(f) else { return false }
+        let t: Told = Told { name: "", number: 0, label: 1, how: 0, of: "", packed: .None, choice: false, optional: false }
+        for y in bits {
+            if y.tag == 1 { t.name = text_in(f, y) }
+            else if y.tag == 3 && y.value <= 536_870_911 { t.number = y.value.to_u32() }
+            else if y.tag == 4 { t.label = y.value }
+            else if y.tag == 5 && y.value < 32 { t.how = y.value.to_u8() }
+            else if y.tag == 6 { t.of = text_in(f, y) }
+            else if y.tag == 8 && y.wire == 2 { let .Some(o) = all_bits(f[y.from..y.to]) else { return false }; for z in o { if z.tag == 2 { t.packed = .Some(z.value != 0) } } }
+            else if y.tag == 9 { t.choice = true }
+            else if y.tag == 17 { t.optional = y.value != 0 }
+        }
+        if t.number == 0 || t.how == 0 || t.how == 10 || t.how > SINT64 { return false }
+        fields.push(move t)
+    }
+    // They go on the wire by number, whatever order the definition has them in.
+    fields.sort_by { a, b => a.number.cmp(b.number) }
+    k.names.push(name)
+    k.fields.push(move fields)
+    k.modern.push(modern)
+    true
+}
+
+fn Kinds.shapes(k: Kinds, which: u64, depth: u64, mut inside: Vec<u64>) -> Option<Vec<Shape>> {
+    let out: Vec<Shape> = []
+    inside.push(which)
+    for f in k.fields[which] {
+        let many: bool = f.label == 3
+        let kind: Kind = match f.how { 1 => .F64, 2 => .F32, 3 | 16 | 18 => .I64, 4 | 6 => .U64, 5 | 14 | 15 | 17 => .I32, 7 | 13 => .U32, 8 => .Bool, 9 => .Text, 12 => .Bytes, _ => .Struct }
+        let one: Shape = Shape { name: f.name.clone(), kind, how: f.how, n: 0, tag: f.number, maybe: false, kids: [] }
+        if f.how == MESSAGE {
+            let .Some(i) = k.find(f.of) else { return .None }
+            // Each list or message around a value is one deeper, and the format stops at 16.
+            if !inside.contains(i) && k.fields[i].len() > 0 && depth + (if many { 3 } else { 2 }) < MAX_DEPTH {
+                let .Some(kids) = k.shapes(i, depth + (if many { 2 } else { 1 }), mut inside) else { return .None }
+                one.kids = move kids
+            } else { one.kind = .Bytes; one.how = MESSAGE | SEALED }
+        }
+        // Only newer files leave out plain values that are 0, so elsewhere missing has to be kept apart.
+        one.maybe = !many && (f.how == MESSAGE || f.choice || f.optional || k.modern[which] != 3)
+        if !many { out.push(one); continue }
+        let how: u8 = one.how | REPEATED
+        if kind.width() > 0 && (f.packed ?? (k.modern[which] != 2)) { how |= ONE_TAG }
+        one.name = ""
+        out.push(Shape { name: f.name.clone(), kind: .List, how, n: 0, tag: f.number, maybe: false, kids: [one] })
+    }
+    let _ = try inside.pop()
+    .Some(move out)
+}
+
+fn proto_take(top: Vec<Shape>, b: [u8], mut cols: Vec<Column>, first: u64) -> bool {
+    let .Some(bits) = in_order(b) else { return false }
+    let next: u64 = 0
+    for i in 0..top.len() { if !top[i].proto_in(b, bits, mut next, mut cols[first + i]) { return false } }
+    true
+}
+
+/// A message's values by number. They nearly always are already, but don't have to be.
+fn in_order(b: [u8]) -> Option<Vec<WireBit>> {
+    let .Some(bits) = all_bits(b) else { return .None }
+    for i in 1..std.num.max(bits.len(), 1) { if bits[i].tag < bits[i - 1].tag { bits.sort_by { x, y => if x.tag != y.tag { x.tag.cmp(y.tag) } else { x.from.cmp(y.from) } }; break } }
+    .Some(move bits)
+}
+
+/// Reads one field, by the same rules as Protobuf's own libraries: numbers the definition doesn't
+/// have are skipped, and the last value counts where there should be one. `next` is how far it got.
+fn Shape.proto_in(s: Shape, b: [u8], bits: Vec<WireBit>, mut next: u64, mut c: Column) -> bool {
+    while next < bits.len() && bits[next].tag < s.tag { next += 1 }
+    if s.how & REPEATED != 0 {
+        while next < bits.len() && bits[next].tag == s.tag {
+            let x: WireBit = bits[next]
+            // Numbers can share a tag or have one each, whatever the definition says.
+            if x.wire == 2 && s.kids[0].kind.width() > 0 {
+                let at: u64 = x.from
+                let size: u64 = fixed_size(s.how & 31)
+                if size > 0 {
+                    if (x.to - x.from) % size != 0 { return false }
+                    c.kids[0].data.push_bytes(b[x.from..x.to])
+                } else { while at < x.to { let .Some(v) = wire_varint(b[0..x.to], mut at) else { return false }; c.kids[0].push_bits(unwrapped(s.how & 31, v)) } }
+            } else if !s.kids[0].proto_one(b, x, mut c.kids[0]) { return false }
+            next += 1
+        }
+        c.ends.push_u32_le(c.kids[0].len().to_u32())
+        if c.valid.len() > 0 { c.valid.push(1) }
+        return true
+    }
+    if next >= bits.len() || bits[next].tag != s.tag {
+        if s.maybe { c.push_null() } else if s.kind.is_blob() { c.push_blob([]) } else { c.push_bits(0) }
+        return true
+    }
+    // Several of the same message would have to be merged, so that one is kept whole.
+    while next + 1 < bits.len() && bits[next + 1].tag == s.tag { if s.kind is .Struct { return false }; next += 1 }
+    next += 1
+    s.proto_one(b, bits[next - 1], mut c)
+}
+
+/// Bytes per value for the kinds that always take the same, or 0.
+fn fixed_size(how: u8) -> u64 { if how == DOUBLE || how == FIXED64 || how == SFIXED64 { 8 } else if how == FLOAT || how == FIXED32 || how == SFIXED32 { 4 } else { 0 } }
+
+/// A number from the wire as its column has it. One that's too big for the column loses its top there.
+fn unwrapped(how: u8, v: u64) -> u64 {
+    if how == BOOL { return if v != 0 { 1 } else { 0 } }
+    let x: u64 = if how == SINT32 { v & 0xFFFF_FFFF } else { v }
+    if how == SINT64 || how == SINT32 { (x >> 1) ^ (0u64.wrapping_sub(x & 1)) } else { v }
+}
+
+fn wrapped(how: u8, v: u64) -> u64 {
+    if how == SINT64 { return v.wrapping_mul(2) ^ (0u64.wrapping_sub(v >> 63)) }
+    if how == SINT32 { return ((v << 1) ^ (0u64.wrapping_sub(v >> 31 & 1))) & 0xFFFF_FFFF }
+    if (how == INT32 || how == ENUM) && v > 0x7FFF_FFFF { return v | 0xFFFF_FFFF_0000_0000 }
+    v
+}
+
+fn Shape.proto_one(s: Shape, b: [u8], x: WireBit, mut c: Column) -> bool {
+    let how: u8 = s.how & 31
+    if s.kind is .Struct {
+        if x.wire != 2 { return false }
+        let inside: [u8] = b[x.from..x.to]
+        let .Some(bits) = in_order(inside) else { return false }
+        let next: u64 = 0
+        for i in 0..s.kids.len() { if !s.kids[i].proto_in(inside, bits, mut next, mut c.kids[i]) { return false } }
+        if c.valid.len() > 0 { c.valid.push(1) }
+        return true
+    }
+    if s.kind.is_blob() {
+        if x.wire != 2 || (s.kind is .Text && !std.bytes.is_valid_utf8(b[x.from..x.to])) { return false }
+        c.push_blob(b[x.from..x.to])
+        return true
+    }
+    let size: u64 = fixed_size(how)
+    if x.wire != (if size == 8 { 1 } else if size == 4 { 5 } else { 0u8 }) { return false }
+    if size > 0 { c.push_bits(x.value); return true }
+    c.push_bits(unwrapped(how, x.value))
+    true
+}
+
+fn proto_give(top: Vec<Shape>, cols: Vec<Column>, first: u64, i: u64, mut out: Vec<u8>) { for k in 0..top.len() { top[k].proto_out(cols[first + k], i, mut out) } }
+
+/// Fields in order of their numbers, leaving out what's missing and plain values that are 0.
+fn Shape.proto_out(s: Shape, c: Column, i: u64, mut out: Vec<u8>) {
+    if c.is_null(i) { return }
+    if s.how & REPEATED == 0 {
+        if !s.maybe && (if s.kind.is_blob() { let (a, z) = c.span(i); a == z } else { c.bits(i) == 0 }) { return }
+        s.proto_value(c, i, true, mut out)
+        return
+    }
+    let (a, z) = c.span(i)
+    if s.how & ONE_TAG == 0 { for j in a..z { s.kids[0].proto_value(c.kids[0], j, true, mut out) }; return }
+    if a == z { return }
+    push_varint(mut out, s.tag.to_u64() << 3 | 2)
+    let size: u64 = fixed_size(s.how & 31)
+    if size > 0 { push_varint(mut out, (z - a) * size); for j in a..z { push_low(mut out, c.kids[0].bits(j), size) }; return }
+    let from: u64 = out.len()
+    for j in a..z { s.kids[0].proto_value(c.kids[0], j, false, mut out) }
+    put_size(mut out, from)
+}
+
+/// Puts the size of everything from `from` on in front of it.
+fn put_size(mut out: Vec<u8>, from: u64) {
+    let n: u64 = out.len() - from
+    let head: Vec<u8> = []
+    push_varint(mut head, n)
+    out.resize_u8(out.len() + head.len(), 0)
+    let k: u64 = n
+    while k > 0 { k -= 1; out[from + head.len() + k] = out[from + k] }
+    for j in 0..head.len() { out[from + j] = head[j] }
+}
+
+fn Shape.proto_value(s: Shape, c: Column, i: u64, tagged: bool, mut out: Vec<u8>) {
+    let how: u8 = s.how & 31
+    let tag: u64 = s.tag.to_u64() << 3
+    if s.kind is .Struct {
+        push_varint(mut out, tag | 2)
+        let from: u64 = out.len()
+        for k in 0..s.kids.len() { s.kids[k].proto_out(c.kids[k], i, mut out) }
+        put_size(mut out, from)
+        return
+    }
+    if s.kind.is_blob() { push_varint(mut out, tag | 2); let (a, z) = c.span(i); push_varint(mut out, z - a); out.push_bytes(c.data[a..z]); return }
+    let size: u64 = fixed_size(how)
+    if tagged { push_varint(mut out, tag | (if size == 8 { 1 } else if size == 4 { 5 } else { 0 })) }
+    if size > 0 { push_low(mut out, c.bits(i), size) } else { push_varint(mut out, wrapped(how, c.bits(i))) }
+}
+
+/// Google's own message for a time.
+const TIMESTAMP: str = ".google.protobuf.Timestamp"
+
+/// Whether this is a Foxglove message with a time, text and bytes at these numbers, and with nothing else in it that has
+/// messages inside. So unpacking its definition can't take long, whoever wrote it.
+fn is_foxglove_frame(data: [u8], name: str, time: u32, frame: u32, bytes: u32, format: u32) -> bool {
+    let .Some(k) = Kinds.of(data) else { return false }
+    let (.Some(top), .Some(inner)) = (k.find(".$name"), k.find(TIMESTAMP)) else { return false }
+    let clock: [Told] = k.fields[inner]
+    if clock.len != 2 || !has_told(clock, "seconds", 1, INT64) || !has_told(clock, "nanos", 2, INT32) { return false }
+    let all: [Told] = k.fields[top]
+    if !has_told(all, "timestamp", time, MESSAGE) || !has_told(all, "frame_id", frame, PTEXT) || !has_told(all, "data", bytes, PBYTES) || !has_told(all, "format", format, PTEXT) { return false }
+    for f in all { if f.how == MESSAGE && (f.number != time || f.of != TIMESTAMP) { return false } }
+    true
+}
+
+/// Whether just one field has this name or this number, and has both, and holds one value of this kind.
+fn has_told(all: [Told], name: str, number: u32, how: u8) -> bool {
+    let (alike, right): (u64, bool) = (0, false)
+    for f in all { if f.name == name || f.number == number { alike += 1; right = f.name == name && f.number == number && f.how == how && f.label != 3 } }
+    alike == 1 && right
+}

@@ -1,0 +1,38 @@
+[package]
+name = "rerun-native"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+re_log_encoding = { version = "=0.47.0", features = ["decoder", "encoder"] }
+re_log_msg = "=0.47.0"
+re_log_types = "=0.47.0"
+re_chunk = "=0.47.0"
+re_chunk_store = "=0.47.0"
+re_chunk_index = "=0.47.0"
+re_dataframe = "=0.47.0"
+re_query = "=0.47.0"
+re_sdk = "=0.47.0"
+re_sdk_types = "=0.47.0"
+re_types_core = "=0.47.0"
+re_direct_fetch = "=0.47.0"
+re_async = "=0.47.0"
+re_span = "=0.47.0"
+re_build_info = "=0.47.0"
+arrow = { version = "58", default-features = false, features = ["ipc"] }
+parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "lz4"] }
+mcap = { version = "0.26", features = ["zstd", "lz4"] }
+memmap2 = "0.9"
+zstd = "0.14.6"
+lz4 = "1.28"
+crc32fast = "1"
+bytes = "1"
+libc = "0.2"
+tokio = { version = "1", features = ["rt", "net", "time"] }
+mimalloc = "0.1"
+futures = "0.3"
+
+[profile.release]
+panic = "abort"
+lto = "thin"
+codegen-units = 1

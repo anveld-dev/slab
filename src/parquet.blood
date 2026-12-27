@@ -1,0 +1,999 @@
+/// Writes channels as Parquet files, for pandas, DuckDB, Spark and everything else that reads them.
+///
+/// Every channel gets a table of its own, because each has its own clocks and its own rows. Columns
+/// keep their names, and nested ones stay nested. Parquet has no unions, so those become a struct
+/// with a field for each kind and one, `which`, that says which it is.
+///
+/// Written from the published description of the format.
+namespace slab.parquet
+
+// ---- Thrift, which Parquet describes itself with ----
+
+/// Something being written, and the number of the last field in it.
+struct Out { b: Vec<u8>, last: u64 }
+
+const I32: u8 = 5
+const I64: u8 = 6
+const BLOB: u8 = 8
+const LIST: u8 = 9
+const INSIDE: u8 = 12
+
+fn Out.new() -> Out { Out { b: [], last: 0 } }
+fn Out.varint(mut o: Out, v: u64) { let x: u64 = v; while x >= 128 { o.b.push(((x & 127) | 128).to_u8()); x = x >> 7 }; o.b.push(x.to_u8()) }
+fn Out.head(mut o: Out, id: u64, kind: u8) { o.b.push(((id - o.last) << 4).to_u8() | kind); o.last = id }
+fn Out.number(mut o: Out, id: u64, kind: u8, v: u64) { o.head(id, kind); o.varint(v << 1) }
+fn Out.flag(mut o: Out, id: u64, v: bool) { o.head(id, if v { 1 } else { 2 }) }
+fn Out.bytes(mut o: Out, b: [u8]) { o.varint(b.len); o.b.push_bytes(b) }
+fn Out.blob(mut o: Out, id: u64, b: [u8]) { o.head(id, BLOB); o.bytes(b) }
+fn Out.text(mut o: Out, id: u64, s: str) { o.blob(id, std.bytes.of_str(s)) }
+fn Out.list(mut o: Out, id: u64, kind: u8, n: u64) { o.head(id, LIST); if n < 15 { o.b.push((n << 4).to_u8() | kind) } else { o.b.push(0xF0 | kind); o.varint(n) } }
+/// A struct that's already written, ending included.
+fn Out.inside(mut o: Out, id: u64, x: Vec<u8>) { o.head(id, INSIDE); o.b.push_bytes(x) }
+fn Out.done(move o: Out) -> Vec<u8> { let Out { b, .. } = move o; b.push(0); b }
+
+// ---- What Parquet calls things ----
+
+const BOOL: u64 = 0
+const INT32: u64 = 1
+const INT64: u64 = 2
+const FLOAT: u64 = 4
+const DOUBLE: u64 = 5
+const BYTES: u64 = 6
+const FIXED: u64 = 7
+
+const PLAIN: u64 = 0
+const RLE: u64 = 3
+const DELTA: u64 = 5
+const BY_CODE: u64 = 8
+const SPLIT: u64 = 9
+
+/// One node of a table's shape, as Parquet lists them: a parent, then everything in it.
+struct Node { name: str, kind: Option<u64>, size: u64, how: u64, kids: u64, means: Vec<u8>, digits: Option<(u64, u64)> }
+
+const MUST: u64 = 0
+const MAY: u64 = 1
+const MANY: u64 = 2
+
+/// What a column's numbers stand for: field `id` of Parquet's list of meanings.
+fn means(id: u64, x: Vec<u8>) -> Vec<u8> { let o: Out = Out.new(); o.inside(id, x); o.done() }
+fn nothing() -> Vec<u8> { Out.new().done() }
+
+/// Whole numbers of a size other than plain `INT32` and `INT64`.
+fn whole(bits: u8, signed: bool) -> Vec<u8> { let o: Out = Out.new(); o.head(1, 3); o.b.push(bits); o.flag(2, signed); means(10, o.done()) }
+
+/// Times of day (7) or moments (8). `unit` is 1 for ms, 2 for us, and 3 for ns.
+fn moment(id: u64, unit: u64, utc: bool) -> Vec<u8> {
+    let u: Out = Out.new()
+    u.inside(unit, nothing())
+    let o: Out = Out.new()
+    o.flag(1, utc); o.inside(2, u.done())
+    means(id, o.done())
+}
+
+fn unit_of(was: str) -> u64 { if was.contains("[ms]") { 1 } else if was.contains("[us]") { 2 } else if was.contains("[ns]") { 3 } else { 0 } }
+
+/// Our field with what Parquet can't say replaced by the nearest thing it can.
+fn simpler(f: slab.Field, top: bool) -> slab.Field {
+    let g: slab.Field = slab.Field.new(f.name, f.unit, f.kind)
+    g.size = f.size
+    let was: str = f.note(slab.rrd.TYPE) ?? ""
+    let keep: bool = was == "null" || was.starts_with("large_string") || was.starts_with("large_binary") || was == "large_list" || was == "date32" || was.starts_with("duration[") || (unit_of(was) > 0 && (was.starts_with("timestamp[") || was.starts_with("time["))) || was == "fixed_size_binary" || (was.starts_with("decimal") && !was.contains("-"))
+    // Nor does it have decimals with a negative number of digits after the point. Those stay as bytes.
+    if keep { g.notes.push((slab.rrd.TYPE, was.clone())) } else if was.starts_with("interval") || was.starts_with("decimal") { g.notes.push((slab.rrd.TYPE, "fixed_size_binary")) } else if was == "date64" { g.notes.push((slab.rrd.TYPE, "timestamp[ms]")) }
+    for n in f.notes { if n.0 != slab.rrd.TYPE && n.0 != slab.rrd.REQUIRED && n.0 != slab.rrd.DICTIONARY { g.notes.push((n.0.clone(), n.1.clone())) } }
+    if f.kind is .Union { g.kind = .Struct; g.kids.push(slab.Field.new("which", "", .U8)) }
+    for k in f.kids { g.kids.push(simpler(k, false)) }
+    if f.kind is .List | .Fixed { g.kids[0].name = "element" }
+    // Rerun logs a small number as a list with one in it. We keep those as bytes, but here they should look like numbers.
+    // Lists of bytes any deeper are pictures and other files, and do stay bytes.
+    if top && f.kind is .Bytes && was.starts_with("list<uint8") { g.kind = .List; g.kids.push(slab.Field.new("element", "", .U8)) }
+    g
+}
+
+/// Adds a field's nodes. `how` is whether it has to be there.
+fn shape(mut out: Vec<Node>, f: slab.Field, how: u64) {
+    let was: str = f.note(slab.rrd.TYPE) ?? ""
+    let one: Node = Node { name: f.name.clone(), kind: .None, size: 0, how, kids: 0, means: [], digits: .None }
+    match f.kind {
+        .Bool => { if was == "null" { one.kind = .Some(INT32); one.means = means(11, nothing()) } else { one.kind = .Some(BOOL) } },
+        .F32 => { one.kind = .Some(FLOAT) },
+        .F64 => { one.kind = .Some(DOUBLE) },
+        .F16 => { one.kind = .Some(FIXED); one.size = 2; one.means = means(15, nothing()) },
+        .Text => { one.kind = .Some(BYTES); one.means = means(1, nothing()) },
+        .Bytes => { one.kind = .Some(BYTES) },
+        .Struct | .Union => { one.kids = f.kids.len() },
+        .Fixed => {
+            if raw_bytes(f) {
+                one.kind = .Some(FIXED); one.size = f.size.to_u64()
+                let c: Vec<u64> = slab.rrd.counts(was)
+                if was.starts_with("decimal") && c.len() == 3 { let o: Out = Out.new(); o.number(1, I32, c[2]); o.number(2, I32, c[1]); one.means = means(5, o.done()); one.digits = .Some((c[1], c[2])) }
+            } else { one.kids = 1; one.means = means(3, nothing()) }
+        },
+        .List => { one.kids = 1; one.means = means(3, nothing()) },
+        _ => {
+            let w: u64 = f.kind.width()
+            one.kind = .Some(if w == 8 { INT64 } else { INT32 })
+            if was == "date32" { one.means = means(6, nothing()) }
+            else if was.starts_with("timestamp[") { one.means = moment(8, unit_of(was), !was.ends_with("]")) }
+            else if was.starts_with("time[") { one.means = moment(7, unit_of(was), false) }
+            else if !(f.kind is .I64 | .I32) { one.means = whole((w * 8).to_u8(), f.kind.is_signed()) }
+        },
+    }
+    let deeper: bool = one.kind.is_none()
+    out.push(move one)
+    if !deeper { return }
+    // Lists have a group in between that's there once for each value.
+    if f.kind is .List | .Fixed { out.push(Node { name: "list", kind: .None, size: 0, how: MANY, kids: 1, means: [], digits: .None }) }
+    for k in f.kids { shape(mut out, k, MAY) }
+}
+
+/// Whether a vector is just so many bytes to Arrow.
+fn raw_bytes(f: slab.Field) -> bool { f.kids.len() == 1 && f.kids[0].kind is .U8 && f.note(slab.rrd.TYPE).is_some() }
+
+// ---- Taking nested columns apart ----
+
+/// One column without any nesting left. For each of its places, `def` is how deep something was there
+/// and `rep` is at which level it repeats, which is enough to put it back together. `values` has only
+/// the values that are really there.
+struct Leaf { path: Vec<str>, f: slab.Field, values: slab.Column, def: Vec<u8>, rep: Vec<u8>, most_def: u8, most_rep: u8 }
+
+/// The places a column is read at: which value, or `GONE`.
+struct Places { at: Vec<u32>, def: Vec<u8>, rep: Vec<u8> }
+
+const GONE: u32 = 0xFFFF_FFFF
+
+fn apart(mut out: Vec<Leaf>, path: Vec<str>, f: slab.Field, c: slab.Column, move p: Places, d: u8, r: u8, must: bool) fails { slab.Refused } {
+    if d > 100 { fail slab.Refused { why: "nested too deep for Parquet" } }
+    let n: u64 = p.at.len()
+    let here: Vec<str> = path.clone()
+    here.push(f.name.clone())
+    let deep: u8 = d
+    if !must {
+        deep = d + 1
+        for i in 0..n { if p.at[i] != GONE { if c.is_null(p.at[i].to_u64()) { p.at[i] = GONE } else { p.def[i] = deep } } }
+    }
+    match f.kind {
+        .List => { inside(mut out, here, f, c, move p, deep, r)? },
+        .Fixed => { if raw_bytes(f) { leaf(mut out, move here, f, c, move p, deep, r) } else { inside(mut out, here, f, c, move p, deep, r)? } },
+        .Struct => {
+            if !(c.kind is .Union) { for k in 0..f.kids.len() { apart(mut out, here, f.kids[k], c.kids[k], p.clone(), deep, r, false)? }; return }
+            apart(mut out, here, f.kids[0], slab.Column.of(.U8, c.data.clone()), p.clone(), deep, r, false)?
+            for k in 0..c.kids.len() {
+                let q: Places = p.clone()
+                for i in 0..n { if q.at[i] != GONE { let j: u64 = q.at[i].to_u64(); q.at[i] = if c.data[j].to_u64() == k { std.bytes.load_u32_le(c.ends, j * 4) } else { GONE } } }
+                apart(mut out, here, f.kids[k + 1], c.kids[k], move q, deep, r, false)?
+            }
+        },
+        _ => { leaf(mut out, move here, f, c, move p, deep, r) },
+    }
+}
+
+/// The values of lists and vectors, each a place of its own.
+fn inside(mut out: Vec<Leaf>, path: Vec<str>, f: slab.Field, c: slab.Column, move p: Places, d: u8, r: u8) fails { slab.Refused } {
+    let q: Places = Places { at: [], def: [], rep: [] }
+    let size: u64 = f.size.to_u64()
+    for i in 0..p.at.len() {
+        let (a, b): (u64, u64) = if p.at[i] == GONE { (0, 0) } else if f.kind is .Fixed { (p.at[i].to_u64() * size, p.at[i].to_u64() * size + size) } else { c.range_at(p.at[i].to_u64()) }
+        if a == b { q.at.push(GONE); q.def.push(p.def[i]); q.rep.push(p.rep[i]); continue }
+        for j in a..b { q.at.push(j.to_u32()); q.def.push(d + 1); q.rep.push(if j == a { p.rep[i] } else { r + 1 }) }
+    }
+    let here: Vec<str> = path.clone()
+    here.push("list")
+    if c.kind is .Bytes { apart(mut out, here, f.kids[0], slab.Column.of(.U8, c.data.clone()), move q, d + 1, r + 1, false)? } else { apart(mut out, here, f.kids[0], c.kids[0], move q, d + 1, r + 1, false)? }
+}
+
+fn leaf(mut out: Vec<Leaf>, move path: Vec<str>, f: slab.Field, c: slab.Column, move p: Places, d: u8, r: u8) {
+    let values: slab.Column = c.like()
+    // Runs of values that follow each other are copied in one go.
+    let i: u64 = 0
+    while i < p.at.len() {
+        if p.at[i] == GONE { i += 1; continue }
+        let j: u64 = i + 1
+        while j < p.at.len() && p.at[j] != GONE && p.at[j] == p.at[j - 1] + 1 { j += 1 }
+        values.append(c, p.at[i].to_u64(), p.at[j - 1].to_u64() + 1)
+        i = j
+    }
+    values.materialize()
+    let Places { def, rep, .. } = move p
+    out.push(Leaf { path: move path, f: f.clone(), values: move values, def: move def, rep: move rep, most_def: d, most_rep: r })
+}
+
+// ---- Encodings ----
+
+fn bits_for(most: u64) -> u64 { let n: u64 = 0; while n < 64 && (most >> n) != 0 { n += 1 }; n }
+
+/// Packs numbers of `w` bits each, lowest bit first.
+struct Bits { b: Vec<u8>, now: u64, have: u64 }
+
+fn Bits.put(mut o: Bits, v: u64, w: u64) {
+    // In halves, so a number never runs over the 64 bits that are kept back.
+    if w > 32 { o.put(v & 0xFFFF_FFFF, 32); o.put(v >> 32, w - 32); return }
+    o.now |= v << o.have
+    o.have += w
+    while o.have >= 8 { o.b.push((o.now & 255).to_u8()); o.now = o.now >> 8; o.have -= 8 }
+}
+
+fn Bits.done(move o: Bits) -> Vec<u8> { let Bits { b, now, have } = move o; if have > 0 { b.push((now & 255).to_u8()) }; b }
+
+/// Small numbers as runs of the same one, or packed in groups of 8 where they keep changing.
+fn runs(v: [u32], w: u64) -> Vec<u8> {
+    let out: Out = Out.new()
+    let i: u64 = 0
+    let loose: u64 = 0
+    while i < v.len {
+        let j: u64 = i + 1
+        while j < v.len && v[j] == v[i] { j += 1 }
+        // Groups have to be whole, so a run gives up its first few to finish one.
+        let spare: u64 = (8 - (i - loose) % 8) % 8
+        if j - i >= spare + 8 {
+            packed(mut out, v[loose..i + spare], w)
+            out.varint((j - i - spare) << 1)
+            for k in 0..(w + 7) / 8 { out.b.push(((v[i] >> (k * 8).to_u32()) & 255).to_u8()) }
+            loose = j
+        }
+        i = j
+    }
+    packed(mut out, v[loose..v.len], w)
+    let Out { b, .. } = move out
+    b
+}
+
+fn packed(mut out: Out, v: [u32], w: u64) {
+    if v.len == 0 { return }
+    let groups: u64 = (v.len + 7) / 8
+    out.varint((groups << 1) | 1)
+    let o: Bits = Bits { b: [], now: 0, have: 0 }
+    for x in v { o.put(x.to_u64(), w) }
+    for _ in v.len..groups * 8 { o.put(0, w) }
+    out.b.push_bytes(o.done())
+}
+
+/// A page's levels, with their size in front.
+fn levels(mut out: Vec<u8>, v: [u8], most: u8) {
+    if most == 0 { return }
+    let wide: Vec<u32> = Vec.with_capacity<u32>(v.len)
+    for x in v { wide.push(x.to_u32()) }
+    let b: Vec<u8> = runs(wide, bits_for(most.to_u64()))
+    out.push_u32_le(b.len().to_u32()); out.push_bytes(b)
+}
+
+/// Whole numbers as their steps, in blocks of 128 with 4 widths each.
+@overflow(wrap)
+fn steps(v: [u64], narrow: bool) -> Vec<u8> {
+    let out: Out = Out.new()
+    out.varint(128); out.varint(4); out.varint(v.len)
+    out.varint(zigzag(if v.len > 0 { v[0] } else { 0 }))
+    let i: u64 = 1
+    while i < v.len {
+        let n: u64 = std.num.min(128, v.len - i)
+        let d: Vec<u64> = Vec.with_capacity<u64>(128)
+        // 32-bit numbers step in 32 bits, going round if they have to.
+        for k in 0..n { let x: u64 = v[i + k] - v[i + k - 1]; d.push(if narrow { signed32(x) } else { x }) }
+        let least: u64 = d[0]
+        for x in d { if x.to_i64() < least.to_i64() { least = x } }
+        out.varint(zigzag(least))
+        let w: [u64; 4] = [0, 0, 0, 0]
+        for k in 0..n { d[k] -= least; if narrow { d[k] &= 0xFFFF_FFFF }; w[k / 32] = std.num.max(w[k / 32], bits_for(d[k])) }
+        for x in w { out.b.push(x.to_u8()) }
+        for q in 0..4 {
+            if q * 32 >= n { break }
+            let o: Bits = Bits { b: [], now: 0, have: 0 }
+            for k in q * 32..q * 32 + 32 { o.put(if k < n { d[k] } else { 0 }, w[q]) }
+            out.b.push_bytes(o.done())
+        }
+        i += n
+    }
+    let Out { b, .. } = move out
+    b
+}
+
+@overflow(wrap)
+fn zigzag(v: u64) -> u64 { (v << 1) ^ (if v >> 63 == 1 { 0xFFFF_FFFF_FFFF_FFFF } else { 0 }) }
+fn signed32(v: u64) -> u64 { let x: u64 = v & 0xFFFF_FFFF; if x >> 31 == 1 { x | 0xFFFF_FFFF_0000_0000 } else { x } }
+
+/// How many bytes a value takes, or 0 for text and bytes.
+fn width(l: Leaf) -> u64 { if l.f.kind is .Fixed { l.f.size.to_u64() } else if l.f.kind is .Bool { 1 } else if l.f.kind.width() == 1 || (l.f.kind.width() == 2 && !(l.f.kind is .F16)) { 4 } else { l.f.kind.width() } }
+
+/// Values the way Parquet has them when nothing is done to them.
+fn plain(l: Leaf, a: u64, b: u64) -> Vec<u8> {
+    let c: view slab.Column = l.values
+    let out: Vec<u8> = []
+    if l.f.kind.is_blob() {
+        for i in a..b { let (x, y) = c.range_at(i); out.push_u32_le((y - x).to_u32()); out.push_bytes(c.data[x..y]) }
+    } else if l.f.kind is .Fixed {
+        let w: u64 = l.f.size.to_u64()
+        let turned: bool = (l.f.note(slab.rrd.TYPE) ?? "").starts_with("decimal")
+        // Decimals have their highest byte first here.
+        if turned { for i in a..b { for k in 0..w { out.push(c.kids[0].data[i * w + w - 1 - k]) } } } else { out.push_bytes(c.kids[0].data[a * w..b * w]) }
+    } else if l.f.kind is .Bool {
+        let o: Bits = Bits { b: [], now: 0, have: 0 }
+        for i in a..b { o.put(if c.data[i] != 0 { 1 } else { 0 }, 1) }
+        out = o.done()
+    } else {
+        let w: u64 = l.f.kind.width()
+        if width(l) == w { out.push_bytes(c.data[a * w..b * w]) } else { for i in a..b { out.push_u32_le((whole_at(l, i) & 0xFFFF_FFFF).to_u32()) } }
+    }
+    out
+}
+
+/// A whole number, stretched to 64 bits.
+fn whole_at(l: Leaf, i: u64) -> u64 { let v: u64 = slab.widen(l.f.kind, l.values.bits(i)); if l.f.kind is .U32 { signed32(v) } else { v } }
+
+/// The first bytes of all values, then the second, and so on. Makes measurements pack better.
+fn split(b: Vec<u8>, w: u64) -> Vec<u8> {
+    let n: u64 = b.len() / w
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    for k in 0..w { for i in 0..n { out.push(b[i * w + k]) } }
+    out
+}
+
+/// The different values in a column, and which of them each one is. Gives up when there are too many
+/// for it to be worth it.
+fn codes(l: Leaf) -> Option<(slab.Column, Vec<u32>)> {
+    let n: u64 = l.values.len()
+    let most: u64 = std.num.min(n / 4, 65_536)
+    if most < 2 || l.f.kind is .Bool | .Fixed { return .None }
+    let which: Vec<u32> = Vec.with_capacity<u32>(n)
+    let first: Vec<u64> = []
+    let numbers: std.Map<u64, u32> = std.Map.new()
+    let texts: std.Map<Vec<u8>, u32> = std.Map.new()
+    let bytes: u64 = 0
+    for i in 0..n {
+        let next: u32 = first.len().to_u32()
+        let k: u32 = if l.f.kind.is_blob() { let b: Vec<u8> = l.values.blob(i); texts.lookup(b) ?? next } else { numbers.lookup(l.values.bits(i)) ?? next }
+        if k == next {
+            if first.len() == most { return .None }
+            first.push(i)
+            if l.f.kind.is_blob() { let b: Vec<u8> = l.values.blob(i); bytes += b.len(); if bytes > 1_000_000 { return .None }; texts.insert(move b, k) } else { numbers.insert(l.values.bits(i), k) }
+        }
+        which.push(k)
+    }
+    let out: slab.Column = l.values.like()
+    for i in first { out.append(l.values, i, i + 1) }
+    out.materialize()
+    .Some((move out, move which))
+}
+
+// ---- Pages ----
+
+/// Where a column's bytes are, and what the end of the file has to say about it. Until it's written,
+/// the places are counted from the start of the column.
+struct Chunk { path: Vec<str>, kind: u64, ways: Vec<u64>, values: u64, at: u64, book: Option<u64>, full: u64, size: u64, stats: Vec<u8> }
+
+/// A page, with its header. `full` is how big it was before packing.
+struct Page { b: Vec<u8>, full: u64 }
+
+fn Page.of(kind: u64, raw: Vec<u8>, about: Vec<u8>) -> Page {
+    let small: Vec<u8> = std.compress.zstd.compress(raw)
+    let h: Out = Out.new()
+    h.number(1, I32, kind); h.number(2, I32, raw.len()); h.number(3, I32, small.len())
+    h.head(4, I32)
+    h.varint(zigzag(signed32(std.hash.crc32(small).to_u64())))
+    h.inside(if kind == 0 { 5 } else { 7 }, about)
+    let b: Vec<u8> = h.done()
+    let full: u64 = b.len() + raw.len()
+    b.push_bytes(small)
+    Page { b: move b, full }
+}
+
+/// The values from `a` to `b`, encoded one way.
+fn encoded(l: Leaf, way: u64, which: Vec<u32>, wide: u64, a: u64, b: u64) -> Vec<u8> {
+    if way == BY_CODE { let out: Vec<u8> = [wide.to_u8()]; out.push_bytes(runs(which.view_of()[a..b], wide)); return out }
+    if way == SPLIT { return split(plain(l, a, b), width(l)) }
+    if way == DELTA { let v: Vec<u64> = Vec.with_capacity<u64>(b - a); for i in a..b { v.push(whole_at(l, i)) }; return steps(v, width(l) == 4) }
+    plain(l, a, b)
+}
+
+/// Most values in one page, and most bytes, going by what they take plain.
+const PAGE_VALUES: u64 = 100_000
+const PAGE_BYTES: u64 = 1_000_000
+
+/// Some of a column that goes in one page: places `i..to`, and the values that are really there.
+@derive(Copy)
+struct Span { i: u64, to: u64, a: u64, b: u64 }
+
+/// One column of a group, as pages in order.
+fn column(l: Leaf) -> (Vec<Page>, Chunk) needs { std.tasks.Tasks } {
+    let n: u64 = l.def.len()
+    let have: u64 = l.values.len()
+    let kind: u64 = physical(l.f)
+    // Tries every way that suits it on the first values, and keeps the smallest.
+    let ways: Vec<u64> = [PLAIN]
+    let number: bool = kind == INT32 || kind == INT64
+    if number { ways.push(DELTA) }
+    if kind == FLOAT || kind == DOUBLE || (l.f.kind is .F16) { ways.push(SPLIT) }
+    let (book, which): (slab.Column, Vec<u32>) = (l.values.like(), [])
+    if move codes(l) is .Some(x) { let (first, second) = move x; book = move first; which = move second; ways.push(BY_CODE) }
+    let wide: u64 = std.num.max(1, bits_for(std.num.max(1, book.len()) - 1))
+    let entry: Leaf = Leaf { path: [], f: l.f.clone(), values: move book, def: [], rep: [], most_def: 0, most_rep: 0 }
+    let some: u64 = std.num.min(have, 20_000)
+    let best: (u64, u64) = (PLAIN, std.u64.MAX)
+    for w in ways {
+        // Pictures only have one way, and packing them twice would take twice as long.
+        if ways.len() == 1 { break }
+        let size: u64 = if some == 0 { 0 } else { std.compress.zstd.compress(encoded(l, w, which, wide, 0, some)).len() }
+        // The list of different values counts in proportion.
+        if w == BY_CODE { size += std.compress.zstd.compress(plain(entry, 0, entry.values.len())).len() * some / have }
+        if size < best.1 { best = (w, size) }
+    }
+    let way: u64 = best.0
+
+    let c: Chunk = Chunk { path: l.path.clone(), kind, ways: [way, RLE], values: n, at: 0, book: .None, full: 0, size: 0, stats: stats(l) }
+    let out: Vec<Page> = []
+    if way == BY_CODE {
+        c.ways.push(PLAIN)
+        c.book = .Some(0)
+        let about: Out = Out.new()
+        about.number(1, I32, entry.values.len()); about.number(2, I32, PLAIN)
+        out.push(Page.of(2, plain(entry, 0, entry.values.len()), about.done()))
+        c.at = out[0].b.len()
+    }
+    let each: u64 = if l.f.kind.is_blob() && have > 0 { l.values.data.len() / have + 4 } else { std.num.max(1, width(l)) }
+    let most: u64 = std.num.max(1, std.num.min(PAGE_VALUES, PAGE_BYTES / each))
+    let spans: Vec<Span> = []
+    let (i, v): (u64, u64) = (0, 0)
+    loop {
+        // Up to the last row that starts within reach, but always at least one.
+        let to: u64 = std.num.min(n, i + most)
+        while to < n && l.rep[to] != 0 { to += 1 }
+        let next: u64 = v
+        if l.most_def == 0 { next += to - i } else { for k in i..to { if l.def[k] == l.most_def { next += 1 } } }
+        spans.push(Span { i, to, a: v, b: next })
+        i = to; v = next
+        if i >= n { break }
+    }
+    if spans.len() == 1 { out.push(values_page(l, way, which, wide, spans[0])) }
+    else {
+        let made: Vec<Page> = std.tasks.par_map_dynamic(spans, 1) { s => values_page(l, way, which, wide, s) }
+        for x in move made { out.push(move x) }
+    }
+    for x in out { c.size += x.b.len(); c.full += x.full }
+    (move out, move c)
+}
+
+fn values_page(l: Leaf, way: u64, which: Vec<u32>, wide: u64, s: Span) -> Page {
+    let raw: Vec<u8> = []
+    levels(mut raw, l.rep.view_of()[s.i..s.to], l.most_rep)
+    levels(mut raw, l.def.view_of()[s.i..s.to], l.most_def)
+    raw.push_bytes(encoded(l, way, which, wide, s.a, s.b))
+    let about: Out = Out.new()
+    about.number(1, I32, s.to - s.i); about.number(2, I32, way); about.number(3, I32, RLE); about.number(4, I32, RLE)
+    Page.of(0, raw, about.done())
+}
+
+fn physical(f: slab.Field) -> u64 { let x: Vec<Node> = []; shape(mut x, f, MUST); x[0].kind ?? BYTES }
+
+/// How many nulls, and the lowest and highest number, so a reader can skip what it doesn't need.
+fn stats(l: Leaf) -> Vec<u8> {
+    let o: Out = Out.new()
+    let nulls: u64 = 0
+    if l.most_def > 0 { for x in l.def { if x < l.most_def { nulls += 1 } } }
+    o.number(3, I64, nulls)
+    let c: view slab.Column = l.values
+    let k: slab.Kind = l.f.kind
+    if c.len() == 0 || k.is_blob() || k is .Fixed | .F16 | .Bool { return o.done() }
+    let (lo, hi): (u64, u64) = (0, 0)
+    for i in 0..c.len() {
+        // Something that isn't a number makes them useless.
+        if k.is_float() && !(value(c, i) == value(c, i)) { return o.done() }
+        if i == 0 || less(c, k, i, lo) { lo = i }
+        if i == 0 || less(c, k, hi, i) { hi = i }
+    }
+    let (a, b): (Vec<u8>, Vec<u8>) = (plain(l, lo, lo + 1), plain(l, hi, hi + 1))
+    // Zero can be there with either sign, and only one of them would be found.
+    if k.is_float() && value(c, lo) == 0.0 { a[a.len() - 1] = 0x80 }
+    if k.is_float() && value(c, hi) == 0.0 { b[b.len() - 1] = 0 }
+    o.blob(5, b); o.blob(6, a)
+    o.done()
+}
+
+fn value(c: slab.Column, i: u64) -> f64 { slab.plot_value(c.kind, c.bits(i)) }
+
+fn less(c: slab.Column, k: slab.Kind, i: u64, j: u64) -> bool {
+    if k.is_float() { value(c, i) < value(c, j) } else if k.is_signed() { slab.widen(k, c.bits(i)).to_i64() < slab.widen(k, c.bits(j)).to_i64() } else { c.bits(i) < c.bits(j) }
+}
+
+// ---- Tables ----
+
+/// How much goes in a group of rows. Readers get a group's columns one at a time, so a column with
+/// pictures or points in it can't be too big either: neither they nor we want to hold more than that.
+const GROUP_ROWS: u64 = 1_000_000
+const GROUP_BYTES: u64 = 128_000_000
+const COLUMN_BYTES: u64 = 32_000_000
+/// About how much is worked on at once, and how much is worth its own thread.
+const ROUND: u64 = 48_000_000
+const BUNDLE: u64 = 500_000
+const STEP: u64 = 8_000_000
+
+/// One file to write: its columns, and where its rows are. That's in blocks of a channel, or in `held`.
+/// `pick` says which column of the block each one is.
+struct Table { name: str, part: u64, held: Vec<slab.Column>, fields: Vec<slab.Field>, clocks: u64, pick: Vec<u64>, nodes: Vec<Node>, turns: Vec<Turn>, about: Vec<(str, str)> }
+
+/// A group of rows: these blocks, or this many from row `from` of `held`. `hefts` is what each column takes.
+struct Turn { rows: u64, blocks: Vec<u64>, from: u64, hefts: Vec<u64> }
+
+/// Columns `a..b` of a group. `whole` for the last of a group, `last` for the last of a table.
+struct Job { table: u64, turn: u64, a: u64, b: u64, heft: u64, whole: bool, last: bool }
+
+/// Some columns of a group, as they go in the file.
+struct Bundle { pages: Vec<Page>, chunks: Vec<Chunk>, sorted: bool }
+
+/// What a column takes: as it is in the block, and here, where every value has to say how deep it is.
+/// `none` if there's nothing in it.
+@derive(Copy)
+struct Size { room: u64, heft: u64, none: bool }
+
+fn heft(c: slab.ColumnInfo, small: bool) -> u64 {
+    let n: u64 = c.count.to_u64()
+    if c.kind.is_blob() { let bytes: u64 = c.kids[0].count.to_u64(); return if small { n * 3 + bytes * 3 } else { n * 6 + bytes } }
+    let t: u64 = if c.kind.nests() { 0 } else { n * (c.kind.width() + 2) }
+    for k in c.kids { t += heft(k, false) }
+    t
+}
+
+/// Whether bytes will look like a list of numbers.
+fn spelled_out(f: slab.Field) -> bool { f.kind is .Bytes && (f.note(slab.rrd.TYPE) ?? "").starts_with("list<uint8") }
+
+fn sizes(p: slab.Part, k: slab.Block) -> slab.Got<Vec<Size>> needs { std.os.Libc, slab.Mem } {
+    try {
+        let shelf: slab.Shelf = slab.Shelf.new()
+        let out: Vec<Size> = []
+        let f: view Vec<slab.Field> = p.o.schemas[k.channel.to_u64()].fields
+        for c in p.listing(k, mut shelf)? { out.push(Size { room: c.room(), heft: heft(c, spelled_out(f[out.len()])), none: c.all_null || (c.kind.is_blob() && c.kids[0].count == 0) }) }
+        .Yes(move out)
+    } catch { slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+fn Table.new(name: str, part: u64, clocks: u64, path: str, app: str, recording: str) -> Table {
+    Table { name: name.clone(), part, held: [], fields: [], clocks, pick: [], nodes: [], turns: [], about: [("slab:path", path.clone()), ("slab:app", app.clone()), ("slab:recording", recording.clone())] }
+}
+
+/// The table for a channel, whose blocks have these sizes.
+fn Table.of(p: slab.Part, part: u64, channel: u64, name: str, mine: [u64], sizes: [Vec<Size>]) -> Table fails { slab.Refused } {
+    let s: view slab.Schema = p.o.schemas[channel]
+    let r: view slab.Recording = p.o.recordings[s.recording.to_u64()]
+    let t: Table = Table.new(name, part, s.clocks.to_u64(), s.path, r.app, r.name)
+    for n in s.notes { t.about.push((n.0.clone(), n.1.clone())) }
+    for i in 0..s.fields.len() {
+        // What a message needs to be put back together is only for us, unless it's all there is.
+        if s.message is .Some(m) && s.fields[i].name == slab.FIX && m.rules != 0 {
+            let none: bool = for x in sizes { if !x[i].none { break false } } else { true }
+            if none { continue }
+        }
+        t.add(s.fields[i])
+        t.pick.push(i)
+    }
+    if t.pick.len() == 0 { fail slab.Refused { why: "a channel with no fields" } }
+    t.describe()?
+
+    let (rows, bytes): (u64, u64) = (0, 0)
+    for j in 0..mine.len {
+        let size: u64 = 0
+        for x in sizes[j] { size += x.room }
+        let n: u64 = p.o.blocks[mine[j]].rows.to_u64()
+        let last: u64 = t.turns.len()
+        let full: bool = last == 0 || rows + n > GROUP_ROWS || bytes + size > GROUP_BYTES
+        if !full { for i in 0..t.pick.len() { if t.turns[last - 1].hefts[i] + sizes[j][t.pick[i]].heft > COLUMN_BYTES { full = true } } }
+        if full { t.turns.push(Turn { rows: 0, blocks: [], from: 0, hefts: Vec.filled(t.pick.len(), 0u64) }); last += 1; rows = 0; bytes = 0 }
+        t.turns[last - 1].blocks.push(mine[j])
+        t.turns[last - 1].rows += n
+        rows += n; bytes += size
+        for i in 0..t.pick.len() { t.turns[last - 1].hefts[i] += sizes[j][t.pick[i]].heft }
+    }
+    t
+}
+
+/// Adds a column that's in memory.
+fn Table.hold(mut t: Table, f: slab.Field, move c: slab.Column) { t.add(f); t.pick.push(t.pick.len()); t.held.push(move c) }
+
+/// Puts what's in memory in groups.
+fn Table.settle(mut t: Table) fails { slab.Refused } {
+    let n: u64 = t.held[0].len()
+    let most: u64 = 1
+    for c in t.held { most = std.num.max(most, c.bytes() + n * 6) }
+    let each: u64 = std.num.max(1, std.num.min(GROUP_ROWS, n * COLUMN_BYTES / most))
+    let from: u64 = 0
+    while from < n {
+        let rows: u64 = std.num.min(each, n - from)
+        let hefts: Vec<u64> = []
+        for c in t.held { hefts.push((c.bytes() + n * 6) * rows / n) }
+        t.turns.push(Turn { rows, blocks: [], from, hefts: move hefts })
+        from += rows
+    }
+    t.describe()?
+}
+
+/// Clocks are whole numbers to us. Here they get to be times, if that's what they are.
+fn clock_field(f: slab.Field) -> slab.Field {
+    let g: slab.Field = simpler(f, true)
+    if g.note(slab.rrd.TYPE).is_none() && g.unit == slab.UNIX { g.notes.push((slab.rrd.TYPE, "timestamp[ns]")) }
+    if g.note(slab.rrd.TYPE).is_none() && g.unit == slab.ELAPSED { g.notes.push((slab.rrd.TYPE, "duration[ns]")) }
+    g.unit = ""
+    g
+}
+
+/// Adds a column, given the field as we have it.
+fn Table.add(mut t: Table, f: slab.Field) {
+    let i: u64 = t.fields.len()
+    let g: slab.Field = if i < t.clocks { clock_field(f) } else { simpler(f, true) }
+    // A field may share its name with a clock, but not here.
+    let name: str = g.name.clone()
+    let n: u64 = 2
+    while t.has(g.name) { g.name = "$name ($n)"; n += 1 }
+    shape(mut t.nodes, g, if i < t.clocks { MUST } else { MAY })
+    if i < t.clocks { g.notes.push((slab.rrd.REQUIRED, "")) }
+    t.fields.push(move g)
+}
+
+fn Table.has(t: Table, name: str) -> bool { for f in t.fields { if f.name == name { return true } }; false }
+
+/// Splits a table into jobs.
+fn Table.jobs(t: Table, which: u64, mut out: Vec<Job>) {
+    for k in 0..t.turns.len() {
+        let each: view Vec<u64> = t.turns[k].hefts
+        let all: u64 = 0
+        for i in 0..each.len() { all += each[i] }
+        let most: u64 = std.num.max(BUNDLE, all / 32)
+        let a: u64 = 0
+        let n: u64 = 0
+        for i in 0..t.pick.len() {
+            n += each[i]
+            // Columns that are next to each other are read in one go.
+            let end: bool = i + 1 == t.pick.len()
+            if end || n >= most || t.pick[i + 1] != t.pick[i] + 1 { out.push(Job { table: which, turn: k, a, b: i + 1, heft: n, whole: end, last: end && k + 1 == t.turns.len() }); a = i + 1; n = 0 }
+        }
+    }
+    if t.turns.len() == 0 { out.push(Job { table: which, turn: 0, a: 0, b: 0, heft: 0, whole: false, last: true }) }
+}
+
+/// What a job takes from one block: its columns taken apart, and whether the first of them, if that's the
+/// main clock, goes up all the way from `first` to `last`.
+struct Cut { leaves: Vec<Leaf>, sorted: bool, first: i64, last: i64 }
+
+fn cut(t: Table, j: Job, move got: Vec<slab.Column>) -> Cut fails { slab.Refused } {
+    let x: Cut = Cut { leaves: [], sorted: j.a == 0 && t.clocks > 0, first: std.i64.MAX, last: std.i64.MIN }
+    let i: u64 = j.a
+    for c in move got {
+        c.materialize()
+        let n: u64 = c.len()
+        if i == 0 && x.sorted {
+            for k in 0..n { let v: i64 = c.bits(k).to_i64(); if v < x.last { x.sorted = false; break }; x.last = v }
+            if n > 0 { x.first = c.bits(0).to_i64() }
+        }
+        let p: Places = Places { at: Vec.with_capacity<u32>(n), def: Vec.zeroed_u8(n), rep: Vec.zeroed_u8(n) }
+        for k in 0..n { p.at.push(k.to_u32()) }
+        apart(mut x.leaves, [], t.fields[i], c, move p, 0, 0, i < t.clocks)?
+        i += 1
+    }
+    x
+}
+
+fn cut_block(p: slab.Part, k: slab.Block, t: Table, j: Job) -> slab.Got<Cut> needs { std.os.Libc, slab.Mem } {
+    try {
+        let shelf: slab.Shelf = slab.Shelf.new()
+        .Yes(cut(t, j, p.columns(k, t.pick[j.a], t.pick[j.b - 1] + 1, mut shelf)?)?)
+    } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+fn make(parts: Vec<slab.Part>, t: Table, j: Job) -> slab.Got<Bundle> needs { std.tasks.Tasks, std.os.Libc, slab.Mem } {
+    try {
+        let x: Bundle = Bundle { pages: [], chunks: [], sorted: false }
+        if j.a == j.b { return .Yes(move x) }
+        let turn: view Turn = t.turns[j.turn]
+        // Each block is taken apart by itself, so that only what goes in the file is kept, and a few at
+        // a time, because for a moment there are two of them.
+        let all: Cut = if t.held.len() > 0 { cut(t, j, t.some(j, turn))? } else { Cut { leaves: [], sorted: true, first: 0, last: std.i64.MIN } }
+        let at: u64 = 0
+        while at < turn.blocks.len() {
+            let to: u64 = std.num.min(turn.blocks.len(), at + std.num.max(1, turn.blocks.len() * STEP / std.num.max(STEP, j.heft)))
+            let some: Vec<slab.Got<Cut>> = std.tasks.par_map_dynamic(turn.blocks.slice(at, to), 1) { b => cut_block(parts[t.part], parts[t.part].o.blocks[b], t, j) }
+            for m in move some { all.add(slab.Got.out(move m)?, if at == 0 { turn.blocks.len() } else { 1 }) }
+            at = to
+        }
+        x.sorted = all.sorted
+        let done: Vec<(Vec<Page>, Chunk)> = std.tasks.par_map_dynamic(all.leaves, 1) { l => column(l) }
+        for d in move done { let (pages, c) = move d; for p in move pages { x.pages.push(move p) }; x.chunks.push(move c) }
+        .Yes(move x)
+    } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+/// Adds the next block. The first one makes room for all `of` them.
+fn Cut.add(mut c: Cut, move next: Cut, of: u64) {
+    c.sorted = c.sorted && next.sorted && next.first >= c.last
+    c.last = next.last
+    if c.leaves.len() == 0 {
+        c.leaves = move next.leaves
+        if of > 1 { for l in mut c.leaves { l.def.reserve(l.def.len() * (of - 1)); l.rep.reserve(l.rep.len() * (of - 1)); l.values.data.reserve(l.values.data.len() * (of - 1)) } }
+        return
+    }
+    for k in 0..next.leaves.len() {
+        c.leaves[k].values.append(next.leaves[k].values, 0, next.leaves[k].values.len())
+        c.leaves[k].def.push_bytes(next.leaves[k].def)
+        c.leaves[k].rep.push_bytes(next.leaves[k].rep)
+    }
+}
+
+fn Table.some(t: Table, j: Job, turn: Turn) -> Vec<slab.Column> {
+    let out: Vec<slab.Column> = []
+    for i in j.a..j.b { let c: slab.Column = t.held[i].like(); c.append(t.held[i], turn.from, turn.from + turn.rows); out.push(move c) }
+    out
+}
+
+/// Arrow's own description of the table, which is how its libraries bring back what Parquet can't say.
+fn Table.describe(mut t: Table) fails { slab.Refused } {
+    let b: Vec<u8> = []
+    slab.rrd.put_schema(mut b, t.fields, [])?
+    t.about.push(("ARROW:schema", text_of(b)))
+}
+
+/// What the end of a table says.
+fn Table.end(t: Table, groups: Vec<Vec<u8>>) -> Vec<u8> {
+    let end: Out = Out.new()
+    end.number(1, I32, 2)
+    end.list(2, INSIDE, t.nodes.len() + 1)
+    let root: Out = Out.new()
+    root.text(4, "schema"); root.number(5, I32, t.fields.len())
+    end.b.push_bytes(root.done())
+    let leaves: u64 = 0
+    for n in t.nodes {
+        let x: Out = Out.new()
+        if n.kind is .Some(k) { x.number(1, I32, k); leaves += 1 }
+        if n.size > 0 { x.number(2, I32, n.size) }
+        x.number(3, I32, n.how); x.text(4, n.name)
+        if n.kids > 0 { x.number(5, I32, n.kids) }
+        // The old way of saying what's text and what's a list, for readers that only know that.
+        if n.digits is .Some(d) { x.number(6, I32, 5); x.number(7, I32, d.1); x.number(8, I32, d.0) }
+        if n.means.len() > 0 { let old: Option<u64> = if n.means[0] == 0x1C { .Some(0) } else if n.means[0] == 0x3C { .Some(3) } else { .None }; if old is .Some(v) { x.number(6, I32, v) }; x.inside(10, n.means) }
+        end.b.push_bytes(x.done())
+    }
+    let rows: u64 = 0
+    for x in t.turns { rows += x.rows }
+    end.number(3, I64, rows)
+    end.list(4, INSIDE, groups.len())
+    for g in groups { end.b.push_bytes(g) }
+    end.list(5, INSIDE, t.about.len())
+    for n in t.about { let x: Out = Out.new(); x.text(1, n.0); x.text(2, n.1); end.b.push_bytes(x.done()) }
+    end.text(6, "$MAKER 0.1.0")
+    // How the lowest and highest values were compared: the usual way for each type.
+    end.list(7, INSIDE, leaves)
+    for _ in 0..leaves { end.b.push_bytes(means(1, nothing())) }
+    let out: Vec<u8> = end.done()
+    let n: u64 = out.len()
+    out.push_u32_le(n.to_u32())
+    out.push_str("PAR1")
+    out
+}
+
+/// Every file says at its end who made it. That's how we know one of ours.
+const MAKER: str = "slab version"
+
+/// Bytes as text, the way Arrow wants them here.
+fn text_of(b: Vec<u8>) -> str {
+    let out: Vec<u8> = Vec.zeroed_u8(std.enc.base64_encoded_len(b.len(), .Standard))
+    let _ = std.enc.base64_encode_into(b, .Standard, mut out.items.view_of_mut())
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// What the end of the file says about a group.
+fn group(chunks: Vec<Chunk>, rows: u64, sorted: bool, which: u64) -> Vec<u8> {
+    let o: Out = Out.new()
+    let (full, size): (u64, u64) = (0, 0)
+    o.list(1, INSIDE, chunks.len())
+    for c in chunks {
+        full += c.full; size += c.size
+        let m: Out = Out.new()
+        m.number(1, I32, c.kind)
+        m.list(2, I32, c.ways.len())
+        for w in c.ways { m.varint(w << 1) }
+        m.list(3, BLOB, c.path.len())
+        for p in c.path { m.bytes(std.bytes.of_str(p)) }
+        m.number(4, I32, 6); m.number(5, I64, c.values); m.number(6, I64, c.full); m.number(7, I64, c.size); m.number(9, I64, c.at)
+        if c.book is .Some(b) { m.number(11, I64, b) }
+        m.inside(12, c.stats)
+        let x: Out = Out.new()
+        x.number(2, I64, 0); x.inside(3, m.done())
+        o.b.push_bytes(x.done())
+    }
+    o.number(2, I64, full); o.number(3, I64, rows)
+    if sorted { let x: Out = Out.new(); x.number(1, I32, 0); x.flag(2, false); x.flag(3, false); o.list(4, INSIDE, 1); o.b.push_bytes(x.done()) }
+    o.number(5, I64, chunks[0].book ?? chunks[0].at); o.number(6, I64, size); o.number(7, 4, which)
+    o.done()
+}
+
+/// A file name for a channel: its path, with anything a file system might not like left out.
+pub fn file_name(path: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..path.len() {
+        let c: u8 = path.byte(i)
+        if c == '/' { if out.len() > 0 && i + 1 < path.len() { out.push('.') } } else if c >= 128 || c == '_' || c == '-' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { out.push(c) } else { out.push('_') }
+    }
+    // Not something that's hidden, or means the folder itself.
+    while out.len() > 0 && out[0] == '.' { out[0] = '_' }
+    if out.len() == 0 { out.push_str("root") }
+    if out.len() > 200 { out.truncate(200) }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "channel" }
+}
+
+// ---- Files ----
+
+/// The table that's being written: how big its file is by now, what the end says about its groups, and
+/// the columns there are of the next one.
+struct Pen { at: u64, groups: Vec<Vec<u8>>, chunks: Vec<Chunk>, sorted: bool, bytes: u64 }
+
+fn Pen.new() -> Pen { Pen { at: 0, groups: [], chunks: [], sorted: false, bytes: 0 } }
+
+/// Adds what some jobs made to their files, in order.
+fn Pen.put(mut o: Pen, to: slab.Swap, tables: Vec<Table>, jobs: [Job], move made: Vec<Bundle>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k: u64 = 0
+    let b: Vec<Vec<u8>> = []
+    for m in move made {
+        let j: view Job = jobs[k]
+        let t: view Table = tables[j.table]
+        if o.at == 0 { b.push(std.bytes.of_str("PAR1")); o.at = 4 }
+        let Bundle { pages, chunks, sorted } = move m
+        if j.a == 0 { o.sorted = sorted }
+        for c in move chunks {
+            if c.book is .Some(x) { c.book = .Some(x + o.at) }
+            c.at += o.at
+            o.at += c.size
+            o.chunks.push(move c)
+        }
+        for p in move pages { b.push(move p.b) }
+        if j.whole { o.groups.push(group(o.chunks, t.turns[j.turn].rows, o.sorted, o.groups.len())); o.chunks.clear() }
+        if j.last { let end: Vec<u8> = t.end(o.groups); o.at += end.len(); b.push(move end) }
+        k += 1
+        // The next one is for the same file.
+        if !j.last && k < jobs.len { continue }
+        let fd: std.os.Fd = std.sys.Fs.open("${to.draft}/${t.name}.parquet", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // Small pieces go together.
+        let small: Vec<u8> = []
+        for x in b { if small.len() > 0 && small.len() + x.len() > 65_536 { to.write(fd, small)?; small.clear() }; if x.len() > 65_536 { to.write(fd, x)? } else { small.push_bytes(x) } }
+        to.write(fd, small)?
+        b.clear()
+        if j.last { o.bytes += o.at; o.at = 0; o.groups.clear() }
+    }
+}
+
+/// Whether a file is one of ours, and hasn't been changed by anything else since.
+fn ours(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = std.sys.Fs.size(fd)?
+    let n: u64 = std.num.min(size, 65_536)
+    let b: Vec<u8> = std.sys.Fs.read_exact_at(fd, size - n, n)?
+    n > 12 && b[n - 4..n] == std.bytes.of_str("PAR1") && std.bytes.rfind(b, std.bytes.of_str(MAKER)).is_some()
+}
+
+/// Something in a folder that isn't from an earlier export, if there is any.
+fn stranger(dir: str, deeper: bool) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: std.os.DirListing = std.sys.Fs.list_lossless(dir)?
+    if all.invalid.len() > 0 { return .Some("a file whose name isn't text") }
+    for x in all.entries {
+        let at: str = "$dir/${x.name}"
+        if x.kind == .Dir && !deeper && x.name == "about" { if stranger(at, true)? is .Some(s) { return .Some("${x.name}/$s") } }
+        else if x.kind != .File || !x.name.ends_with(".parquet") || !ours(at)? { return .Some(x.name.clone()) }
+    }
+    .None
+}
+
+/// An export only takes the place of an earlier one, or of nothing.
+fn may_replace(path: str) needs { std.sys.Fs } fails { std.sys.IoError, slab.Refused } {
+    if !std.sys.Fs.exists(path)? { return }
+    if stranger(path, false)? is .Some(s) { fail slab.Refused { why: "$path has something in it that isn't from an earlier export: $s. Give another folder, or empty this one" } }
+}
+
+/// What was written. The rest are channels that aren't: screen layouts, which are Rerun's own settings, message
+/// definitions, whose fields are columns here, and what a newer version of this format may have added.
+pub struct Saved { pub files: u64, pub bytes: u64, pub layouts: u64, pub definitions: u64, pub unknown: u64 }
+
+/// Writes recordings as a folder of Parquet files: one for each channel, and `about/tables`, which says what
+/// every file is. They're gone through a piece at a time, so they can be any size. A folder from an earlier
+/// export is replaced in one step, once this one is whole, and any other folder with something in it is left
+/// alone.
+pub fn save(parts: Vec<slab.Part>, to: str) -> Saved needs { std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.os.Libc, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Refused } {
+    for p in parts { p.all_here()? }
+    let s: slab.Swap = slab.Swap.folder(to)?
+    let (done, was) = {
+        errdefer s.drop()
+        let lock: std.os.Fd = s.hold()?
+        defer std.os.close_quiet(move lock)
+        s.clear_away()
+        may_replace(s.path)?
+        let done: Saved = write(parts, s)?
+        // Someone may have put something there in the meantime.
+        may_replace(s.path)?
+        (move done, s.place_folder()?)
+    }
+    if was is .Some(old) { may_replace(old)?; std.sys.Fs.remove_tree(old)? }
+    done
+}
+
+/// A list of everything that's going to be written.
+struct Plan { tables: Vec<Table>, used: std.Set<str> }
+
+/// A file name for a path that no other has.
+fn Plan.name(mut o: Plan, path: str) -> str {
+    let first: str = file_name(path)
+    let name: str = first.clone()
+    let n: u64 = 2
+    while !o.used.insert(name.clone()) { name = "$first-$n"; n += 1 }
+    name
+}
+
+fn plan(parts: Vec<slab.Part>, mut done: Saved) -> Plan needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let o: Plan = Plan { tables: [], used: std.Set.new() }
+    for i in 0..parts.len() {
+        let p: view slab.Part = parts[i]
+        let every: Vec<slab.Got<Vec<Size>>> = std.tasks.par_map_dynamic(p.o.blocks, 16) { k => sizes(p, k) }
+        let known: Vec<Vec<Size>> = []
+        for x in move every { known.push(slab.Got.out(move x)?) }
+        for c in 0..p.o.schemas.len() {
+            let s: view slab.Schema = p.o.schemas[c]
+            if p.o.recordings[s.recording.to_u64()].is_layout { done.layouts += 1; continue }
+            if s.role == slab.DEFINITIONS { done.definitions += 1; continue }
+            if s.role != slab.READINGS { done.unknown += 1; continue }
+            let name: str = o.name(s.path)
+            let some: Vec<Vec<Size>> = []
+            for b in p.by_channel[c] { some.push(known[b].clone()) }
+            o.tables.push(Table.of(p, i, c, name, p.by_channel[c], some)?)
+        }
+    }
+    o.tables.push(contents(o.tables)?)
+    done.files = o.tables.len()
+    o
+}
+
+/// What every file is, by its name.
+fn contents(tables: Vec<Table>) -> Table fails { slab.Refused } {
+    let t: Table = Table.new("about/tables", 0, 0, "", "", "")
+    let c: Vec<slab.Column> = []
+    for _ in 0..5 { c.push(slab.Column.new(.Text)) }
+    let rows: slab.Column = slab.Column.new(.I64)
+    for x in tables {
+        let what: str = if x.name.contains("/") { std.path.parent(x.name) ?? "" } else { "readings" }
+        let n: u64 = 0
+        for q in x.turns { n += q.rows }
+        c[0].push_text("${x.name}.parquet"); c[1].push_text(what)
+        for i in 0..3 { c[2 + i].push_text(x.about[i].1) }
+        rows.push_bits(n)
+    }
+    let name: [str; 5] = ["file", "what", "path", "app", "recording"]
+    let i: u64 = 0
+    for x in move c { t.hold(slab.Field.new(name[i], "", .Text), move x); i += 1 }
+    t.hold(slab.Field.new("rows", "", .I64), move rows)
+    t.settle()?
+    t
+}
+
+fn write(parts: Vec<slab.Part>, to: slab.Swap) -> Saved needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Refused } {
+    let done: Saved = Saved { files: 0, bytes: 0, layouts: 0, definitions: 0, unknown: 0 }
+    let Plan { tables, .. } = plan(parts, mut done)?
+    let jobs: Vec<Job> = []
+    for i in 0..tables.len() {
+        tables[i].jobs(i, mut jobs)
+        if tables[i].name.contains("/") { std.sys.Fs.make_dir_all("${to.draft}/${std.path.parent(tables[i].name) ?? ""}")? }
+    }
+
+    let pen: Pen = Pen.new()
+    let made: Vec<Bundle> = []
+    let (from, next): (u64, u64) = (0, 0)
+    while next < jobs.len() || made.len() > 0 {
+        let end: u64 = next
+        let n: u64 = 0
+        while end < jobs.len() && (end == next || n + jobs[end].heft <= ROUND) { n += jobs[end].heft; end += 1 }
+        // While this round is made, the one before is written.
+        let (now, put) = scope {
+            let a = fork { std.tasks.par_map_dynamic(jobs.slice(next, end), 1) { j => make(parts, tables[j.table], j) } }
+            let b: std.Result<(), std.sys.IoError> = try pen.put(to, tables, jobs.slice(from, next), move made)
+            (std.tasks.Task.join_ok(move a), move b)
+        }
+        let _ = put?
+        made = []
+        for x in move now { made.push(slab.Got.out(move x)?) }
+        from = next
+        next = end
+    }
+    done.bytes = pen.bytes
+    done
+}

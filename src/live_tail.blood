@@ -1,0 +1,343 @@
+/// Reading a recording while it's being written, without ever reading the same part twice.
+///
+/// Slab files only grow, and every block says where it is and what it should add up to. So this remembers how far it
+/// got, and goes on from there:
+///
+///     a whole, good block     take it, and move past it
+///     part of a block         the writer isn't done with it yet, so wait
+///     something else          wait a little, since a disk may show bytes in any order. If it stays that way it's
+///                             damage: look for the next good block, and remember what was skipped and where
+///
+/// If the file is cut or written over where it is, nothing that's read from it belongs together any more. Then this stops
+/// for good and says so, however long the file gets after that.
+///
+/// A long recording that's already there is opened from its index, so only what came after its last part is walked.
+/// What this finds out is what can be read so far. Whether a finished recording is complete is for `Part` to say.
+namespace slab
+
+/// How far to read ahead, so that small blocks don't each take three reads.
+priv const TAIL_AHEAD: u64 = 262_144
+/// How long something unreadable may stay before it counts as damage.
+pub const TAIL_GRACE: u64 = 300_000_000
+/// How much damage to look through at once, so that whoever is waiting gets a turn.
+priv const TAIL_SCAN: u64 = 8_388_608
+
+/// The first and last time in a block, on one clock.
+@derive(Copy, Eq, Show)
+pub struct Reach2 { pub from: i64, pub to: i64 }
+
+/// A data block that just arrived, or was there already. `on` has its times on every clock of its channel, or nothing
+/// for a clock that no row has. `ranges` is what the index would say about its columns, for whoever keeps an index.
+pub struct Arrival { pub block: Block, pub on: Vec<Option<Reach2>>, pub ranges: Vec<u8> }
+
+pub enum TailStep {
+    /// There's nothing more to take yet.
+    Wait
+    /// Something that isn't data: a channel, a name, an index part, or damage.
+    Other
+    Data { a: Arrival }
+    /// The recording was finished properly.
+    Over
+}
+
+/// What became of the file the path names. `Rewritten` is the same file with another recording in it, or one that was
+/// shorter in between.
+@derive(Copy, Eq, Show)
+pub enum TailPlace { Same, Gone, Replaced, Shorter, Rewritten }
+
+/// Bytes `from..to` of the file, where at least one block was that can't be read. Nothing says what was in it, or when.
+/// Both are the same if a block is missing without having left a trace.
+@derive(Copy, Eq, Show)
+pub struct Hole { pub from: u64, pub to: u64 }
+
+/// More holes than this, and the oldest ones become one that also has the good blocks between them. That way it never
+/// says that something is whole when it isn't.
+priv const MOST_HOLES: u64 = 256
+
+pub struct Tail {
+    pub path: str
+    fd: Source
+    pub is: Option<std.sys.FileId>
+    /// Channels and recordings so far. Its blocks are only there after opening, until `let_go`.
+    pub o: Opened
+    /// The byte and the block number that come next.
+    pub at: u64
+    seq: u64
+    pub size: u64
+    pub over: bool
+    /// Bytes and blocks that can't be read, and never will be.
+    pub lost: u64
+    pub lost_blocks: u64
+    /// Where those are, in the order of the file.
+    pub holes: Vec<Hole>
+    /// The file was cut or written over since it was opened. That never gets better.
+    pub spoilt: Option<TailPlace>
+    /// Bytes of the file from `base` on.
+    held: Vec<u8>
+    base: u64
+    /// Since when there's been something unreadable at `at`.
+    stuck: Option<u64>
+}
+
+/// Starts to follow a recording. Nothing if there's less than a header in it so far.
+pub fn Tail.open(path: str) -> Option<Tail> needs { std.sys.Fs, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let fd: Source = Source.file(std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?)
+    errdefer Source.close(move fd)
+    let got: Option<(Opened, std.sys.Stat)> = first_look(path, fd)?
+    let .Some(x) = move got else { Source.close(move fd); return .None }
+    let (o, st) = move x
+    let t: Tail = Tail { path: path.clone(), fd: move fd, is: st.file_id(), at: FILE_HEADER, seq: 0, size: st.len, over: o.clean, lost: o.lost, lost_blocks: o.lost_blocks, holes: [], spoilt: .None, held: [], base: 0, stuck: .None, o: move o }
+    if t.over { t.at = st.len; t.find_holes(); return .Some(move t) }
+    let n: u64 = t.o.blocks.len()
+    if n > 0 { t.at = t.o.blocks[n - 1].end(); t.seq = t.o.blocks[n - 1].seq + 1 }
+    // If this can't be read, neither can the next block, and `next` says so.
+    let _: Option<()> = try t.skip_known(st.len)
+    t.find_holes()
+    .Some(move t)
+}
+
+priv fn first_look(path: str, fd: Source) -> Option<(Opened, std.sys.Stat)> needs { std.sys.Fs, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let .Some(raw) = fd.disk else { return .None }
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(raw)?
+    if st.kind != .File { fail Refused { why: "$path isn't a regular file." } }
+    if st.len < FILE_HEADER { return .None }
+    if is_front(fd.fetch(0, std.num.min(st.len, FIRST))?) { fail Refused { why: "$path is sealed, so it's finished." } }
+    let x: Opening = Opening.new(st.len)
+    x.run(false, fd, ON_DISK)?
+    .Some((Opening.done(move x), st))
+}
+
+/// Opening goes on after the last data block, past what's been read and is no data. What isn't a whole block then is
+/// what's being written, not a loss.
+priv fn Tail.skip_known(mut t: Tail, size: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    loop {
+        let .Some(h) = t.head_here()? else { break }
+        t.seq = h.seq + 1
+        t.at += HEADER + h.dir + h.body
+    }
+    let rest: u64 = size - t.at
+    t.lost = if t.lost > rest { t.lost - rest } else { 0 }
+}
+
+/// Opening only counts what can't be read. This finds out where it is: wherever what's between two data blocks isn't made of
+/// whole blocks, or a number is missing.
+priv fn Tail.find_holes(mut t: Tail) needs { std.os.Libc, Mem } {
+    if t.lost == 0 && t.lost_blocks == 0 { return }
+    let (at, seq): (u64, u64) = (FILE_HEADER, 0)
+    for i in 0..t.o.blocks.len() + 1 {
+        let last: bool = i == t.o.blocks.len()
+        let to: u64 = if last { t.at } else { t.o.blocks[i].at }
+        while at < to {
+            let next: Option<Head> = (try t.sound_at(at)).ok() ?? .None
+            let .Some(h) = next else { t.tear(at, to); at = to; break }
+            if h.seq > seq { t.tear(at, at) }
+            seq = h.seq + 1
+            at += HEADER + h.dir + h.body
+        }
+        if last { break }
+        if t.o.blocks[i].seq > seq { t.tear(to, to) }
+        seq = t.o.blocks[i].seq + 1
+        at = t.o.blocks[i].end()
+    }
+}
+
+/// The header here, if its directory can be read too.
+priv fn Tail.sound_at(mut t: Tail, at: u64) -> Option<Head> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if t.size - std.num.min(t.size, at) < HEADER { return .None }
+    let id: u64 = t.o.id
+    let .Some(h) = head(t.see(at, HEADER)?, at, id) else { return .None }
+    if h.dir + h.body > t.size - at - HEADER { return .None }
+    let b: [u8] = t.see(at, HEADER + h.dir)?
+    if dir_at(b, 0, h).is_some() { .Some(h) } else { .None }
+}
+
+/// Remembers that something can't be read there. What follows on another hole makes that one longer.
+priv fn Tail.tear(mut t: Tail, from: u64, to: u64) {
+    let n: u64 = t.holes.len()
+    if n > 0 && t.holes[n - 1].to >= from { t.holes[n - 1].to = std.num.max(t.holes[n - 1].to, to); return }
+    t.holes.push(Hole { from, to })
+    if n < MOST_HOLES { return }
+    t.holes[1].from = t.holes[0].from
+    t.holes.drop_front(1)
+}
+
+pub fn Tail.close(move t: Tail) needs { std.os.Libc } { let Tail { fd, .. } = move t; Source.close(move fd) }
+
+/// Forgets the blocks that were there when it was opened, once whoever follows has what it needs of them.
+pub fn Tail.let_go(mut t: Tail) { t.o.blocks.clear(); t.o.ranges.clear() }
+
+/// What's known about data block `i` of those that were there when it was opened.
+pub fn Tail.earlier(t: Tail, i: u64) -> Arrival { t.arrival(t.o.blocks[i]) }
+
+priv fn Tail.arrival(t: Tail, k: Block) -> Arrival {
+    let on: Vec<Option<Reach2>> = []
+    for c in 0..t.o.schemas[k.channel.to_u64()].clocks.to_u64() { on.push(if t.o.range(k, c) is .Some(r) { .Some(Reach2 { from: r.1.to_i64(), to: r.2.to_i64() }) } else { .None }) }
+    Arrival { block: k, on, ranges: [] }
+}
+
+/// The same with what the index says about its columns.
+pub fn Tail.indexed(t: Tail, i: u64) -> Arrival { let a: Arrival = t.earlier(i); a.ranges = t.o.ranges_of(a.block); a }
+
+/// Bytes `at..at + n`, which must be in the file.
+priv fn Tail.see(mut t: Tail, at: u64, n: u64) -> [u8] from { t } needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if at < t.base || at + n > t.base + t.held.len() {
+        let want: u64 = std.num.min(t.size - at, std.num.max(n, TAIL_AHEAD))
+        // Nothing is held while this can fail.
+        t.held.clear()
+        t.held.resize_u8(want, 0)
+        t.base = at
+        t.fd.read(mut t.held.view_of_mut(), at) catch { Damaged { at: x } => { t.held.clear(); fail Damaged { at: x } }, std.os.Errno { code } => { t.held.clear(); fail std.os.Errno { code } } }
+    }
+    t.held[at - t.base..at - t.base + n]
+}
+
+/// The header here, if all of its block is in the file and could come next.
+priv fn Tail.head_here(mut t: Tail) -> Option<Head> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if t.size - t.at < HEADER { return .None }
+    let (at, id) = (t.at, t.o.id)
+    let .Some(h) = head(t.see(at, HEADER)?, at, id) else { return .None }
+    if h.seq < t.seq || h.dir + h.body > t.size - t.at - HEADER { .None } else { .Some(h) }
+}
+
+/// Looks at how big the file is now. If it ends before what was read already, someone cut it.
+pub fn Tail.measure(mut t: Tail) needs { std.os.Libc } fails { std.os.Errno } {
+    let n: u64 = t.fd.size()?
+    if n < t.at { t.spoilt = .Some(.Shorter) } else { t.size = n }
+}
+
+/// The ID in the header a file begins with. Nothing if that can't be read.
+priv fn header_id(b: [u8]) -> Option<u64> {
+    if b.len < FILE_HEADER || b[0..8] != MAGIC[0..8] || std.hash.crc32c(b[0..28]) != std.bytes.load_u32_le(b, 28) { .None } else { .Some(std.bytes.load_u64_le(b, 16)) }
+}
+
+/// Which file a path leads to, and the ID of the recording in it, as far as that can be told without opening it as one.
+pub fn recording_at(path: str) -> (Option<std.sys.FileId>, Option<u64>) needs { std.sys.Fs, std.os.Libc, Mem } {
+    let fd: Source = Source.file(std.os.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return (.None, .None) })
+    defer Source.close(move fd)
+    let is: Option<std.sys.FileId> = if fd.disk is .Some(raw) { if (try std.sys.Fs.stat_fd(raw)) is .Ok(st) { st.file_id() } else { .None } } else { .None }
+    let b: Option<Vec<u8>> = try fd.fetch(0, FILE_HEADER)
+    (is, if b is .Some(x) { header_id(x) } else { .None })
+}
+
+/// Whether the file begins with the header of another recording by now. One that can't be read says nothing.
+priv fn Tail.begins_anew(t: Tail) -> bool needs { std.os.Libc, Mem } {
+    let first: Option<Vec<u8>> = try t.fd.fetch(0, FILE_HEADER)
+    let .Some(b) = first else { return false }
+    if header_id(b) is .Some(id) { id != t.o.id } else { false }
+}
+
+/// Finds out whether what was read is still in the file. Once it was too short, it counts as written over.
+pub fn Tail.look_again(mut t: Tail) needs { std.os.Libc, Mem } {
+    let size: Option<u64> = try t.fd.size()
+    let .Some(n) = size else { return }
+    if n < t.at { t.spoilt = .Some(.Shorter) } else if t.spoilt.is_some() || t.begins_anew() { t.spoilt = .Some(.Rewritten) }
+}
+
+/// Bytes that are there but aren't a whole block yet.
+pub fn Tail.pending(t: Tail) -> u64 { t.size - t.at }
+
+/// Takes the next block, if all of it is there. `now` only has to go up.
+pub fn Tail.next(mut t: Tail, now: u64) -> TailStep needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if t.over { return .Over }
+    if t.spoilt.is_some() { return .Wait }
+    if t.size - t.at < HEADER { t.measure()?; if t.size - t.at < HEADER { return .Wait } }
+    let (at, id) = (t.at, t.o.id)
+    let .Some(h) = head(t.see(at, HEADER)?, at, id) else { return t.bad(now)? }
+    // Numbers only go up. A lower one is a leftover, not part of this recording.
+    if h.seq < t.seq { return t.bad(now)? }
+    let n: u64 = HEADER + h.dir + h.body
+    if n > t.size - at { t.measure()?; if n > t.size - at { return .Wait } }
+    let took: Option<TailStep> = t.take(h)?
+    let .Some(step) = move took else { return t.bad(now)? }
+    t.stuck = .None
+    t.lost_blocks += h.seq - t.seq
+    if h.seq > t.seq { t.tear(at, at) }
+    t.seq = h.seq + 1
+    t.at = at + n
+    if h.kind == END { t.over = true; return .Over }
+    step
+}
+
+/// Reads the directory of a block. Nothing if that's damaged.
+priv fn Tail.take(mut t: Tail, h: Head) -> Option<TailStep> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let at: u64 = t.at
+    // A copy, since what it says goes into the same thing that holds it.
+    let b: Vec<u8> = t.see(at, HEADER + h.dir)?.to_vec()
+    let .Some(d) = dir_at(b, 0, h) else { return .None }
+    if h.kind == SCHEMA && d.len >= 4 && std.bytes.load_u32_le(d, 0).to_u64() < t.o.schemas.len() { return .Some(.Other) }
+    t.let_go()
+    if !take_block(d, at, h, mut t.o) { return .None }
+    if h.kind != DATA { t.o.name_all(); return .Some(.Other) }
+    let a: Arrival = t.arrival(t.o.blocks[0])
+    // There's only this block in there, so all of it is about this one.
+    a.ranges = std.mem.take(mut t.o.ranges)
+    t.let_go()
+    t.o.name_all()
+    .Some(TailStep.Data { a })
+}
+
+/// What's here is no block. At first that may be because it's still being written.
+priv fn Tail.bad(mut t: Tail, now: u64) -> TailStep needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    // Next time, look at the file again and not at what was held.
+    t.held.clear()
+    let .Some(since) = t.stuck else { t.stuck = .Some(now); return .Wait }
+    if now < since + TAIL_GRACE { return .Wait }
+    // Another recording isn't damage in this one.
+    t.look_again()
+    if t.spoilt.is_some() { return .Wait }
+    t.measure()?
+    let (from, id) = (t.at + 1, t.o.id)
+    let end: u64 = std.num.min(t.size, from + TAIL_SCAN)
+    if end < from + HEADER { return .Wait }
+    let b: Vec<u8> = t.fd.fetch(from, end - from)?
+    let to: u64 = end - from - HEADER + 1
+    let i: u64 = 0
+    while i < to { if std.bytes.load_u32_le(b, i) == BLOCK_MAGIC { if head(b[i..], from + i, id) is .Some(h) { if h.seq >= t.seq { break } } }; i += 1 }
+    t.lost += 1 + i
+    t.tear(t.at, from + i)
+    t.at = from + i
+    .Other
+}
+
+/// A block as it is in the file, to unpack columns from.
+pub struct Slice2 { base: u64, bytes: Vec<u8>, pub columns: Vec<ColumnInfo> }
+
+/// Reads all of a block. It checks the block again, since the file could be another one by now.
+pub fn Tail.slice(t: Tail, k: Block) -> Slice2 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let n: u64 = k.end() - k.at
+    let bytes: Vec<u8> = if k.at >= t.base && k.end() <= t.base + t.held.len() { t.held[k.at - t.base..k.end() - t.base].to_vec() } else { t.fd.fetch(k.at, n)? }
+    let columns: Vec<ColumnInfo> = columns_of(bytes, k, t.o.id)?
+    Slice2 { base: k.at, bytes: move bytes, columns: move columns }
+}
+
+/// One of its columns, unpacked, with every byte of it checked.
+pub fn Slice2.column(s: Slice2, i: u64) -> Column fails { Damaged } { decode_column(s.bytes, s.base, s.columns[i])? }
+
+/// Whether the path still names the file this follows, and whether that still has in it what was read.
+pub fn Tail.place(mut t: Tail) -> TailPlace needs { std.sys.Fs, std.os.Libc, Mem } {
+    t.look_again()
+    if t.spoilt is .Some(p) { return p }
+    let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(t.path)) catch { std.sys.IoError { .. } => return .Gone }
+    if st.file_id() == t.is { .Same } else { .Replaced }
+}
+
+priv const F_SETLEASE: i32 = 1024
+priv const F_RDLCK: i32 = 0
+priv const F_UNLCK: i32 = 2
+
+/// Whether it's certain that no program has the file open for writing. False can also mean that the system doesn't say.
+///
+/// Linux lets the owner of a file have a read lease on it only while nobody can write to it. This asks for one and
+/// gives it straight back, so it needn't look at other programs. Should one open the file at that very moment, it's
+/// held up until the lease is back, and the system sends the one who has the lease a SIGIO. Those end a program that
+/// doesn't expect them. `ignore_lease_signals` sees to that.
+pub fn Tail.surely_unwritten(t: Tail) -> bool needs { std.os.Libc, Mem } {
+    let .Some(fd) = t.fd.disk else { return false }
+    let raw: i32 = fd.borrow().raw_fd()
+    if Mem.control(raw, F_SETLEASE, F_RDLCK) != 0 { return false }
+    let _ = Mem.control(raw, F_SETLEASE, F_UNLCK)
+    true
+}
+
+/// See `Tail.surely_unwritten`. Once is enough.
+pub fn ignore_lease_signals() needs { Mem } { let _ = Mem.on_signal(29, 1) }

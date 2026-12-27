@@ -1,0 +1,90 @@
+/// Goes through a finished file on disk a piece at a time, so that it never has to be in memory all at
+/// once: how big every column of a block is without reading it, and then only some of its columns.
+namespace slab
+
+/// Stops unless everything the file should have is there. A reader makes do with what's left of a damaged file,
+/// but a copy in another format mustn't look whole when it isn't. One that was never finished is fine, as
+/// long as nothing before where it stops is missing. What's in the blocks is checked by reading them.
+pub fn Part.all_here(p: Part) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !p.o.good_header || p.o.lost_blocks > 0 { fail Damaged { at: 0 } }
+    if !p.front.on() || !p.fd.on() { return }
+    // The spare and the packs have check values of their own, which reading doesn't look at.
+    if !p.intact_end() { fail Damaged { at: p.front.stop } }
+    for x in p.front.packs { if std.hash.crc32c(p.fd.fetch(x.at, x.len)?) != x.crc { fail Damaged { at: x.at } } }
+}
+
+/// What's in a block, going by its directory.
+pub fn Part.listing(p: Part, k: Block, mut shelf: Shelf) -> Vec<ColumnInfo> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Vec<u8> = Vec.zeroed_u8(HEADER + k.dir.to_u64())
+    p.read_into(mut shelf, mut b.view_of_mut(), k.at)?
+    p.listed_in(b, k)?
+}
+
+fn Part.listed_in(p: Part, b: [u8], k: Block) -> Vec<ColumnInfo> fails { Damaged } {
+    let cols: Vec<ColumnInfo> = if p.cut.len() == 0 { columns_of(b, k, p.o.id)? } else { p.what_stayed(b, k)? }
+    let f: view Vec<Field> = p.o.schemas[k.channel.to_u64()].fields
+    if cols.len() != f.len() { fail Damaged { at: k.at } }
+    for i in 0..cols.len() { if !cols[i].is_a(f[i]) { fail Damaged { at: k.at } } }
+    cols
+}
+
+/// The columns of a block that may have lost some, see `leave_bad`.
+fn Part.what_stayed(p: Part, b: [u8], k: Block) -> Vec<ColumnInfo> fails { Damaged } {
+    let .Some(c) = p.cut.get_view(k.at) else { return columns_of(b, k, p.o.id)? }
+    let all: Vec<ColumnInfo> = columns_of(b, Block { channel: c.channel, ..k }, p.o.id)?
+    for i in c.stay { if i >= all.len() { fail Damaged { at: k.at } } }
+    [all[i].clone() for i in c.stay]
+}
+
+/// Columns `a..b` of a block. Only their bytes are read.
+pub fn Part.columns(p: Part, k: Block, a: u64, b: u64, mut shelf: Shelf) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    // A small block isn't worth reading in parts.
+    let all: bool = k.end() - k.at <= GAP
+    let have: u64 = if all { k.end() - k.at } else { HEADER + k.dir.to_u64() }
+    let f: Vec<u8> = Vec.zeroed_u8(have)
+    p.read_into(mut shelf, mut f.view_of_mut(), k.at)?
+    let cols: Vec<ColumnInfo> = p.listed_in(f, k)?
+    // Where they are in the file, to say so if one is damaged.
+    let at: Vec<u64> = []
+    for c in cols { at.push(c.from) }
+    if !all {
+        // Short runs are together, and so are big ones, both in the order of the columns.
+        let runs: [(u64, u64); 2] = [(std.u64.MAX, 0), (std.u64.MAX, 0)]
+        for i in a..b { cols[i].reach(mut runs) }
+        for x in mut runs { if x.0 > x.1 { x = (0, 0) } }
+        let (small, big) = (runs[0].1 - runs[0].0, runs[1].1 - runs[1].0)
+        f.resize_u8(have + small + big, 0)
+        p.read_into(mut shelf, mut f.slice_mut(have, have + small), runs[0].0)?
+        p.read_into(mut shelf, mut f.slice_mut(have + small, have + small + big), runs[1].0)?
+        for i in a..b { cols[i].moved((runs[0].0, k.at + have), (runs[1].0, k.at + have + small)) }
+    }
+    let out: Vec<Column> = []
+    for i in a..b { out.push(decode_column(f, k.at, cols[i]) catch { Damaged { .. } => { fail Damaged { at: at[i] } } }) }
+    out
+}
+
+/// Where its runs start and end: first the short ones, then the big ones.
+fn ColumnInfo.reach(c: ColumnInfo, mut runs: [(u64, u64); 2]) {
+    let i: u64 = if c.big { 1 } else { 0 }
+    if c.size > 0 { runs[i] = (std.num.min(runs[i].0, c.from), std.num.max(runs[i].1, c.from + c.size.to_u64())) }
+    for k in c.kids { k.reach(mut runs) }
+}
+
+/// Says that short runs and big ones aren't where they were, but at the second place in each pair.
+fn ColumnInfo.moved(mut c: ColumnInfo, small: (u64, u64), big: (u64, u64)) {
+    let by: (u64, u64) = if c.big { big } else { small }
+    if c.size > 0 { c.from = c.from - by.0 + by.1 }
+    for k in mut c.kids { k.moved(small, big) }
+}
+
+/// What came of some work on another thread, which has just one way of saying that it failed.
+enum Got<T> { Yes(T), No(str), Bad(u64), Failed(i32) }
+
+fn Got.out<T>(move g: Got<T>) -> T fails { std.os.Errno, Damaged, Refused } {
+    match move g {
+        .Yes(x) => x,
+        .No(why) => { fail Refused { why } },
+        .Bad(at) => { fail Damaged { at } },
+        .Failed(code) => { fail std.os.Errno { code } },
+    }
+}

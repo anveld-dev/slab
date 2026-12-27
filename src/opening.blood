@@ -1,0 +1,332 @@
+/// Opening a recording, however much of it can be looked at at once.
+///
+/// `Opening` has the rules. It says which bytes it wants to see next, and goes as far as the ones it's given
+/// allow. A file in memory is given to it whole. One on a disk or far away is given a piece at a time, so even
+/// one that was never finished doesn't have to fit in memory:
+///
+///     finished      the end, the list, then every index part
+///     unfinished    back from the end to the last index part, from there to each one before it, then on over
+///                   the blocks that came after, reading only their headers and directories
+///     neither       over every block like that
+///
+/// A sealed file is opened from its catalog instead, see `catalog.blood`.
+namespace slab
+
+/// How far back from the end to look for an index part. There's one at least every 16 MB.
+priv const LOOK_BACK: u64 = 67_108_864
+/// Index parts longer than this aren't ours. They're packed, and `MAX_PART` is the most one unpacks to.
+priv const LONG_PART: u64 = 68_157_440
+
+/// What's looked at next: how the file starts, the first block if that's no good, the end block, the list, index
+/// parts in order, backwards for the last index part, from one index part to the one before, or block by block.
+@derive(Copy, Eq)
+enum Stage { Start, Vouch, End, List, Parts, Back, Link, Walk, Done }
+
+/// `from..to` is what it wants to see, which is always in the file.
+struct Opening { o: Opened, size: u64, stage: Stage, from: u64, to: u64, look: u64,
+    /// Index parts and how long they are. From `Link` they come last one first. `next` is the one to read. While
+    /// going over blocks, those it comes across are added.
+    parts: Vec<(u64, u64)>, next: u64,
+    /// The byte and the block number that come next, and what they have to be after the last part.
+    pos: u64, seq: u64, end: u64, last: u64,
+    /// The parts came from the list, not from following the chain back from `tip`.
+    listed: bool, tip: u64,
+    /// Index parts that are no use, because one that they go back to isn't.
+    dead: Set<u64> }
+
+fn Opening.new(size: u64) -> Opening {
+    Opening { o: Opened { id: 0, schemas: [], recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }, size, stage: .Start, from: 0, to: std.num.min(size, FILE_HEADER), look: LOOK_BACK, parts: [], next: 0, pos: 0, seq: 0, end: 0, last: 0, listed: false, tip: 0, dead: Set.new() }
+}
+
+/// One that goes over every block, whatever the index says. What it finds isn't an opened file yet, but what
+/// `check` compares one with.
+fn Opening.over_all(size: u64, id: u64, good_header: bool) -> Opening {
+    let x: Opening = Opening.new(size)
+    x.o.id = id
+    x.o.good_header = good_header
+    x.walk_from(FILE_HEADER, 0)
+    x
+}
+
+fn Opening.want(mut x: Opening, stage: Stage, from: u64, to: u64) { x.stage = stage; x.from = from; x.to = std.num.min(to, x.size) }
+
+/// Whether it's clear by now that the index at the end is no use, or that there isn't one.
+fn Opening.unfinished(x: Opening) -> bool { x.stage is .Vouch | .Back | .Link | .Walk }
+
+/// Goes on with `b`, which is the file from byte `base` on and has at least `from..to` in it.
+fn Opening.step(mut x: Opening, b: [u8], base: u64) fails { Damaged, Unsupported } {
+    match x.stage {
+        .Start => x.start(b)?,
+        .Vouch => x.vouch(b)?,
+        .End => x.ending(b, base),
+        .List => x.list(b, base),
+        .Parts => x.part(b, base),
+        .Back => x.back(b, base),
+        .Link => x.link(b, base),
+        .Walk => x.walk(b, base),
+        .Done => {},
+    }
+}
+
+/// The header at `at`, if all of its block fits in the file.
+fn Opening.head(x: Opening, b: [u8], base: u64, at: u64) -> Option<Head> {
+    if at >= x.size || x.size - at < HEADER { return .None }
+    let .Some(h) = head(b[at - base..b.len], at, x.o.id) else { return .None }
+    if h.dir + h.body > x.size - at - HEADER { .None } else { .Some(h) }
+}
+
+fn Opening.start(mut x: Opening, b: [u8]) fails { Damaged, Unsupported } {
+    if x.size < FILE_HEADER { fail Damaged { at: 0 } }
+    if b[0..8] != MAGIC[0..8] || std.hash.crc32c(b[0..28]) != std.bytes.load_u32_le(b, 28) {
+        if x.size < FILE_HEADER + HEADER { fail Damaged { at: 0 } }
+        x.o.good_header = false
+        x.want(.Vouch, 0, FILE_HEADER + HEADER)
+        return
+    }
+    let major: u16 = std.bytes.load_u16_le(b, 8)
+    let features: u32 = std.bytes.load_u32_le(b, 12)
+    if major != MAJOR || features != 0 { fail Unsupported { major, features } }
+    x.o.id = std.bytes.load_u64_le(b, 16)
+    x.look_at_end()
+}
+
+/// The first block can vouch for the ID instead.
+fn Opening.vouch(mut x: Opening, b: [u8]) fails { Damaged } {
+    x.o.id = std.bytes.load_u64_le(b, FILE_HEADER + 8)
+    if x.head(b, 0, FILE_HEADER) is .None { fail Damaged { at: 0 } }
+    x.look_at_end()
+}
+
+fn Opening.look_at_end(mut x: Opening) { if x.size >= FILE_HEADER + END_SIZE { x.want(.End, x.size - END_SIZE, x.size) } else { x.look_back() } }
+
+fn Opening.ending(mut x: Opening, b: [u8], base: u64) {
+    let at: u64 = x.size - END_SIZE
+    if x.head(b, base, at) is .Some(h) {
+        if h.kind == END && h.dir == END_SIZE - HEADER && h.body == 0 {
+            if dir_at(b, at - base, h) is .Some(d) {
+                let list_at: u64 = std.bytes.load_u64_le(d, 16)
+                if h.seq == std.bytes.load_u64_le(d, 8) && h.seq > 0 && list_at < at && at - list_at >= HEADER && at - list_at <= HEADER + MAX_DIR {
+                    x.end = list_at
+                    x.last = h.seq - 1
+                    x.want(.List, list_at, at)
+                    return
+                }
+            }
+        }
+    }
+    x.look_back()
+}
+
+/// Where the index parts are, from the list, which goes on until the end block.
+fn Opening.list(mut x: Opening, b: [u8], base: u64) {
+    if x.head(b, base, x.from) is .Some(h) {
+        if h.kind == LIST && x.from + HEADER + h.dir + h.body == x.to && (h.dir - 4) % LISTED == 0 {
+            if dir_at(b, x.from - base, h) is .Some(d) {
+                for i in 0..d.len / LISTED { x.parts.push((std.bytes.load_u64_le(d, i * LISTED), std.bytes.load_u32_le(d, i * LISTED + 8).to_u64())) }
+                x.listed = true
+                x.read_parts()
+                return
+            }
+        }
+    }
+    x.look_back()
+}
+
+/// Reads the parts in order. Together they must account for every byte from the file header to `end` and every
+/// block before number `last`, or none is used.
+fn Opening.read_parts(mut x: Opening) { x.pos = FILE_HEADER; x.seq = 0; x.next = 0; x.next_part() }
+
+fn Opening.next_part(mut x: Opening) {
+    if x.next < x.parts.len() {
+        let (at, n) = x.parts[x.next]
+        // How long it is was only said by the list, so don't count on it.
+        if at < x.size { x.want(.Parts, at, at + std.num.min(std.num.max(n, HEADER), LONG_PART)) } else { x.no_use() }
+        return
+    }
+    if x.pos != x.end || x.seq != x.last { x.no_use(); return }
+    if x.listed { x.o.clean = true; x.finish() } else { x.walk_from(x.end, x.last) }
+}
+
+fn Opening.part(mut x: Opening, b: [u8], base: u64) {
+    let at: u64 = x.from
+    let .Some(h) = x.head(b, base, at) else { x.no_use(); return }
+    let n: u64 = HEADER + h.dir + h.body
+    if h.kind != INDEX || n > LONG_PART { x.no_use(); return }
+    if at + n > base + b.len { x.to = at + n; return }
+    if (try read_part(b[at - base..at - base + n], at, mut x.pos, mut x.seq, mut x.o)).is_err() { x.no_use(); return }
+    x.next += 1
+    x.next_part()
+}
+
+/// One of the parts is no good, so neither are those after it.
+fn Opening.no_use(mut x: Opening) {
+    x.o.forget()
+    if x.listed { x.listed = false; x.look_back(); return }
+    for i in x.next..x.parts.len() { x.dead.insert(x.parts[i].0) }
+    x.back_from(x.tip - 1)
+}
+
+/// Looks for the last index part.
+fn Opening.look_back(mut x: Opening) { if x.size > FILE_HEADER + HEADER { x.back_from(x.size - HEADER) } else { x.walk_from(FILE_HEADER, 0) } }
+
+fn Opening.floor(x: Opening) -> u64 { std.num.max(FILE_HEADER, if x.size > x.look { x.size - x.look } else { 0 }) }
+
+fn Opening.back_from(mut x: Opening, at: u64) { if at < x.floor() { x.walk_from(FILE_HEADER, 0) } else { x.want(.Back, at, at + HEADER) } }
+
+fn Opening.back(mut x: Opening, b: [u8], base: u64) {
+    let low: u64 = std.num.max(x.floor(), base) - base
+    let to: u64 = x.from - base + 1
+    while last_start(b, low, to) is .Some(i) {
+        let at: u64 = base + i
+        if b[i + 4] == INDEX && !x.dead.contains(at) {
+            if x.head(b, base, at) is .Some(h) {
+                x.tip = at
+                x.end = at + HEADER + h.dir + h.body
+                x.last = h.seq + 1
+                x.parts.clear()
+                x.want(.Link, at, at + HEADER + PART_FIXED + 4)
+                return
+            }
+        }
+        to = i
+    }
+    x.back_from(base + low - 1)
+}
+
+/// The last place in `from..to` where a block could start, going by the first four bytes. There are always enough
+/// bytes after `to`. Most of what this goes through is data, so it goes by stretches that can't have one.
+fn last_start(b: [u8], from: u64, to: u64) -> Option<u64> {
+    let end: u64 = to
+    while end > from {
+        let start: u64 = if end - from > 4096 { end - 4096 } else { from }
+        if could_start(b[start..end + 3]) {
+            let i: u64 = end
+            while i > start { i -= 1; if std.bytes.load_u32_le(b, i) == BLOCK_MAGIC { return .Some(i) } }
+        }
+        end = start
+    }
+    .None
+}
+
+/// Whether `BLOCK_MAGIC` is anywhere in there. The loop has no way out halfway, so that the compiler can look at 32
+/// places at once.
+fn could_start(b: [u8]) -> bool {
+    let any: u8 = 0
+    let n: u64 = b.len - 3
+    let (p, q, r, s) = (b[0..n], b[1..n + 1], b[2..n + 2], b[3..n + 3])
+    for i in 0..n { any |= if (p[i] ^ 0x5F) | (q[i] ^ 0x0C) | (r[i] ^ 0xB1) | (s[i] ^ 0xA7) == 0 { 1 } else { 0 } }
+    any != 0
+}
+
+/// Follows an index part's pointer to the one before.
+fn Opening.link(mut x: Opening, b: [u8], base: u64) {
+    let at: u64 = x.from
+    if x.before(b, base, at) is .Some((n, prev)) {
+        x.parts.push((at, n))
+        if prev == 0 { x.parts.reverse(); x.read_parts(); return }
+        if !x.dead.contains(prev) { x.want(.Link, prev, prev + HEADER + PART_FIXED + 4); return }
+    }
+    for p in x.parts { x.dead.insert(p.0) }
+    x.dead.insert(at)
+    x.back_from(x.tip - 1)
+}
+
+/// How long the index part at `at` is, and where the one before it is.
+fn Opening.before(x: Opening, b: [u8], base: u64, at: u64) -> Option<(u64, u64)> {
+    let .Some(h) = x.head(b, base, at) else { return .None }
+    if h.kind != INDEX || h.dir != PART_FIXED + 4 { return .None }
+    let .Some(d) = dir_at(b, at - base, h) else { return .None }
+    let prev: u64 = std.bytes.load_u64_le(d, 0)
+    // Always backwards, so a bad pointer can't loop forever.
+    if prev >= at { .None } else { .Some((HEADER + h.dir + h.body, prev)) }
+}
+
+fn Opening.walk_from(mut x: Opening, at: u64, seq: u64) {
+    x.o.walked = x.size - at
+    x.seq = seq
+    x.walk_to(at)
+}
+
+fn Opening.walk_to(mut x: Opening, at: u64) { if at < x.size { x.want(.Walk, at, at + HEADER) } else { x.finish() } }
+
+/// Goes over blocks one at a time, reading headers and directories but not column data.
+fn Opening.walk(mut x: Opening, b: [u8], base: u64) {
+    let at: u64 = x.from
+    let end: u64 = base + b.len
+    while at < x.size {
+        if x.size - at < HEADER { x.o.lost += x.size - at; at = x.size; break }
+        if at + HEADER > end { break }
+        let .Some(h) = x.head(b, base, at) else { at += 1; x.o.lost += 1; continue }
+        // Numbers only go up. A lower one is a leftover, not part of this recording.
+        if h.seq < x.seq { at += 1; x.o.lost += 1; continue }
+        if at + HEADER + h.dir > end { x.want(.Walk, at, at + HEADER + h.dir); return }
+        x.o.lost_blocks += h.seq - x.seq
+        x.seq = h.seq + 1
+        let size: u64 = HEADER + h.dir + h.body
+        let good: bool = if dir_at(b, at - base, h) is .Some(d) { take_block(d, at, h, mut x.o) } else { false }
+        if !good { x.o.lost += size; x.o.lost_blocks += 1 } else if h.kind == INDEX { x.parts.push((at, size)) }
+        at += size
+    }
+    x.walk_to(at)
+}
+
+fn Opening.finish(mut x: Opening) { x.o.name_all(); x.stage = .Done }
+
+fn Opening.done(move x: Opening) -> Opened { let Opening { o, .. } = move x; o }
+
+// From a file.
+
+/// How much to read at once: at the end, backwards from there, and going over blocks.
+@derive(Copy)
+struct Reach { tail: u64, back: u64, ahead: u64 }
+priv const ON_DISK: Reach = Reach { tail: 4096, back: 1_048_576, ahead: 65_536 }
+/// Every read is a trip, so there should be as few as possible.
+priv const FAR_AWAY: Reach = Reach { tail: 65_536, back: 4_194_304, ahead: 8_388_608 }
+/// Let go of what came from far away once there's this much of it.
+priv const FAR_KEPT: u64 = 67_108_864
+
+fn Reach.for_file(fd: Source) -> Reach { if fd.far { FAR_AWAY } else { ON_DISK } }
+
+/// What it wants to see, and what it will probably want after that.
+fn Opening.reach(x: Opening, r: Reach) -> (u64, u64) {
+    match x.stage {
+        .End => (std.num.min(x.from, x.size - std.num.min(x.size, r.tail)), x.to),
+        .Back => (std.num.min(x.from, std.num.max(x.floor(), x.to - std.num.min(x.to, r.back))), x.to),
+        .Walk => (x.from, std.num.max(x.to, std.num.min(x.size, x.from + r.ahead))),
+        _ => (x.from, x.to),
+    }
+}
+
+/// Goes on until the file is open, reading it a piece at a time. With `quick`, only until it's clear that the
+/// index at the end is no use.
+fn Opening.run(mut x: Opening, quick: bool, fd: Source, r: Reach) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let b: Vec<u8> = []
+    let (base, n, came) = (0u64, 0u64, 0u64)
+    while x.stage != .Done && !(quick && x.unfinished()) {
+        if x.from < base || x.to > base + n {
+            if fd.far && x.stage is .Parts && x.next == 0 {
+                // All of them in one trip.
+                let all: Vec<(u64, u64)> = []
+                for p in x.parts { if p.0 < x.size { all.push((p.0, std.num.min(x.size, p.0 + std.num.min(p.1, LONG_PART)))) } }
+                fd.ask(all)?
+            }
+            let (from, to) = x.reach(r)
+            if fd.far { came += to - from; if came > FAR_KEPT { fd.forget(); came = to - from } }
+            base = from
+            n = to - from
+            if b.len() < n { b.resize_u8(n, 0) }
+            fd.read(mut b.slice_mut(0, n), from)?
+        }
+        x.step(b[0..n], base)?
+    }
+    if !quick { fd.forget() }
+}
+
+/// The same as `open` for a finished file that isn't sealed, reading only its two ends and its index. Nothing if it
+/// wasn't finished or its index is no use.
+pub fn open_far(fd: Source, size: u64) -> Option<Opened> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    if size < FILE_HEADER + END_SIZE { return .None }
+    let x: Opening = Opening.new(size)
+    x.run(true, fd, Reach.for_file(fd))?
+    if x.o.clean { .Some(Opening.done(move x)) } else { .None }
+}

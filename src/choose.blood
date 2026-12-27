@@ -1,0 +1,291 @@
+/// Working out what goes in each new file, for the tools: which paths, fields, clocks and recordings, and
+/// where to cut.
+namespace slab
+
+/// What to keep and what to leave out. Everything stays if nothing is asked for. Things to keep add up: a
+/// path keeps all its fields, and a field on its own is kept wherever it is. What to leave out comes after.
+pub struct Choice {
+    pub keep: Vec<str>, pub drop: Vec<str>,
+    /// Only the paths themselves, not what's under them.
+    pub exact: bool,
+    /// Paths and fields. No path means on any.
+    pub keep_fields: Vec<(str, str)>, pub drop_fields: Vec<(str, str)>,
+    pub keep_clocks: Vec<str>, pub drop_clocks: Vec<str>,
+    pub keep_recordings: Vec<str>, pub drop_recordings: Vec<str>,
+    pub no_layouts: bool,
+    /// Rows left without any clock become true the whole time. If not, that's refused.
+    pub still: bool,
+    /// Names that aren't there are fine.
+    pub missing_ok: bool
+}
+
+pub fn Choice.new() -> Choice { Choice { keep: [], drop: [], exact: false, keep_fields: [], drop_fields: [], keep_clocks: [], drop_clocks: [], keep_recordings: [], drop_recordings: [], no_layouts: false, still: false, missing_ok: false } }
+
+/// Paths whose messages lost something, so they're only fields now, and those left without a clock.
+pub struct Sifted { pub unpacked: Vec<str>, pub stilled: Vec<str> }
+
+/// Paths starting with this are about the recording itself, such as when it started.
+priv const ABOUT: str = "/__properties"
+
+/// Leaves out of `lanes` and `names` what isn't wanted.
+pub fn sift(parts: Vec<Part>, mut names: Vec<Recording>, mut lanes: Vec<Lane>, w: Choice) -> Sifted fails { Refused } {
+    let out: Sifted = Sifted { unpacked: [], stilled: [] }
+    if !w.missing_ok { all_there(names, lanes, w)? }
+
+    // Recordings. A layout stays for as long as there's a recording of the same app.
+    let stay: Vec<bool> = []
+    for r in names { stay.push(r.is_layout || ((w.keep_recordings.len() == 0 || r.goes_by(w.keep_recordings)) && !r.goes_by(w.drop_recordings))) }
+    let fewer: bool = w.keep_recordings.len() + w.drop_recordings.len() > 0
+    for i in 0..names.len() {
+        if !names[i].is_layout { continue }
+        let used: bool = !fewer
+        for j in 0..names.len() { if stay[j] && !names[j].is_layout && names[j].app == names[i].app { used = true } }
+        stay[i] = used && !w.no_layouts
+    }
+    let to: Vec<u32> = []
+    let left: Vec<Recording> = []
+    for i in 0..names.len() { to.push(left.len().to_u32()); if stay[i] { left.push(names[i].clone()) } }
+
+    let some: Vec<Lane> = []
+    let needed: Vec<u64> = []
+    let lost: bool = false
+    let all: Vec<Lane> = std.mem.take(mut lanes)
+    for l in move all {
+        if l.to.role == DEFINITIONS { some.push(move l); continue }
+        let layout: bool = names[l.to.recording.to_u64()].is_layout
+        if !stay[l.to.recording.to_u64()] { lost = true; continue }
+        l.to.recording = to[l.to.recording.to_u64()]
+        if l.to.role != READINGS || layout { some.push(move l); continue }
+        let had: bool = l.to.message.is_some()
+        let timed: bool = l.to.clocks > 0
+        if !l.sift(w) { lost = true; continue }
+        if had && l.to.message.is_none() { lost = true; out.unpacked.push(l.to.path.clone()) }
+        if timed && l.to.clocks == 0 {
+            if !w.still { fail Refused { why: "Without that clock, nothing would say when the rows of ${l.to.path} are from. Drop the path too, or use --still to make them true the whole time." } }
+            out.stilled.push(l.to.path.clone())
+        }
+        if l.to.message is .Some(m) { needed.push(m.definition) }
+        some.push(move l)
+    }
+    // A file's message definitions are only worth having while there are messages that follow them.
+    if lost { for i in 0..some.len() { if some[i].to.role == DEFINITIONS { some[i].keys = .Some(needed.clone()) } } }
+    names = move left
+    lanes = move some
+    out
+}
+
+fn Recording.goes_by(r: Recording, any: Vec<str>) -> bool { any.contains(r.name) || (any.contains(r.app) && r.app != "") }
+
+/// Whether anything is left of a channel after leaving out what isn't wanted.
+fn Lane.sift(mut l: Lane, w: Choice) -> bool {
+    let s: view Schema = l.to
+    let first: u64 = s.first_value()
+    let choosy: bool = w.keep.len() + w.keep_fields.len() > 0 && !under(s.path, ABOUT)
+    if on_any(s.path, w.drop, w.exact) { return false }
+    let whole: bool = !choosy || on_any(s.path, w.keep, w.exact)
+    // Clearing everything under a path counts for what's kept there.
+    let above: bool = false
+    for p in w.keep { if under(p, s.path) { above = true } }
+    for x in w.keep_fields { if x.0 != "" && under(x.0, s.path) { above = true } }
+    let stay: Vec<u64> = []
+    for i in 0..s.fields.len() {
+        let name: view str = s.fields[i].name
+        if i < s.clocks.to_u64() { if (w.keep_clocks.len() == 0 || w.keep_clocks.contains(name)) && !w.drop_clocks.contains(name) { stay.push(i) }; continue }
+        if i < first { stay.push(i); continue }
+        if on_field(s.path, name, w.drop_fields) { continue }
+        if whole || on_field(s.path, name, w.keep_fields) || (above && name == CLEAR) { stay.push(i) }
+    }
+    if stay.len() == s.fields.len() { return true }
+    let clocks: u64 = 0
+    for i in stay { if i < s.clocks.to_u64() { clocks += 1 } }
+    let values: u64 = 0
+    for i in stay { if i >= first { values += 1 } }
+    // Some channels only ever had clocks.
+    if values == 0 && first < s.fields.len() { return false }
+    if s.message.is_some() {
+        // Its fix says how to change the bytes that all of the fields make, so without one it's no use.
+        let fix: Option<u64> = s.find(FIX)
+        if fix is .Some(f) { stay = [i for i in stay if i != f] }
+    }
+    l.only(stay, clocks)
+    true
+}
+
+/// Keeps only some fields of a channel, the first `clocks` of them clocks.
+fn Lane.only(mut l: Lane, stay: Vec<u64>, clocks: u64) {
+    let fields: Vec<Field> = []
+    for i in stay { fields.push(l.to.fields[i].clone()) }
+    l.to.fields = move fields
+    l.to.clocks = clocks.to_u32()
+    l.to.message = .None
+    // Numbers as they are in the file, if some were left out before.
+    l.fields = if l.fields.len() == 0 { stay.clone() } else { [l.fields[i] for i in stay] }
+}
+
+/// Leaves out every clock but one, on the channels that have it. Gives back the paths whose messages
+/// can't be put together again without the others.
+pub fn only_clock(mut lanes: Vec<Lane>, clock: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..lanes.len() {
+        let s: Schema = lanes[i].to.clone()
+        if s.role != READINGS || s.clocks < 2 { continue }
+        let .Some(c) = s.find_clock(clock) else { continue }
+        let stay: Vec<u64> = [c]
+        for f in s.clocks.to_u64()..s.fields.len() { if s.message.is_none() || s.fields[f].name != FIX { stay.push(f) } }
+        lanes[i].only(stay, 1)
+        if s.message.is_some() { out.push(s.path.clone()) }
+    }
+    out
+}
+
+fn on_any(path: str, any: Vec<str>, exact: bool) -> bool { for p in any { if p == path || (!exact && under(path, p)) { return true } }; false }
+
+fn on_field(path: str, field: str, any: Vec<(str, str)>) -> bool { for x in any { if x.1 == field && (x.0 == "" || x.0 == path) { return true } }; false }
+
+/// Makes sure that everything asked for by name is there.
+fn all_there(names: Vec<Recording>, lanes: Vec<Lane>, w: Choice) fails { Refused } {
+    let paths: Vec<str> = []
+    let clocks: Vec<str> = []
+    let fields: Vec<str> = []
+    for l in lanes {
+        if l.to.role != READINGS || names[l.to.recording.to_u64()].is_layout { continue }
+        paths.push(l.to.path.clone())
+        for i in 0..l.to.clocks.to_u64() { clocks.push(l.to.fields[i].name.clone()) }
+        for i in l.to.first_value()..l.to.fields.len() { fields.push(l.to.fields[i].name.clone()) }
+    }
+    for x in [w.keep.view_of(), w.drop.view_of()] { for p in x {
+        let there: bool = false
+        for q in paths { if q == p || (!w.exact && under(q, p)) { there = true; break } }
+        if !there { fail Refused { why: "Nothing is at $p.${perhaps(p, paths)}" } }
+    } }
+    for x in [w.keep_fields.view_of(), w.drop_fields.view_of()] { for f in x {
+        if f.0 == "" { if !fields.contains(f.1) { fail Refused { why: "No path has a field called ${f.1}.${perhaps(f.1, fields)}" } }; continue }
+        if !paths.contains(f.0) { fail Refused { why: "Nothing is at ${f.0}.${perhaps(f.0, paths)}" } }
+        let here: Vec<str> = []
+        for l in lanes { if l.to.path == f.0 && l.to.role == READINGS { for i in l.to.first_value()..l.to.fields.len() { here.push(l.to.fields[i].name.clone()) } } }
+        if !here.contains(f.1) { fail Refused { why: "${f.0} has no field called ${f.1}.${perhaps(f.1, here)}" } }
+    } }
+    for x in [w.keep_clocks.view_of(), w.drop_clocks.view_of()] { for c in x { if !clocks.contains(c) { fail Refused { why: "There's no clock called $c.${perhaps(c, clocks)}" } } } }
+    for x in [w.keep_recordings.view_of(), w.drop_recordings.view_of()] { for n in x {
+        let (there, all): (bool, Vec<str>) = (false, [])
+        for r in names { if !r.is_layout { if r.name == n || r.app == n { there = true }; all.push(r.name.clone()) } }
+        if !there { fail Refused { why: "There's no recording called $n.${perhaps(n, all)}" } }
+    } }
+}
+
+/// What someone may have meant by `word`, or all there is if that's not much. Empty, or a sentence with a
+/// space before it.
+pub fn perhaps(word: str, among: Vec<str>) -> str {
+    let some: Vec<str> = among.clone()
+    some.sort()
+    let all: Vec<str> = []
+    for x in some { if all.len() == 0 || all[all.len() - 1] != x { all.push(x.clone()) } }
+    let near: (u64, str) = (std.num.max(2, word.len() / 3) + 1, "")
+    for x in all {
+        let d: u64 = std.num.min(letters_off(word, x), std.num.max(1, letters_off(std.text.lower(word), std.text.lower(x))))
+        if d < near.0 { near = (d, x.clone()) }
+    }
+    // Often it's only the start that's missing.
+    if near.1 == "" { for x in all { if x.ends_with(word) || (word.len() > 2 && x.contains(word)) { near = (0, x.clone()); break } } }
+    if near.1 != "" { return " Did you mean ${near.1}?" }
+    if all.len() == 0 { return " There aren't any." }
+    if all.len() <= 8 { return " There's ${std.text.join(all, ", ")}." }
+    ""
+}
+
+/// How many letters to add, remove or change to get from one word to another.
+fn letters_off(a: str, b: str) -> u64 {
+    let (x, y) = (std.bytes.of_str(a), std.bytes.of_str(b))
+    if x.len() > 200 || y.len() > 200 { return std.u64.MAX }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let above: u64 = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let here: u64 = std.num.min(std.num.min(row[j], row[j + 1]) + 1, above + (if x[i] == y[j] { 0 } else { 1 }))
+            above = row[j + 1]
+            row[j + 1] = here
+        }
+    }
+    row[y.len()]
+}
+
+// Where to cut.
+
+/// A clock some files use, and how far they go on it. `rows` is how many rows are on it. If it's `mixed`
+/// it doesn't count the same thing everywhere.
+pub struct Dial { pub name: str, pub unit: str, pub first: i64, pub last: i64, pub rows: u64, pub mixed: bool }
+
+/// Every clock of the recordings in `lanes`, the busiest first. Rows from before a file starts don't count.
+pub fn dials(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> Vec<Dial> {
+    let out: Vec<Dial> = []
+    for l in lanes {
+        if l.to.role != READINGS || names[l.to.recording.to_u64()].is_layout || l.to.note(BEFORE).is_some() { continue }
+        let o: view Opened = parts[l.part].o
+        for c in 0..l.to.clocks.to_u64() {
+            let f: view Field = l.to.fields[c]
+            let at: u64 = out.len()
+            for i in 0..out.len() { if out[i].name == f.name { at = i } }
+            if at == out.len() { out.push(Dial { name: f.name.clone(), unit: f.unit.clone(), first: std.i64.MAX, last: std.i64.MIN, rows: 0, mixed: false }) }
+            if out[at].unit != f.unit { out[at].mixed = true }
+            for b in parts[l.part].by_channel[l.channel] {
+                let .Some(r) = o.range(o.blocks[b], if l.fields.len() == 0 { c } else { l.fields[c] }) else { continue }
+                out[at].first = std.num.min(out[at].first, r.1.to_i64())
+                out[at].last = std.num.max(out[at].last, r.2.to_i64())
+                out[at].rows += o.blocks[b].rows.to_u64()
+            }
+        }
+    }
+    let some: Vec<Dial> = []
+    for d in move out { if d.rows > 0 { some.push(move d) } }
+    some.sort_by { a, b => if a.rows != b.rows { b.rows.cmp(a.rows) } else { a.name.cmp(b.name) } }
+    some
+}
+
+/// As many files as this is probably a mistake.
+priv const MOST_FILES: u64 = 10_000
+
+/// Where to cut to get `n` parts that last as long as each other. What's left over goes in the last.
+pub fn Dial.equal(d: Dial, n: u64) -> Vec<i64> fails { Refused } {
+    if n == 0 { fail Refused { why: "Give at least 1 part." } }
+    if n > MOST_FILES { fail Refused { why: "$n parts is too many. The most is $MOST_FILES." } }
+    let step: u64 = d.length()? / n
+    if step == 0 { fail Refused { why: "There aren't $n different moments on ${d.name}, so it can't be cut into that many parts." } }
+    let out: Vec<i64> = []
+    for i in 1..n { out.push(d.first + (step * i).to_i64()) }
+    out
+}
+
+/// How many moments there are from the first to the last.
+fn Dial.length(d: Dial) -> u64 fails { Refused } {
+    if d.first < 0 && d.last >= std.i64.MAX + d.first { fail Refused { why: "The times on ${d.name} are too far apart to work with." } }
+    (d.last - d.first).to_u64() + 1
+}
+
+/// Where to cut to get parts that last `step` each. The last may be shorter.
+pub fn Dial.every(d: Dial, step: i64) -> Vec<i64> fails { Refused } {
+    if step <= 0 { fail Refused { why: "Each part has to last some time." } }
+    let n: u64 = (d.length()? - 1) / step.to_u64()
+    if n >= MOST_FILES { fail Refused { why: "That would make ${n + 1} files. The most is $MOST_FILES." } }
+    let out: Vec<i64> = []
+    for i in 1..n + 1 { out.push(d.first + (step.to_u64() * i).to_i64()) }
+    out
+}
+
+/// The parts that cuts make. A row at the moment of a cut is in the part after it.
+pub fn parts_at(cuts: Vec<i64>) -> Vec<(i64, i64)> {
+    let some: Vec<i64> = cuts.clone()
+    some.sort()
+    let out: Vec<(i64, i64)> = []
+    let from: i64 = std.i64.MIN
+    for c in some { if c == from || c == std.i64.MIN { continue }; out.push((from, c - 1)); from = c }
+    out.push((from, std.i64.MAX))
+    out
+}
+
+/// Whether a path is `top` or somewhere under it.
+pub fn under(path: str, top: str) -> bool {
+    if path == top || top == "/" || top == "" { return true }
+    path.len() > top.len() && path.starts_with(top) && (path.byte(top.len()) == '/' || top.ends_with("/"))
+}

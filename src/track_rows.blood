@@ -1,0 +1,115 @@
+/// Loading the whole history of a displayed field.
+namespace slab
+
+/// The caller keeps a copy of the rows, so only a small group of pages
+/// has to remain pinned at once. Discover and order the blocks just once.
+pub fn track_rows(parts: Vec<Part>, n: Name, clock: str, mut kit: Kit) -> Rows needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    track_rows_bounded(parts, n, clock, std.u64.MAX, mut kit)?
+}
+
+/// Refuse a full history larger than the consumer can store before decoding
+/// any values. Count input rows, including ties and potential duplicates.
+pub fn track_rows_bounded(parts: Vec<Part>, n: Name, clock: str, limit: u64, mut kit: Kit) -> Rows needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let empty = Rows { n: 0, cols: [], still: false }
+    let every = places(parts, n, clock)
+    if every.is_empty() { return empty }
+    if limit != std.u64.MAX {
+        let count = 0u64
+        for x in every {
+            let rows = parts[x.part].o.blocks[x.block].rows.to_u64()
+            if rows > limit - count { fail Refused { why: "${n.path}:${n.field} has more than $limit rows. Choose a shorter recording or a smaller slice." } }
+            count += rows
+        }
+    }
+    let (all, mixed, value) = of_one_kind(parts, every)
+    // General range queries deliberately choose the first compatible kind.
+    // A plot used for checks must not silently drop another publisher's rows.
+    if mixed || !one_axis(parts, every) { fail Refused { why: "${n.path} ${n.field} changes type, unit or clock. A single plot would omit or mislabel readings." } }
+    if ordered_rows(parts, move all, move value, mut kit)? is .Some(out) { out.blur = blur_of(parts, n, clock, false, mut kit)?; return move out }
+    // Ties can straddle a page boundary, IDs can repeat across files, and
+    // one static value wins over every timed value. The general reader
+    // settles those cases using the original order of the files and rows.
+    between_in(parts, mut kit, n, clock, std.i64.MIN, std.i64.MAX)? ?? empty
+}
+
+/// How many rows of a block are from one moment up to another. Only its times are read.
+fn Place.rows_between(x: Place, parts: Vec<Part>, from: i64, to: i64, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = kit.open(parts, x.part, x.block)?
+    let l: Loaded = parts[x.part].pull(mut g, [x.clock], [], false, mut kit)?
+    let n: u64 = 0
+    for r in kit.hits_bit(l, 0, kit.sorted(g, x.clock), from, to) { n += r.1 - r.0 }
+    kit.close(move g, move l)
+    n
+}
+
+/// A physical column can have the right shape but different field names
+/// or units. Routes into compound values are by position in the plot.
+fn same_labels(a: Field, b: Field) -> bool {
+    if a.name != b.name || a.unit != b.unit { return false }
+    if hollow(a) || hollow(b) { return a.kind is .List && b.kind is .List }
+    if a.kids.len() != b.kids.len() { return false }
+    for i in 0..a.kids.len() { if !same_labels(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+
+fn one_axis(parts: Vec<Part>, all: Vec<Place>) -> bool {
+    let first: Option<Place> = .None
+    let unit: Option<str> = .None
+    let last: Option<(u64, u32)> = .None
+    for p in all {
+        let o: view Opened = parts[p.part].o
+        let c = o.blocks[p.block].channel
+        if last == .Some((p.part, c)) { continue }
+        last = .Some((p.part, c))
+        let s: view Schema = o.schemas[c.to_u64()]
+        if !p.still {
+            if unit is .Some(u) { if u != s.fields[p.clock].unit { return false } }
+            else { unit = .Some(s.fields[p.clock].unit.clone()) }
+        }
+        if first is .Some(x) {
+            let earlier: view Opened = parts[x.part].o
+            let origin: view Schema = earlier.schemas[earlier.blocks[x.block].channel.to_u64()]
+            if !same_labels(origin.fields[x.column], s.fields[p.column]) { return false }
+        }
+        if !hollow(s.fields[p.column]) { first = .Some(p) }
+    }
+    true
+}
+
+fn ordered_rows(parts: Vec<Part>, move all: Vec<Place>, move value: Column, mut kit: Kit) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    all.sort_by { a, b => a.lo.cmp(b.lo) }
+    let count: u64 = 0
+    for i in 0..all.len() {
+        let x = all[i]
+        if x.still || (i > 0 && x.lo <= all[i - 1].hi) { return .None }
+        let index: view Opened = parts[x.part].o
+        let schema: view Schema = index.schemas[index.blocks[x.block].channel.to_u64()]
+        if hollow(schema.fields[x.column]) { return .None }
+        count += x.rows_in(parts)
+    }
+    // Allocate the two flat columns once. Count is an upper bound if the
+    // field is sparse. Don't preallocate more than a viewer can display.
+    let ticks = Column.new(.I64)
+    if count <= 20_000_000 {
+        ticks.data = Vec.with_capacity(count * 8)
+        value.data = Vec.with_capacity(count * value.kind.width())
+    }
+    let rows = Rows { n: 0, cols: [move ticks, move value], still: false }
+    let first: u64 = 0
+    while first < all.len() {
+        let end = std.num.min(first + 64, all.len())
+        let .Some(series) = series_in(parts, all[first..end], std.i64.MIN, std.i64.MAX, mut kit)? else { return .None }
+        series.copy_to(kit, mut rows)
+        Series.done(move series, mut kit)
+        first = end
+    }
+    if rows.cols.len() == 2 { rows.cols[1].valid.clear() }
+    .Some(move rows)
+}
+
+/// Do not choose a plot type or a case unit from an early null. Empty
+/// containers remain in the time series once a concrete type appears.
+pub fn Field.awaiting_type(f: Field) -> bool {
+    if f.kind is .List { return f.kids[0].awaiting_type() }
+    f.untyped()
+}

@@ -1,0 +1,217 @@
+/// ROS messages. ROS 2 packs them as CDR, where numbers start on a multiple of their size, and ROS 1
+/// packs them tight. Definitions are the text of the `.msg` file, then those of every type it uses.
+namespace slab
+
+priv const NUMBER: u8 = 1
+priv const STRING: u8 = 2
+priv const NESTED: u8 = 3
+/// `n` values if it's fixed, otherwise a count and then the values.
+priv const MANY_OF: u8 = 4
+/// The same for bytes, which are kept as one run.
+priv const BLOB: u8 = 5
+
+/// One line of a definition: the type, how many, and the name.
+struct MsgLine { kind: str, how: u8, n: u32, name: str }
+
+/// Types by name, without the `msg/` some have in the middle.
+struct Types { names: Vec<str>, lines: Vec<Vec<MsgLine>> }
+
+fn short(name: str) -> str { name.replace("/msg/", "/") }
+
+fn ros_shapes(d: Definition, cdr: bool) -> Option<Vec<Shape>> {
+    let .Ok(text) = try std.text.from_utf8_slice(d.data) else { return .None }
+    let t: Types = Types { names: [short(d.name)], lines: [[]] }
+    let ruler: bool = false
+    for raw in text.lines() {
+        let l: str = raw.trim()
+        if l.len() >= 3 && l.replace("=", "") == "" { ruler = true; continue }
+        if ruler && l.starts_with("MSG:") { t.names.push(short(l.replace("MSG:", "").trim())); t.lines.push([]); ruler = false; continue }
+        if l == "" || l.starts_with("#") { continue }
+        ruler = false
+        match read_line(l) { .Bad => { return .None }, .Constant => {}, .Value(x) => { t.lines[t.lines.len() - 1].push(x.clone()) } }
+    }
+    t.shapes(0, cdr, 0)
+}
+
+enum Read { Bad, Constant, Value(MsgLine) }
+
+fn read_line(l: str) -> Read {
+    // `TYPE NAME`, then a default or `=` and a constant. Bounds like `<=10` are part of the type.
+    let b: [u8] = std.bytes.of_str(l)
+    let i: u64 = 0
+    while i < b.len && b[i] != 32 && b[i] != 9 { i += 1 }
+    let kind: str = l[0..i].clone()
+    while i < b.len && (b[i] == 32 || b[i] == 9) { i += 1 }
+    let from: u64 = i
+    while i < b.len && ((b[i] | 32) >= 97 && (b[i] | 32) <= 122 || b[i] >= 48 && b[i] <= 57 || b[i] == 95) { i += 1 }
+    let name: str = l[from..i].clone()
+    if name == "" { return .Bad }
+    while i < b.len && (b[i] == 32 || b[i] == 9) { i += 1 }
+    if i < b.len && b[i] == 61 { return .Constant }
+    let how: u8 = NUMBER
+    let n: u32 = 0
+    if kind.ends_with("]") {
+        let open: u64 = kind.find("[") catch { NotFound { .. } => { return .Bad } }
+        let inside: str = kind[open + 1..kind.len() - 1].clone()
+        how = MANY_OF
+        if inside != "" && !inside.starts_with("<=") {
+            let x: u64 = std.num.parse_u64(inside) catch { _ => { return .Bad } }
+            if x == 0 || x > 1_000_000 { return .Bad }
+            n = x.to_u32()
+        }
+        kind = kind[0..open].clone()
+    }
+    if kind.starts_with("string<=") { kind = "string" }
+    .Value(MsgLine { kind, how, n, name })
+}
+
+/// The kind of column for a plain type, `Text` for a string, or nothing if it's a type of its own.
+fn plain(kind: str, cdr: bool) -> Option<Kind> {
+    if kind == "float64" { return .Some(.F64) }
+    if kind == "float32" { return .Some(.F32) }
+    if kind == "uint8" || kind == "char" { return .Some(.U8) }
+    if kind == "byte" { return .Some(if cdr { .U8 } else { .I8 }) }
+    if kind == "bool" { return .Some(.Bool) }
+    if kind == "string" { return .Some(.Text) }
+    if kind == "int32" { return .Some(.I32) }
+    if kind == "uint32" { return .Some(.U32) }
+    if kind == "int64" { return .Some(.I64) }
+    if kind == "uint64" { return .Some(.U64) }
+    if kind == "int16" { return .Some(.I16) }
+    if kind == "uint16" { return .Some(.U16) }
+    if kind == "int8" { return .Some(.I8) }
+    .None
+}
+
+fn Types.shapes(t: Types, which: u64, cdr: bool, depth: u64) -> Option<Vec<Shape>> {
+    if depth > MAX_DEPTH { return .None }
+    let out: Vec<Shape> = []
+    for l in t.lines[which] { let .Some(s) = t.shape(l, t.names[which], cdr, depth) else { return .None }; out.push(s) }
+    // ROS 2 puts one byte in a message with nothing in it.
+    if out.len() == 0 && cdr { out.push(Shape { name: "structure_needs_at_least_one_member", kind: .U8, how: NUMBER, n: 0, tag: 0, maybe: false, kids: [] }) }
+    .Some(move out)
+}
+
+fn Types.shape(t: Types, l: MsgLine, home: str, cdr: bool, depth: u64) -> Option<Shape> {
+    let one: Shape = Shape { name: l.name.clone(), kind: .Struct, how: NESTED, n: 0, tag: 0, maybe: false, kids: [] }
+    let is: Option<Kind> = plain(l.kind, cdr)
+    if is is .Some(k) { one.kind = k; one.how = if k is .Text { STRING } else { NUMBER } }
+    else if l.kind == "time" || l.kind == "duration" || ((l.kind == "builtin_interfaces/Time" || l.kind == "builtin_interfaces/Duration" || l.kind == "builtin_interfaces/msg/Time" || l.kind == "builtin_interfaces/msg/Duration") && !t.names.contains(short(l.kind))) {
+        let signed: bool = cdr || l.kind == "duration"
+        one.kids.push(Shape { name: "sec", kind: if signed { .I32 } else { .U32 }, how: NUMBER, n: 0, tag: 0, maybe: false, kids: [] })
+        one.kids.push(Shape { name: "nanosec", kind: if l.kind == "duration" && !cdr { .I32 } else { .U32 }, how: NUMBER, n: 0, tag: 0, maybe: false, kids: [] })
+    } else {
+        // Without a package it's one from the same package, or the standard header.
+        let full: str = short(l.kind)
+        if !full.contains("/") { let slash: u64 = home.find("/") catch { NotFound { .. } => { return .None } }; full = if full == "Header" && !t.names.contains("${home[0..slash]}/Header") { "std_msgs/Header" } else { "${home[0..slash]}/$full" } }
+        let at: Option<u64> = .None
+        for i in 0..t.names.len() { if t.names[i] == full { at = .Some(i); break } }
+        let .Some(i) = at else { return .None }
+        let .Some(kids) = t.shapes(i, cdr, depth + 1) else { return .None }
+        if kids.len() == 0 { return .None }
+        one.kids = move kids
+    }
+    if l.how == NUMBER { return .Some(one) }
+    if one.kind.width() == 1 && !(one.kind is .Bool | .I8) { return .Some(Shape { name: l.name.clone(), kind: .Bytes, how: BLOB, n: l.n, tag: 0, maybe: false, kids: [] }) }
+    one.name = ""
+    .Some(Shape { name: l.name.clone(), kind: if l.n > 0 { .Fixed } else { .List }, how: MANY_OF, n: l.n, tag: 0, maybe: false, kids: [one] })
+}
+
+/// Where reading has got to. CDR counts positions from after its 4-byte header.
+@derive(Copy)
+struct Wire { at: u64, cdr: bool }
+
+@inline fn Wire.reach(mut w: Wire, step: u64, size: u64, end: u64) -> Option<u64> {
+    if w.cdr { w.at = round_up(w.at, step) }
+    let at: u64 = w.at
+    if at > end || size > end - at { return .None }
+    w.at = at + size
+    .Some(at)
+}
+
+fn ros_take(top: Vec<Shape>, b: [u8], cdr: bool, mut cols: Vec<Column>, first: u64) -> bool {
+    // Little-endian is all anybody uses. A big-endian message is kept whole.
+    if cdr && (b.len < 4 || b[0] != 0 || b[1] != 1) { return false }
+    let body: [u8] = if cdr { b[4..b.len] } else { b }
+    let w: Wire = Wire { at: 0, cdr }
+    for i in 0..top.len() { if !top[i].ros_in(body, mut w, mut cols[first + i]) { return false } }
+    true
+}
+
+fn Shape.ros_in(s: Shape, b: [u8], mut w: Wire, mut c: Column) -> bool {
+    match s.how {
+        NUMBER => {
+            let size: u64 = s.kind.width()
+            let .Some(at) = w.reach(size, size, b.len) else { return false }
+            let v: u64 = bits_at(b[at..at + size], 0, size)
+            if s.kind is .Bool && v > 1 { return false }
+            c.push_bits(v)
+        },
+        STRING => {
+            let .Some(k) = w.reach(4, 4, b.len) else { return false }
+            let n: u64 = std.bytes.load_u32_le(b, k).to_u64()
+            let .Some(at) = w.reach(1, n, b.len) else { return false }
+            // CDR ends a string with a zero byte and counts it.
+            if w.cdr && (n == 0 || b[at + n - 1] != 0) { return false }
+            let text: [u8] = b[at..at + n - (if w.cdr { 1 } else { 0 })]
+            if !std.bytes.is_valid_utf8(text) { return false }
+            c.push_blob(text)
+        },
+        NESTED => {
+            for i in 0..s.kids.len() { if !s.kids[i].ros_in(b, mut w, mut c.kids[i]) { return false } }
+            if c.valid.len() > 0 { c.valid.push(1) }
+        },
+        _ => {
+            let n: u64 = s.n.to_u64()
+            if n == 0 { let .Some(k) = w.reach(4, 4, b.len) else { return false }; n = std.bytes.load_u32_le(b, k).to_u64() }
+            if s.how == BLOB { let .Some(at) = w.reach(1, n, b.len) else { return false }; c.push_blob(b[at..at + n]); return true }
+            let one: view Shape = s.kids[0]
+            let size: u64 = one.kind.width()
+            if size > 0 && !(one.kind is .Bool) {
+                // No numbers, no padding for them.
+                if n > 0 {
+                    if n > b.len { return false }
+                    let .Some(at) = w.reach(size, n * size, b.len) else { return false }
+                    c.kids[0].data.push_bytes(b[at..at + n * size])
+                    if c.kids[0].valid.len() > 0 { c.kids[0].valid.resize_u8(c.kids[0].valid.len() + n, 1) }
+                }
+            } else { if n > b.len { return false }; for _ in 0..n { if !one.ros_in(b, mut w, mut c.kids[0]) { return false } } }
+            if s.kind is .List { c.ends.push_u32_le(c.kids[0].len().to_u32()) }
+            if c.valid.len() > 0 { c.valid.push(1) }
+        },
+    }
+    true
+}
+
+fn ros_give(top: Vec<Shape>, cols: Vec<Column>, first: u64, i: u64, cdr: bool, mut out: Vec<u8>) {
+    // Empty fields mean the message couldn't be unpacked, so there's nothing to go on.
+    if cols[first].is_null(i) { return }
+    let from: u64 = out.len()
+    if cdr { out.push_u32_le(0x100); from += 4 }
+    for k in 0..top.len() { top[k].ros_out(cols[first + k], i, cdr, from, mut out) }
+}
+
+@inline fn pad(mut out: Vec<u8>, from: u64, step: u64, cdr: bool) { if cdr { let to: u64 = from + round_up(out.len() - from, step); while out.len() < to { out.push(0) } } }
+
+fn Shape.ros_out(s: Shape, c: Column, i: u64, cdr: bool, from: u64, mut out: Vec<u8>) {
+    match s.how {
+        NUMBER => { let size: u64 = s.kind.width(); pad(mut out, from, size, cdr); push_low(mut out, c.bits(i), size) },
+        STRING => {
+            let (a, z) = c.span(i)
+            pad(mut out, from, 4, cdr)
+            out.push_u32_le((z - a + (if cdr { 1 } else { 0 })).to_u32())
+            out.push_bytes(c.data[a..z])
+            if cdr { out.push(0) }
+        },
+        NESTED => { for k in 0..s.kids.len() { s.kids[k].ros_out(c.kids[k], i, cdr, from, mut out) } },
+        _ => {
+            let (a, z) = if s.kind is .Fixed { (i * s.n.to_u64(), (i + 1) * s.n.to_u64()) } else { c.span(i) }
+            if s.n == 0 { pad(mut out, from, 4, cdr); out.push_u32_le((z - a).to_u32()) }
+            if s.how == BLOB { out.push_bytes(c.data[a..z]); return }
+            let one: view Shape = s.kids[0]
+            let size: u64 = one.kind.width()
+            if size > 0 && z > a && c.kids[0].repr == REPR_PLAIN { pad(mut out, from, size, cdr); out.push_bytes(c.kids[0].data[a * size..z * size]) }
+            else { for j in a..z { one.ros_out(c.kids[0], j, cdr, from, mut out) } }
+        },
+    }
+}

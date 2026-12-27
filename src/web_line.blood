@@ -1,0 +1,187 @@
+/// One connection to a web server, open or private.
+///
+/// Private is TLS 1.3, from Blood's own `tls` package. That takes bytes in and gives bytes out, and never
+/// touches the connection. So a private connection is waited for in the same place as an open one.
+namespace slab
+
+/// Linux's EOPNOTSUPP, ENOKEY, EKEYEXPIRED and EKEYREJECTED: a server that only sends whole files, no list of
+/// certificates to go by, a certificate that isn't valid today, and one that proves nothing.
+priv const NO_PARTS: i32 = 95
+priv const NO_ROOTS: i32 = 126
+priv const TOO_OLD: i32 = 127
+priv const NOT_THEM: i32 = 129
+/// As much as is taken off a private connection at once: four of TLS's biggest records.
+priv const GULP: u64 = 66_600
+
+/// What a connection is doing: nothing, connecting, agreeing on keys, waiting for a reply, or taking in its bytes.
+@derive(Copy, Eq)
+enum Doing { Nothing, Connecting, Greeting, Waiting, Taking }
+
+/// `piece` is what it's fetching, and `reply` as much of the reply's headers as has come in. `turn` says which
+/// of the file's addresses it's connected to.
+///
+/// A private connection has a `greeting` until there are `keys`, and then one of those. What's `coming` has
+/// arrived but is still locked, `clear` is unlocked and used up to `used`, and `going` has to be sent.
+struct Line { fd: Option<std.os.Fd>, doing: Doing, piece: u64, reply: Vec<u8>, last: bool, turn: u64, greeting: Option<tls.TlsHandshake>, keys: Vec<tls.Session>, coming: std.bytes.Bytes, clear: std.bytes.Bytes, used: u64, going: std.bytes.Bytes }
+
+fn Line.new() -> Line { Line { fd: .None, doing: .Nothing, piece: 0, reply: [], last: false, turn: 0, greeting: .None, keys: Vec.new_linear<tls.Session>(), coming: std.bytes.Bytes.new(), clear: std.bytes.Bytes.new(), used: 0, going: std.bytes.Bytes.new() } }
+
+/// What it takes to know that a server is the right one, and to agree on keys with it: the certificates this
+/// computer trusts, what time it was `at` some point, and random bytes nobody else knows.
+pub struct Trust { roots: std.sync.Shared<tls.TrustStore>, secret: [u8; 32], time: std.time.Timestamp, at: u64 }
+
+fn Trust.new() -> Trust needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } fails { std.os.Errno } {
+    // Most programs that speak TLS let this take the place of the system's list.
+    let other: Option<str> = std.sys.Env.var("SSL_CERT_FILE")
+    let roots: tls.TrustStore = try { if other is .Some(p) { tls.TrustStore.from_pem(std.sys.Fs.read(p)?)? } else { tls.TrustStore.system()? } } catch { _ => fail std.os.Errno { code: NO_ROOTS } }
+    if roots.len() == 0 { fail std.os.Errno { code: NO_ROOTS } }
+    let secret = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut secret[0..32], std.sys.Random.bytes(32)?)
+    Trust { roots: std.sync.Shared.new(move roots), secret, time: std.sys.Clock.wall(), at: std.perf.now_ns() }
+}
+
+fn Trust.close(move t: Trust) { let Trust { roots, .. } = move t; std.sync.Shared.release(move roots) }
+
+/// Random bytes for one connection. What's left can't be used to work out the ones before.
+fn Trust.fresh(mut t: Trust) -> [u8; 32] {
+    let (mine, rest) = (std.crypto.HmacSha256.new(t.secret), std.crypto.HmacSha256.new(t.secret))
+    mine.update([1u8])
+    rest.update([2u8])
+    t.secret = rest.finish()
+    mine.finish()
+}
+
+/// The first half of agreeing on keys with the server called `name`.
+fn Trust.greet(mut t: Trust, name: str) -> tls.TlsHandshake fails { std.os.Errno } {
+    let who: tls.ServerName = tls.ServerName.parse(name) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+    let now: std.time.Timestamp = std.time.add(t.time, std.time.nanos(std.perf.now_ns() - t.at)) catch { _ => t.time }
+    let c: tls.Client = tls.Client.from_shared(move who, std.sync.Shared.share(t.roots), ["http/1.1"], [])
+    let hs: tls.TlsHandshake = c.handshake(t.fresh(), now)
+    c.close()
+    hs
+}
+
+/// Why the two couldn't agree.
+fn no_deal(e: tls.Error) -> i32 {
+    match e {
+        .Cert { fault, .. } => if fault is .Expired | .NotYetValid { TOO_OLD } else { NOT_THEM },
+        // The numbers of `handshake_failure`, `protocol_version` and `insufficient_security`.
+        .Alert { code, .. } => if code == 40 || code == 70 || code == 71 { std.os.EPROTONOSUPPORT } else { std.os.EPROTO },
+        _ => if e.alert() is .Some(.ProtocolVersion) { std.os.EPROTONOSUPPORT } else { std.os.EPROTO },
+    }
+}
+
+fn Line.hang_up(mut l: Line) needs { std.os.Libc } {
+    if l.doing == .Nothing && l.keys.len() > 0 { l.keys[0].close_notify_in_place(mut l.going); l.flush() }
+    if std.mem.replace(mut l.greeting, .None) is .Some(hs) { let _ = hs.abort() }
+    if (try l.keys.pop_linear()) is .Ok(s) { s.abort() }
+    if std.mem.replace(mut l.fd, .None) is .Some(fd) { std.os.close_quiet(move fd) }
+    l.doing = .Nothing
+    l.reply.clear()
+    l.last = false
+    l.coming.clear()
+    l.clear.clear()
+    l.used = 0
+    l.going.clear()
+}
+
+/// For one that has hung up.
+fn Line.done(move l: Line) needs { std.os.Libc } {
+    let Line { fd, greeting, keys, .. } = move l
+    if move fd is .Some(x) { std.os.close_quiet(move x) }
+    if move greeting is .Some(hs) { let _ = hs.abort() }
+    for s in move keys { s.abort() }
+}
+
+/// Sends what's waiting to go. If the other end is gone, taking the next bytes will show it.
+fn Line.flush(mut l: Line) needs { std.os.Libc } {
+    if l.going.len() == 0 { return }
+    if l.fd is .Some(fd) { let _ = try std.os.send_all(fd, l.going) }
+    l.going.clear()
+}
+
+fn Line.send(mut l: Line, text: str) needs { std.os.Libc } {
+    l.going.reserve(tls.sealed_len(text.len()))
+    if l.keys.len() > 0 { let _ = l.keys[0].seal(std.bytes.of_str(text), mut l.going) } else { l.going.push_str(text) }
+    l.flush()
+}
+
+/// Starts agreeing on keys.
+fn Line.greet(mut l: Line, move hs: tls.TlsHandshake) needs { std.os.Libc } fails { std.os.Errno } {
+    l.doing = .Greeting
+    let _ = l.agree(move hs)?
+}
+
+/// Goes on agreeing with whatever has arrived. Says whether there are keys now. If so, the last word is ours and
+/// still has to go: it fits in one packet with the request.
+fn Line.agree(mut l: Line, move hs: tls.TlsHandshake) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let next: Result<tls.Progress, tls.Error> = try hs.step(mut l.coming, mut l.going)
+    if !(next is .Ok(.Established { .. })) { l.flush() }
+    match move next {
+        .Ok(.NeedMore { hs: more }) => { if std.mem.replace(mut l.greeting, .Some(move more)) is .Some(old) { let _ = old.abort() }; false },
+        .Ok(.Established { session, .. }) => { l.keys.push_linear(move session); true },
+        .Err(e) => fail std.os.Errno { code: no_deal(e) },
+    }
+}
+
+/// Takes in what the server says about the keys. `None` if there's more to come, and false if it hung up.
+fn Line.listen(mut l: Line) -> Option<bool> needs { std.os.Libc } fails { std.os.Errno } {
+    if (l.hear()? ?? return .None) == 0 { return .Some(false) }
+    let .Some(hs) = std.mem.replace(mut l.greeting, .None) else { return .Some(false) }
+    if l.agree(move hs)? { .Some(true) } else { .None }
+}
+
+/// Whether there's something to go on with that has already come off the connection.
+fn Line.has_more(l: Line) -> bool {
+    if !(l.doing == .Waiting || l.doing == .Taking) || l.keys.len() == 0 { return false }
+    if l.used < l.clear.len() { return true }
+    if l.coming.len() == 0 { return false }
+    // Something that isn't a record at all has to be looked at too, and refused.
+    match try tls.record_frame(l.coming) { .Ok(.Partial) => false, _ => true }
+}
+
+/// Adds what has arrived to `coming`. `None` if there's nothing yet, and 0 if the connection has gone.
+fn Line.hear(mut l: Line) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(fd) = l.fd else { return .Some(0) }
+    nothing_yet(try l.coming.read_from_fd_upto(fd, GULP))?
+}
+
+fn nothing_yet(r: Result<u64, std.os.Errno>) -> Option<u64> fails { std.os.Errno } {
+    match r {
+        .Ok(n) => .Some(n),
+        .Err(e) => if e.code == std.os.EAGAIN { .None } else if e.code == std.os.ECONNRESET || e.code == std.os.EPIPE || e.code == std.os.ETIMEDOUT { .Some(0) } else { fail std.os.Errno { code: e.code } },
+    }
+}
+
+/// Takes in some bytes. `None` if there are none yet, and 0 if the connection has gone.
+fn Line.take(mut l: Line, mut to: [u8]) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
+    if l.keys.len() == 0 {
+        let .Some(fd) = l.fd else { return .Some(0) }
+        return nothing_yet(try std.os.recv(fd, mut to))?
+    }
+    if l.used == l.clear.len() {
+        l.clear.clear()
+        l.used = 0
+        let heard: bool = false
+        while l.clear.len() == 0 {
+            let r: Option<tls.Opened> = (try l.keys[0].open(mut l.coming, mut l.clear, mut l.going)).ok()
+            // Now and then a server wants new keys, which takes an answer.
+            l.flush()
+            match r {
+                // Bytes that were changed on the way, or a goodbye. Either way there's no more from this one.
+                .None | .Some(.PeerClosed) => return .Some(0),
+                .Some(.NeedMore) => {
+                    if heard { return .None }
+                    let n: u64 = l.hear()? ?? return .None
+                    if n == 0 { return .Some(0) }
+                    heard = true
+                },
+                .Some(_) => {},
+            }
+        }
+    }
+    let n: u64 = std.num.min(to.len, l.clear.len() - l.used)
+    let _ = std.slice.copy_bytes(mut to[0..n], l.clear.view_range(l.used, l.used + n))
+    l.used += n
+    .Some(n)
+}

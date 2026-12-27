@@ -1,0 +1,41 @@
+/// The quick way to find the smallest and largest of a run against going over them one by one.
+namespace slab
+
+fn one_by_one(kind: Kind, xs: [u8], n: u64) -> Option<(u64, u64)> {
+    let w: u64 = kind.width()
+    let out: Option<(u64, u64)> = .None
+    for i in 0..n {
+        let x: u64 = if kind.is_float() { bits_at(xs, i, w) } else { widen(kind, bits_at(xs, i, w)) }
+        if kind.is_float() && plot_value(kind, x) != plot_value(kind, x) { continue }
+        let .Some((lo, hi)) = out else { out = .Some((x, x)); continue }
+        out = .Some((if comes_first(kind, x, lo) { x } else { lo }, if comes_first(kind, hi, x) { x } else { hi }))
+    }
+    out
+}
+
+fn comes_first(kind: Kind, a: u64, b: u64) -> bool {
+    if kind.is_float() { plot_value(kind, a) < plot_value(kind, b) } else if kind.is_signed() { a.to_i64() < b.to_i64() } else { a < b }
+}
+
+test "the smallest and largest are the same as one by one, with NaN, infinity and both zeros in between" {
+    let seed: u64 = 5
+    let odd4: [u64; 8] = [0, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0001, 1, 0x7FFF_FFFF]
+    let odd8: [u64; 8] = [0, 0x8000_0000_0000_0000, 0x7FF0_0000_0000_0000, 0xFFF0_0000_0000_0000, 0x7FF8_0000_0000_0000, 0xFFF8_0000_0000_0001, 1, 0x7FFF_FFFF_FFFF_FFFF]
+    let empty: u64 = 0
+    for go in 0u64..6000 {
+        for kind in [Kind.F32, .F64, .I64, .U64, .I32, .U32] {
+            let (n, w): (u64, u64) = (1 + next_rand(mut seed) % 40, kind.width())
+            let xs: Vec<u8> = []
+            // Only odd ones, only ordinary ones, or some of both.
+            for _ in 0..n {
+                let r: u64 = next_rand(mut seed)
+                let x: u64 = if go % 3 == 0 || (go % 3 == 1 && r % 4 == 0) { if w == 4 { odd4[(r >> 8) % (if go % 2 == 0 { 2 } else { 8 })] } else { odd8[(r >> 8) % (if go % 2 == 0 { 2 } else { 8 })] } } else { next_rand(mut seed) }
+                push_low(mut xs, x, w)
+            }
+            let .Some(got) = bounds(kind, xs, n) else { assert false; continue }
+            assert got == one_by_one(kind, xs, n) && got == range_of(Column.of(kind, xs), n)
+            if got.is_none() { empty += 1 }
+        }
+    }
+    assert empty > 10
+}

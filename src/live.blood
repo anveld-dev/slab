@@ -1,0 +1,480 @@
+/// Live recording test. Real sensor values from a flight log, replayed on many channels.
+///
+///     slab record LOG.bin OUT SECONDS SPEED BUDGET_MB [SYNC_MS] [mixed]
+///     slab verify LOG.bin FILE [PROMISED_BYTES PROMISED_ROWS]
+///
+/// Row `i` of channel `c` is a pure function of `c` and `i`, so any answer can be checked.
+/// `mixed` adds a text log, a camera and a once-a-second channel to the 100 sensor channels.
+namespace slab.live
+
+const SENSORS: u64 = 100
+const LOG_CH: u64 = 100
+const CAMERA: u64 = 101
+const START: u64 = 1_798_000_000_000_000_000
+const JITTER: u64 = 900_000
+
+pub struct Log { cols: Vec<Vec<u8>>, n: u64 }
+
+/// Rows a second.
+@inline fn rate(c: u64) -> u64 { if c < SENSORS { 1000 } else { [20u64, 30, 1][c - SENSORS] } }
+@inline fn period(c: u64) -> u64 { 1_000_000_000 / rate(c) }
+
+fn schema(c: u64) -> slab.Schema {
+    let s: slab.Schema = slab.Schema.new(if c < SENSORS { "/sensor/$c" } else { ["/log", "/camera", "/battery"][c - SENSORS] })
+    s.clock("time")
+    if c < SENSORS {
+        for k in 0..6 { s.field("f$k", "", .F32) }
+        s.field("angle", "deg", .F64); s.field("load", "%", .F64); s.field("count", "", .I64); s.field("mode", "", .I64)
+    } else if c == LOG_CH { s.field("level", "", .U8); s.field("text", "", .Text); s.field("code", "", .I32) }
+    else if c == CAMERA { s.field("keyframe", "", .Bool); s.field("jpeg", "", .Bytes) }
+    else { s.field("volts", "V", .F64); s.field("note", "", .Text) }
+    s
+}
+
+pub fn load(path: str) -> Log needs { std.sys.Fs } fails { std.sys.IoError, slab.Damaged } {
+    let src: Vec<slab.bench.Source> = slab.bench.parse(std.sys.Fs.read(path)?)?
+    let best: u64 = 0
+    let best_n: u64 = 0
+    for c in 0..src.len() {
+        let f: u64 = 0
+        for x in src[c].cols { if x.kind is .F32 { f += 1 } }
+        if f >= 6 && src[c].rows > best_n { best = c; best_n = src[c].rows }
+    }
+    let cols: Vec<Vec<u8>> = []
+    for x in src[best].cols { if x.kind is .F32 && cols.len() < 6 { cols.push(x.data.clone()) } }
+    Log { cols: move cols, n: best_n }
+}
+
+@inline @overflow(wrap) fn mix(x: u64) -> u64 {
+    let z: u64 = x + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Every 50th pair of sensor rows shares a timestamp.
+@inline @overflow(wrap) fn time_of(c: u64, i: u64) -> u64 {
+    let j: u64 = if c < SENSORS && i % 50 == 1 { i - 1 } else { i }
+    START + j * period(c) + mix(c * 0x1_0000_0000 + j) % JITTER
+}
+
+/// Puts row `i` on the end of `r`.
+@overflow(wrap)
+fn row(g: Log, c: u64, i: u64, mut r: slab.Rows) {
+    r.n += 1
+    r.cols[0].push_bits(time_of(c, i))
+    let h: u64 = mix(c * 0x3_0000_0000 + i)
+    if c < SENSORS {
+        let at: u64 = (i + c * 997) % g.n
+        for k in 0..6 { r.cols[k + 1].push_bits(std.bytes.load_u32_le(g.cols[k], at * 4).to_u64()) }
+        r.cols[7].push_bits(((mix(c * 7 + i / 50) % 10000).to_f64() / 100.0).to_bits())
+        r.cols[8].push_bits(((mix(c * 11 + i / 400) % 2000).to_f64() / 10.0).to_bits())
+        r.cols[9].push_bits(i)
+        r.cols[10].push_bits((i / 5000) % 4)
+    } else if c == LOG_CH {
+        r.cols[1].push_bits(h % 5)
+        r.cols[2].push_blob(std.bytes.of_str(if h % 9 == 0 { "" } else { "node ${h % 7}: waypoint ${i / 3} reached in ${h % 4000} ms \u{2713}" }))
+        if h % 3 == 0 { r.cols[3].push_bits((h >> 9) & 0xFFFF_FFFF) } else { r.cols[3].push_null() }
+    } else if c == CAMERA {
+        r.cols[1].push_bits(if i % 30 == 0 { 1 } else { 0 })
+        let b: Vec<u8> = Vec.with_capacity<u8>(80_000)
+        let x: u64 = h
+        for _ in 0..5000 + h % 5000 { x = x * 6364136223846793005 + 1442695040888963407; b.push_u64_le(x ^ (x >> 29)) }
+        r.cols[2].push_blob(b)
+    } else {
+        r.cols[1].push_bits((24.0 - (i % 1000).to_f64() / 500.0).to_bits())
+        if h % 4 == 0 { r.cols[2].push_blob(std.bytes.of_str("charging")) } else { r.cols[2].push_null() }
+    }
+}
+
+/// 1 sensor row in 100 arrives late, by 137, 900 or 1,999 rows.
+@inline @overflow(wrap) fn delay_of(c: u64, i: u64) -> u64 {
+    if c >= SENSORS { return 0 }
+    let h: u64 = mix(c * 0x1_0000_0000 + i + 77)
+    if h % 100 != 0 { 0 } else { [137u64, 900, 1999][(h >> 32) % 3] }
+}
+
+struct Report { zoomed: u64, notes: str, bad_plots: u64, peak_gap_ms: u64, held_up_ms: u64, sync_ms: u64, age_ms: u64, bytes: u64, syncs: u64, slow: u64, wrong: u64, asked: u64, lines: str, error: i32 }
+
+fn blank() -> Report { Report { zoomed: 0, notes: "", bad_plots: 0, peak_gap_ms: 0, held_up_ms: 0, sync_ms: 0, age_ms: 0, bytes: 0, syncs: 0, slow: 0, wrong: 0, asked: 0, lines: "", error: 0 } }
+
+/// Stands in for a part that never finished, which counts as a failure.
+fn stopped() -> Report { let r: Report = blank(); r.wrong = 1; r.error = -2; r.lines = "  A PART OF THE RECORDER DIED"; r }
+
+fn nap(ns: u64) needs { std.sys.Clock } { std.time.sleep(std.time.nanos(ns)) }
+
+fn is_done(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>) -> bool { std.sync.Shared.with_mutex(s) { mut s => s.done || s.broken.is_some() } }
+
+fn under_way(v: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) -> bool { std.sync.Shared.with_mutex(v) { mut v => v.len() > 0 && v[0] >= 100 } }
+
+/// Hands over rows on schedule, stopping if the disk fails.
+fn feed(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, sent_to: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, g: Log, kinds: Vec<Vec<slab.Kind>>, secs: u64, speed: u64) -> Report needs { std.sys.Clock } {
+    let r: Report = blank()
+    let t0: u64 = std.perf.now_ns()
+    let total_ns: u64 = secs * 1_000_000_000
+    let last_ns: u64 = 0
+    let sent: Vec<u64> = Vec.filled(kinds.len(), 0)
+    while last_ns < total_ns {
+        // After a hold-up, catch up a little at a time, so the wait doesn't turn into one huge batch.
+        let at_ns: u64 = std.num.min(std.num.min(total_ns, std.perf.now_ns() - t0), last_ns + 50_000_000)
+        if at_ns - last_ns < 1_000_000 && at_ns < total_ns { nap(1_000_000); continue }
+        for c in 0..kinds.len() {
+            let due: u64 = at_ns / 1000 * rate(c) * speed / 1_000_000
+            let end: bool = at_ns == total_ns
+            // At the end, rows still in flight arrive too.
+            let stop: u64 = if end && c < SENSORS { due + 1999 } else { due }
+            if stop <= sent[c] { continue }
+            let batch: slab.Rows = slab.Rows.new(kinds[c])
+            for n in sent[c]..stop {
+                if n < due && delay_of(c, n) == 0 { row(g, c, n, mut batch) }
+                if c < SENSORS { for d in [137u64, 900, 1999] { if n >= d && n - d < due && delay_of(c, n - d) == d { row(g, c, n - d, mut batch) } } }
+            }
+            loop {
+                let now: u64 = std.perf.now_ns()
+                let took: slab.store.Taken = std.sync.Shared.with_mutex(s) { mut s => s.push(c, batch, now) }
+                match took {
+                    .Yes => { break },
+                    .Full => { nap(1_000_000); r.held_up_ms += (std.perf.now_ns() - now) / 1_000_000 },
+                    .Stopped => { return r },
+                }
+            }
+            sent[c] = stop
+        }
+        std.sync.Shared.with_mutex(sent_to) { mut v => v.clear(); for x in sent { v.push(x) } }
+        r.peak_gap_ms = std.num.max(r.peak_gap_ms, (std.perf.now_ns() - t0 - last_ns) / 1_000_000)
+        last_ns = at_ns
+    }
+    std.sync.Shared.with_mutex(s) { mut s => s.done = true }
+    r
+}
+
+/// Seals, encodes, writes, syncs, evicts. If the disk fails, tells everyone and stops.
+fn keep(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, id: u64, path: str, channels: u64, budget: u64, sync_ns: u64) -> Report needs { std.os.Libc, std.sys.Clock } {
+    let r: Report = blank()
+    let code: i32 = 0
+    try { write_all(s, id, path, channels, budget, sync_ns, mut r)? } catch {
+        std.os.Errno { code: c } => { code = c },
+        slab.Refused { why } => { r.lines = "refused: $why"; code = -1 },
+    }
+    if code != 0 { r.error = code; std.sync.Shared.with_mutex(s) { mut s => s.fail_with(code) } }
+    r
+}
+
+fn write_all(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, id: u64, path: str, channels: u64, budget: u64, sync_ns: u64, mut r: Report) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, slab.Refused } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420)?
+    defer std.os.close_quiet(move fd)
+    let log: std.os.Fd = std.os.open("$path.saved", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420)?
+    defer std.os.close_quiet(move log)
+    let w: slab.Writer = slab.Writer.new(id, 64)
+    w.depth = 2
+    for c in 0..channels { let _ = w.describe(schema(c))? }
+    std.os.write_all(fd, w.take())?
+    std.os.sync(fd)?
+    // Without this, a power cut could lose the file's name and so the whole file.
+    std.os.sync_dir(std.path.parent(path) catch { std.NotFound { .. } => "." })?
+    let last_sync: u64 = std.perf.now_ns()
+    loop {
+        let pass: u64 = std.perf.now_ns()
+        let done: bool = std.sync.Shared.with_mutex(s) { mut s => s.done }
+        for c in 0..channels {
+            for which in [false, true] {
+                let got = std.sync.Shared.with_mutex(s) { mut s => s.seal(c, which, std.perf.now_ns(), 1_000_000_000, done) }
+                if got is .Some(x) {
+                    let b: slab.Block = w.add(c.to_u32(), x.columns)?
+                    std.os.write_all(fd, w.take())?
+                    std.sync.Shared.with_mutex(s) { mut s => s.wrote(c, x.id, b) }
+                    r.asked += 1
+                }
+            }
+        }
+        let now: u64 = std.perf.now_ns()
+        if done || now - last_sync >= sync_ns {
+            if done { w.close()?; std.os.write_all(fd, w.take())? }
+            // `Stable` goes all the way through the drive's own cache on macOS too.
+            if std.os.target() is .MacOs { std.os.sync(fd)? } else { std.os.sync_ordered(fd)? }
+            let to: u64 = w.written
+            let t: u64 = std.perf.now_ns()
+            let (age, rows) = std.sync.Shared.with_mutex(s) { mut s => let a: u64 = s.synced(to, t); (a, s.saved_rows) }
+            std.os.write_all(log, "$to $rows\n")?
+            r.syncs += 1
+            r.sync_ms = std.num.max(r.sync_ms, (t - now) / 1_000_000)
+            r.age_ms = std.num.max(r.age_ms, age / 1_000_000)
+            last_sync = now
+        }
+        std.sync.Shared.with_mutex(s) { mut s => s.evict(budget) }
+        if done { break }
+        let spent: u64 = std.perf.now_ns() - pass
+        if spent < 20_000_000 { nap(20_000_000 - spent) }
+    }
+    r.bytes = w.written
+}
+
+/// Which row this is, from its time, or its counter for sensors.
+@inline fn which_row(c: u64, time: u64, count: u64) -> u64 { if c < SENSORS { count } else if time < START { 0 } else { (time - START) / period(c) } }
+
+/// Checks an answer against the source: every row that must have arrived is there once, in the
+/// right order, with the right values. Rows still on their way may be there or not. Values are made
+/// and compared a bit at a time, so checking camera frames doesn't take more memory than recording.
+fn judge(g: Log, c: u64, got: slab.Rows, fields: [u64], a: u64, b: u64, sent: u64) -> u64 {
+    let bad: u64 = 0
+    let j: u64 = 0
+    let i: u64 = (a - START) / period(c)
+    if i > 0 { i -= 1 }
+    let end: u64 = (b - START) / period(c) + 2
+    let exp: slab.Rows = slab.Rows.new(schema(c).kinds())
+    while i < end {
+        // Two rows at the same moment come back in the order they arrived.
+        let pair: [u64; 2] = [i, i]
+        let n: u64 = 1
+        if c < SENSORS && i % 50 == 0 { n = 2; pair = if i + delay_of(c, i) > i + 1 + delay_of(c, i + 1) { [i + 1, i] } else { [i, i + 1] } }
+        for q in 0..n {
+            let e: u64 = pair[q]
+            let t: u64 = time_of(c, e)
+            if t < a || t >= b { continue }
+            if j < got.n && which_row(c, got.time(j).to_u64(), if c < SENSORS { got.cols[3].bits(j) } else { 0 }) == e { row(g, c, e, mut exp); j += 1; if c >= SENSORS && exp.bytes() > 500_000 { bad += differ(got, j, exp, fields); exp = exp.like() } }
+            else if e + delay_of(c, e) < sent { bad += 1 }
+        }
+        i += n
+    }
+    bad += got.n - j
+    if bad > 0 { return bad }
+    differ(got, j, exp, fields)
+}
+
+/// For tracking down a wrong answer: the first few rows out of place.
+fn explain(g: Log, c: u64, got: slab.Rows, a: u64, b: u64, sent: u64) -> str {
+    let out: str = ""
+    let shown: u64 = 0
+    let last: u64 = 0
+    for j in 0..got.n {
+        if c >= SENSORS || shown > 4 { break }
+        let e: u64 = got.cols[3].bits(j)
+        if j > 0 && e != last + 1 { out = "$out    row $j: counter $last then $e (delays ${delay_of(c, last)} ${delay_of(c, e)}), sent $sent\n"; shown += 1 }
+        last = e
+    }
+    out
+}
+
+/// How many columns of `got` aren't what they should be, in the rows just before `end`.
+fn differ(got: slab.Rows, end: u64, exp: slab.Rows, fields: [u64]) -> u64 {
+    let bad: u64 = 0
+    let part: slab.Rows = got.like()
+    part.append(got, end - exp.n, end)
+    if !part.cols[0].same(exp.cols[0]) { bad += 1 }
+    for k in 0..fields.len { if !part.cols[k + 1].same(exp.cols[fields[k]]) { bad += 1 } }
+    bad
+}
+
+/// Checks a plot of field `k` over the whole recording: nothing missing, nothing made up, and
+/// everything in the right place. `sent` was read before asking, `later` after.
+fn judge_plot(g: Log, c: u64, k: u64, got: slab.Overview, from: i64, to: i64, sent: u64, later: u64) -> u64 {
+    let must: slab.Overview = slab.Overview.blank(from, to, 1000)
+    let may: slab.Overview = slab.Overview.blank(from, to, 1000)
+    if must.shift != got.shift || must.first != got.first || must.bins.len() != got.bins.len() { return 1 }
+    for i in 0..later {
+        let v: f64 = std.f32.from_bits(std.bytes.load_u32_le(g.cols[k - 1], ((i + c * 997) % g.n) * 4)).to_f64()
+        if v != v { continue }
+        let t: i64 = time_of(c, i).to_i64()
+        may.put(t, v, v)
+        if i + delay_of(c, i) < sent { must.put(t, v, v) }
+    }
+    let bad: u64 = 0
+    for i in 0..got.bins.len() {
+        let x: slab.Bin = got.bins[i]
+        if x.lo > must.bins[i].lo || x.hi < must.bins[i].hi || x.lo < may.bins[i].lo || x.hi > may.bins[i].hi { bad += 1 }
+    }
+    bad
+}
+
+fn percentile(v: Vec<u64>, p: u64) -> u64 { if v.len() == 0 { 0 } else { v[std.num.min(v.len() - 1, v.len() * p / 1000)] } }
+
+fn times(name: str, mut v: Vec<u64>) -> str {
+    v.sort_u64()
+    "  $name: ${v.len()} queries, half under ${percentile(v, 500)} us, 99% under ${percentile(v, 990)} us, worst ${percentile(v, 1000)} us\n"
+}
+
+/// Asks 60 questions a second: ten seconds of four fields from a random channel, at a random
+/// moment in history or at the live edge, and a zoomed-out view of everything.
+fn scrub(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, sent_to: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, g: Log, id: u64, path: str, speed: u64) -> Report needs { std.os.Libc, std.sys.Clock, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    let r: Report = blank()
+    let past: Vec<u64> = []; let edge: Vec<u64> = []; let wide: Vec<u64> = []; let film: Vec<u64> = []
+    let from_disk: u64 = 0
+    let plots: u64 = 0
+    let seed: u64 = 4242
+    // Nothing to ask until rows have arrived.
+    while !is_done(s) && !under_way(sent_to) { nap(5_000_000) }
+    if is_done(s) { return r }
+    let shapes: Vec<slab.Schema> = []
+    for c in 0..SENSORS + 3 { let k: slab.Schema = schema(c); k.channel = c.to_u32(); shapes.push(k) }
+    let file: slab.Part = slab.Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, id, shapes)
+    defer slab.Part.close(move file)
+    let kit: slab.Kit = slab.Kit.new()
+    loop {
+        let began: u64 = std.perf.now_ns()
+        let sent: Vec<u64> = std.sync.Shared.with_mutex(sent_to) { mut v => v.clone() }
+        if is_done(s) { break }
+        seed = mix(seed)
+        let c: u64 = if sent.len() > SENSORS && seed % 5 == 0 { SENSORS + (seed >> 8) % 3 } else { seed % SENSORS }
+        let ks: slab.Schema = schema(c)
+        let live: bool = (seed >> 20) % 4 == 0
+        let far: u64 = sent[0] * period(0)
+        let width: u64 = std.num.min(far, if c == CAMERA { 1_000_000_000 } else { 10_000_000_000 })
+        let at: u64 = START + (if live { far - width } else { mix(seed) % (far - width + 1) })
+        let fields: Vec<u64> = if c < SENSORS { [1 + (seed >> 32) % 6, 7, 9, 10] } else { let v: Vec<u64> = []; for k in 1..ks.fields.len() { v.push(k) }; v }
+        let (a, b) = (at.to_i64(), (at + width).to_i64())
+        let t: u64 = std.perf.now_ns()
+        let pieces = std.sync.Shared.with_mutex(s) { mut s => s.look(c, 0, fields, a, b) }
+        let hit_disk: bool = false
+        for p in pieces { if p is .Disk(_) { hit_disk = true } }
+        let (rows, read) = slab.store.finish(file, ks, 0, fields, a, b, move pieces, mut kit)?
+        r.bytes += read
+        let took: u64 = (std.perf.now_ns() - t) / 1000
+        if c == CAMERA { film.push(took) } else if live { edge.push(took) } else { past.push(took) }
+        if hit_disk { from_disk += 1 }
+        let bad: u64 = judge(g, c, rows, fields, at, at + width, sent[c])
+        r.wrong += bad
+        if bad > 0 { r.notes = "${r.notes}  bad answer: ${bad} off, channel $c, ${rows.n} rows, disk $hit_disk, live $live\n${explain(g, c, rows, at, at + width, sent[c])}" }
+        if c < SENSORS {
+            let (from, to) = (START.to_i64(), (START + far).to_i64())
+            t = std.perf.now_ns()
+            let v = std.sync.Shared.with_mutex(s) { mut s => s.overview(c, fields[0], from, to, 1000) }
+            wide.push((std.perf.now_ns() - t) / 1000)
+            // Checking one plot means going through every row so far, so check some of them.
+            if v is .Some(o) { if r.asked % 20 == 0 { plots += 1; r.bad_plots += judge_plot(g, c, fields[0], o, from, to, sent[c], sent[c] + 4000 * speed) } } else { r.zoomed += 1 }
+        }
+        r.asked += 1
+        let spent: u64 = std.perf.now_ns() - began
+        if spent < 16_666_666 { nap(16_666_666 - spent) }
+    }
+    for v in past { if v > 16_000 { r.slow += 1 } }
+    for v in edge { if v > 16_000 { r.slow += 1 } }
+    for v in film { if v > 16_000 { r.slow += 1 } }
+    r.lines = "${times("history", mut past)}${times("live edge", mut edge)}${times("one second of camera frames", mut film)}${times("zoomed out", mut wide)}  queries that read the disk: $from_disk, whole-recording plots checked: $plots"
+    r
+}
+
+pub fn record(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.sys.IoError, slab.Damaged, std.Malformed, std.Overflow, std.os.Errno } {
+    let g: Log = load(a[1])?
+    let out: str = a[2].clone()
+    let secs: u64 = std.num.parse_u64(a[3])?
+    let speed: u64 = std.num.parse_u64(a[4])?
+    let budget: u64 = std.num.parse_u64(a[5])? * 1_000_000
+    let sync_ms: u64 = if a.len() > 6 { std.num.parse_u64(a[6])? } else { 100 }
+    let mixed: bool = a.len() > 7 && (a[7] == "mixed" || a[7] == "quiet")
+    let quiet: bool = a.len() > 7 && a[7] == "quiet"
+    let kinds: Vec<Vec<slab.Kind>> = []
+    let shapes: Vec<slab.Schema> = []
+    for c in 0..if mixed { SENSORS + 3 } else { SENSORS } { kinds.push(schema(c).kinds()); shapes.push(schema(c)) }
+    let channels: u64 = kinds.len()
+    let id: u64 = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+    let s = std.sync.Shared.new_mutex(slab.store.Store.new(shapes, budget + 64_000_000))
+    defer std.sync.Shared.release_mutex(move s)
+    let none: Vec<u64> = []
+    let sent = std.sync.Shared.new_mutex(none)
+    defer std.sync.Shared.release_mutex(move sent)
+    let t0: u64 = std.perf.now_ns()
+    let code: u8 = 0
+    scope {
+        let f = fork { feed(s, sent, g, kinds, secs, speed) }
+        let k = fork { keep(s, id, out, channels, budget, sync_ms * 1_000_000) }
+        let q = fork { try { if quiet { blank() } else { scrub(s, sent, g, id, out, speed)? } } catch { std.os.Errno { .. } | slab.Damaged { .. } => { let bad: Report = blank(); bad.wrong = 1; bad.lines = "  THE READER FAILED"; bad } } }
+        let rf: Report = std.tasks.Task.join(move f).ok() ?? stopped()
+        let rk: Report = std.tasks.Task.join(move k).ok() ?? stopped()
+        let rq: Report = std.tasks.Task.join(move q).ok() ?? stopped()
+        let wall: u64 = std.num.max(1, (std.perf.now_ns() - t0) / 1_000_000)
+        let (rows, saved, late, bytes) = std.sync.Shared.with_mutex(s) { mut s => (s.rows, s.saved_rows, s.late_rows, s.bytes) }
+        std.sys.Stdio.eprintln("$rows rows on $channels channels over $wall ms, about ${rows * 10 / wall} thousand values/s")
+        std.sys.Stdio.eprintln("feed: furthest behind schedule ${rf.peak_gap_ms} ms, held up by a full store for ${rf.held_up_ms} ms")
+        std.sys.Stdio.eprintln("disk: ${rk.bytes} bytes, ${rk.asked} chunks, ${rk.syncs} syncs, slowest sync ${rk.sync_ms} ms, oldest unsaved row ever ${rk.age_ms} ms")
+        if rk.error != 0 { std.sys.Stdio.eprintln("THE DISK FAILED (error ${rk.error}) ${rk.lines}: stopped. $saved rows are safe, ${rows - saved} never reached the disk."); code = 1 }
+        std.sys.Stdio.eprintln("scrub: ${rq.asked} queries, ${rq.slow} over 16 ms, ${rq.wrong} WRONG, ${rq.bad_plots} plot steps WRONG, ${rq.zoomed} plots too zoomed in for the summary, ${rq.bytes} bytes read")
+        std.sys.Stdio.eprintln(rq.lines)
+        std.sys.Stdio.eprintln(rq.notes)
+        if rq.wrong + rf.wrong + rq.bad_plots > 0 { code = 1 }
+        std.sys.Stdio.eprintln("late rows: $late, still in memory at the end: $bytes bytes, peak RSS ${std.perf.peak_rss_bytes() ?? 0} bytes")
+    }
+    code
+}
+
+/// Says why promised rows were refused, by reading the file again: this computer's memory changed the
+/// first copy, the check itself slipped, or the file really is damaged. `f` is the first copy.
+fn blame(path: str, f: Vec<u8>, to: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, slab.Damaged, slab.Unsupported } {
+    let slab.Recovered { data: g, o, .. } = slab.recover(std.sys.Fs.read(path)?)?
+    if g.len() != f.len() { std.sys.Stdio.eprintln("BLAME: the file changed while it was read"); return }
+    let n: u64 = 0
+    for i in 0..f.len() { if f[i] != g[i] { n += 1; if n <= 4 { std.sys.Stdio.eprintln("BLAME: byte $i was ${f[i]} in memory and is ${g[i]} read again") } } }
+    let bad: u64 = 0
+    for b in o.blocks {
+        if b.end() > to { continue }
+        let .Ok(cols) = try o.columns(g, b) else { bad += 1; continue }
+        for x in cols { if (try slab.read_column(g, x)).is_err() { bad += 1 } }
+    }
+    std.sys.Stdio.eprintln(if bad > 0 { "BLAME: the file. $bad columns are refused again in a fresh copy" } else if n > 0 { "BLAME: this computer's memory. $n bytes were wrong in the first copy, and a fresh copy is good" } else { "BLAME: the check. Both copies are the same, and it passes now" })
+}
+
+/// Checks every row in a file, finished or torn: right values, right place, no repeats. Given a
+/// promise the recorder made, also checks that exactly the promised rows are in the promised part.
+pub fn verify(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Unsupported, std.Malformed, std.Overflow } {
+    let g: Log = load(a[1])?
+    let all: Vec<u8> = std.sys.Fs.read(a[2])?
+    let to: u64 = if a.len() > 4 { std.num.parse_u64(a[3])? } else { 0 }
+    let promised: u64 = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 0 }
+    let t: u64 = std.perf.now_ns()
+    let slab.Recovered { data: f, o, .. } = slab.recover(all.clone())?
+    let open_us: u64 = (std.perf.now_ns() - t) / 1000
+    // Opened from the disk it has to be the same.
+    let p: slab.Part = slab.Part.load(a[2])?
+    defer slab.Part.close(move p)
+    let same: bool = p.o.says(o) && p.o.clean == o.clean && p.o.lost == o.lost && p.o.lost_blocks == o.lost_blocks && p.o.good_header == o.good_header && p.o.walked == o.walked
+    if !same { std.sys.Stdio.eprintln("OPENED FROM THE DISK IT'S DIFFERENT") }
+    // Whether every byte is right, padding and index parts too.
+    let r: slab.Report = slab.check_file(move all)?
+    let seen: Vec<Vec<u8>> = []
+    let top: Vec<u64> = []
+    let have: Vec<u64> = []
+    for _ in o.schemas { seen.push([]); top.push(0); have.push(0) }
+    let rows: u64 = 0; let kept: u64 = 0; let wrong: u64 = 0; let twice: u64 = 0; let refused: u64 = 0
+    for b in o.blocks {
+        let c: u64 = b.channel.to_u64()
+        if c >= SENSORS + 3 { wrong += 1; continue }
+        let .Ok(cols) = try o.columns(f, b) else { refused += 1; continue }
+        let got: slab.Rows = slab.Rows { n: b.rows.to_u64(), cols: [], still: false }
+        for x in cols { let .Ok(d) = try slab.read_column(f, x) else { refused += 1; break }; got.cols.push(move d) }
+        let exp: slab.Rows = slab.Rows.new(schema(c).kinds())
+        if got.cols.len() < exp.cols.len() { continue }
+        for j in 0..got.n {
+            let i: u64 = which_row(c, got.time(j).to_u64(), if c < SENSORS { got.cols[9].bits(j) } else { 0 })
+            if i > 1_000_000_000 { wrong += 1; continue }
+            row(g, c, i, mut exp)
+            if seen[c].len() <= i { seen[c].resize_u8(i + 4096, 0) }
+            if seen[c][i] != 0 { twice += 1 }
+            seen[c][i] = 1
+            top[c] = std.num.max(top[c], i + 1)
+            have[c] += 1
+        }
+        for k in 0..exp.cols.len() { if !got.cols[k].same(exp.cols[k]) { wrong += 1 } }
+        rows += got.n
+        if b.end() <= to { kept += got.n }
+    }
+    let whole: bool = true
+    for c in 0..have.len() { if have[c] != top[c] { whole = false } }
+    let broken: bool = promised > 0 && kept != promised
+    if broken { blame(a[2], f, to)? }
+    std.sys.Stdio.eprintln("clean=${o.clean} channels=${o.schemas.len()} blocks=${o.blocks.len()} rows=$rows complete=$whole wrong=$wrong twice=$twice refused_columns=$refused lost_bytes=${r.lost} lost_blocks=${o.lost_blocks} walked_bytes=${o.walked} bad_index=${r.bad_index} promised=$promised kept=$kept open_us=$open_us")
+    if wrong + twice > 0 || broken || !same { 1 } else { 0 }
+}
+
+/// Runs a live command, or answers nothing when `a` isn't one.
+pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } {
+    try {
+        if a.len() >= 6 && a[0] == "record" { return .Some(record(a)?) }
+        if a.len() >= 3 && a[0] == "verify" { return .Some(verify(a)?) }
+        .None
+    } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(slab.bench.tools.untouched(path, kind)); .Some(1) },
+        slab.Damaged { at } => { std.sys.Stdio.eprintln("damaged at $at"); .Some(1) },
+        slab.Unsupported { major, .. } => { std.sys.Stdio.eprintln("made by a newer version ($major)"); .Some(1) },
+        std.os.Errno { code } => { std.sys.Stdio.eprintln(slab.bench.tools.absent(a, code) ?? "That didn't work: ${std.os.Errno { code }.message()}."); .Some(1) },
+        std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("bad number"); .Some(2) },
+    }
+}

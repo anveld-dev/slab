@@ -1,0 +1,87 @@
+namespace slab
+
+/// Compare with the general reader, which orders ties by row ID and
+/// settles repeated IDs and static values.
+fn matches_history(p: Vec<Part>, n: Name, clock: str, mut kit: Kit) needs { std.os.Libc, Mem } fails { Damaged, std.os.Errno, Refused } {
+    let expected = between(p, n, clock, std.i64.MIN, std.i64.MAX)?
+    let got = track_rows(p, n, clock, mut kit)?
+    kit.shut()
+    if expected is .Some(rows) {
+        assert rows.n == got.n
+        if rows.n > 0 { assert rows.still == got.still && alike(rows, got) }
+    } else { assert got.n == 0 }
+}
+
+test "full plot histories preserve nulls, IDs, ties, nested columns and static values" {
+    provide { std.sys.Host, std.os.Libc, Mem, std.tasks.PoolTasks } {
+        let seed: u64 = 41806
+        let kit = Kit.new()
+        for round in 0u64..32 {
+            let shapes = [Field.new("x", "", .U32), any_field(2, mut seed), any_field(1, mut seed)]
+            shapes[1].name = "y"
+            shapes[2].name = "z"
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            for i in 0..1 + round % 2 { parts.push(Part.new(any_part(i + 1, shapes, mut seed)?)?) }
+            for path in ["/a", "/a/b", "/c", "/absent"] { for field in ["x", "y", "z"] { for clock in ["t", "u"] {
+                matches_history(parts, Name { path: path.clone(), field: field.clone(), ..a_name("x") }, clock, mut kit)?
+            } } }
+        }
+    }
+}
+
+test "a full plot reads blocks in time order and handles a tie at the batch boundary" {
+    provide { std.sys.Host, std.os.Libc, Mem, std.tasks.PoolTasks } {
+        let kit = Kit.new()
+        for tie in [false, true] {
+            let s = on_t("/a")
+            s.field("x", "", .U64)
+            let w = Writer.new(91, 31)
+            let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+            let channel = w.describe(s)?
+            // Write 137 blocks in reverse order, spanning two 64-page batches.
+            for i in 0u64..137 {
+                let k = 136 - i
+                let at: i64 = 1_798_000_000_000_000_037 + (k * 3).to_i64() - if tie && k == 64 { 1 } else { 0 }
+                let _ = w.add(channel, [Column.of_linear(.I64, 3, at.to_u64(), 1), Column.of_linear(.U64, 3, k * 3, 1)])?
+            }
+            w.close()?
+            let parts: Vec<Part> = [Part.new(w.take())?]
+            defer close_all(move parts)
+            matches_history(parts, a_name("x"), "t", mut kit)?
+            let rejected = try { let _ = track_rows_bounded(parts, a_name("x"), "t", 410, mut kit)?; false } catch { Refused { why } => why.contains("410"), _ => ? }
+            assert rejected
+            let r = track_rows_bounded(parts, a_name("x"), "t", 411, mut kit)?
+            assert r.n == 411 && r.cols[1].bits(410) == 410
+            assert r.time(0) == 1_798_000_000_000_000_037
+            if tie { assert r.time(191) == r.time(192) } else { assert r.cols[1].bits(192) == 192 }
+            kit.shut()
+        }
+    }
+}
+
+test "a plot refuses readings on inconsistent clocks or in different units" {
+    provide { std.sys.Host, std.os.Libc, Mem, std.tasks.PoolTasks } {
+        for change in ["unit", "clock", "neither"] {
+            let w = Writer.new(23, 64)
+            let which = w.record(Recording { app: "motor", name: "run", is_layout: false, notes: [] }, .None)?
+            for i in 0u64..2 {
+                let s = Schema.new("/bus")
+                s.recording = which
+                s.clock("t")
+                s.fields[0].unit = if i == 1 && change == "clock" { COUNT } else { ELAPSED }
+                s.field("voltage", if i == 1 && change == "unit" { "mV" } else { "V" }, .F64)
+                let c = w.describe(s)?
+                let _ = w.add(c, [Column.of_linear(.I64, 2, 2 * i, 1), Column.of_const(.F64, 2, std.f64.to_bits(21.0))])?
+            }
+            w.close()?
+            let parts: Vec<Part> = [Part.new(w.take())?]
+            defer close_all(move parts)
+            let kit = Kit.new()
+            let n = Name { path: "/bus", field: "voltage", app: "motor", recording: "run", is_layout: false }
+            let total: u64 = try { track_rows(parts, n, "t", mut kit)?.n } catch { Refused { .. } => 0, _ => ? }
+            kit.shut()
+            assert total == (if change == "neither" { 4 } else { 0 })
+        }
+    }
+}

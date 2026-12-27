@@ -1,0 +1,49 @@
+/// Channels that hold something other than readings. They're ordinary channels in every other way,
+/// so they get the same packing, check values, index and crash safety, and other files can add to
+/// them. A reader that doesn't know a role leaves the channel alone, and copies keep it.
+namespace slab
+
+/// Readings from the recording itself.
+pub const READINGS: u8 = 0
+/// Message definitions from other formats, one a row. See `message.blood`.
+pub const DEFINITIONS: u8 = 1
+
+/// What a row of message definitions holds.
+fn definition_fields() -> Vec<Field> { [Field.new("key", "", .U64), Field.new("name", "", .Text), Field.new("encoding", "", .Text), Field.new("data", "", .Bytes)] }
+
+/// Whether two fields hold the same kind of thing. Units and notes don't matter.
+fn Field.fits(a: Field, b: Field) -> bool {
+    if a.name != b.name || a.kind != b.kind || a.size != b.size || a.kids.len() != b.kids.len() { return false }
+    for i in 0..a.kids.len() { if !a.kids[i].fits(b.kids[i]) { return false } }
+    true
+}
+
+/// An empty channel for message definitions.
+pub fn Schema.of_definitions() -> Schema {
+    let s: Schema = Schema.new("")
+    s.role = DEFINITIONS
+    s.fields = definition_fields()
+    s
+}
+
+fn Schema.fits_role(s: Schema) -> bool {
+    if s.role != DEFINITIONS { return true }
+    let want: Vec<Field> = definition_fields()
+    if s.clocks != 0 || s.ids || s.fields.len() != want.len() { return false }
+    for i in 0..want.len() { if !s.fields[i].fits(want[i]) { return false } }
+    true
+}
+
+/// Some columns of a block, whole.
+fn Part.some(p: Part, k: Block, want: [u64], mut kit: Kit) -> Rows needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = p.page(k, false, mut kit)?
+    let whole: Vec<(u64, u64)> = []
+    let l: Loaded = p.pull(mut g, want, whole, false, mut kit)?
+    let r: Rows = Rows { n: k.rows.to_u64(), cols: [], still: k.still }
+    for i in 0..want.len { r.cols.push(l.rows_of(kit, l.tops[i], 0, r.n)) }
+    kit.done(move g, move l)
+    r
+}
+
+fn Column.text(c: Column, i: u64) -> str { std.text.from_utf8_slice(c.blob(i)) catch { std.Malformed { .. } => "" } }
+fn Column.push_text(mut c: Column, s: str) { c.push_blob(std.bytes.of_str(s)) }

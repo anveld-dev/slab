@@ -1,0 +1,36 @@
+namespace slab.artifacts
+
+test "an exporter that loses a race withdraws only its own products" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("autopsy-group")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (frame, report) = (d.join("frame.png")?, d.join("report.svg")?)
+        let a = Bundle.new()
+        a.stage(frame, [1, 2, 3], true)?
+        a.stage(report, [4, 5, 6], true)?
+        assert !std.sys.Fs.exists(frame)? && !std.sys.Fs.exists(report)?
+        create(report, [7, 8, 9])?
+        let done: Option<()> = try a.publish()
+        assert done.is_none()
+        Bundle.close(move a)
+        assert !std.sys.Fs.exists(frame)? && std.sys.Fs.read(report)? == [7, 8, 9]
+        assert std.sys.Fs.list(d.path())?.len() == 1
+    }
+}
+
+test "a replacement during rollback belongs to the other writer" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("autopsy-race")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = d.join("report")?
+        let group = Bundle.new()
+        group.stage(path, [1], true)?
+        group.stage(path, [2], true)?
+        let done: Option<()> = try group.publish()
+        assert done.is_none()
+        std.sys.Fs.write(path, [3])?
+        Bundle.close(move group)
+        assert std.sys.Fs.read(path)? == [3]
+        assert std.sys.Fs.list(d.path())?.len() == 1
+    }
+}

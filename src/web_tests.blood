@@ -1,0 +1,514 @@
+/// Reading over a network from a server that misbehaves.
+namespace slab
+
+priv const FINE: u64 = 0
+priv const CUT_SHORT: u64 = 1
+priv const HANGS_UP: u64 = 2
+priv const BUSY: u64 = 3
+priv const SILENT: u64 = 4
+priv const ONE_BY_ONE: u64 = 5
+priv const ONCE_ONLY: u64 = 6
+priv const WRONG_PLACE: u64 = 7
+priv const OTHER_SIZE: u64 = 8
+priv const OTHER_TAG: u64 = 9
+priv const GONE: u64 = 10
+priv const ALL_OF_IT: u64 = 11
+priv const TOO_FEW: u64 = 12
+priv const FLIPPED: u64 = 13
+priv const TOO_MANY: u64 = 14
+priv const NONSENSE: u64 = 15
+priv const BENT: u64 = 16
+priv const NEW_KEYS: u64 = 17
+priv const MOVES: u64 = 18
+priv const IN_CIRCLES: u64 = 19
+priv const OUT_IN_THE_OPEN: u64 = 20
+priv const RUNS_OUT: u64 = 21
+priv const TOO_OLD_FOR_US: u64 = 22
+
+/// How often a link that runs out can be used.
+priv const USES: u64 = 12
+/// The middle of the hour in which the test certificates are good.
+priv const NOON: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000_000_000_000 }
+priv const HOUR: tls.CertValidity = tls.CertValidity { not_before: std.time.Timestamp { ns: 1_799_998_200_000_000_000 }, not_after: std.time.Timestamp { ns: 1_800_001_800_000_000_000 } }
+
+fn test_key(n: u8) -> [u8; 32] { let k = [0u8; 32]; k[0] = 1; k[31] = n; k }
+fn test_number(n: u8) -> [u8; 16] { let k = [0u8; 16]; k[0] = 1; k[15] = n; k }
+
+/// Somebody who signs certificates. There's one for each `n`.
+fn a_signer(n: u8) -> Vec<u8> fails { tls.CertWriteError } { tls.cert_ca_p256(tls.CertAuthority { common_name: "slab test $n", key: test_key(n), serial: test_number(n), validity: HOUR })? }
+
+/// A server for `localhost` whose certificate was signed by the first.
+fn a_safe_server() -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let leaf: Vec<u8> = tls.cert_leaf_p256("localhost", HOUR, a_signer(1)?, test_key(1), test_key(9), test_number(9))?
+    let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(tls.cert_pem(leaf), tls.p256_pkcs8_pem(test_key(9))?, ["localhost"])?
+    let all: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+    all.push_linear(move id)
+    tls.TlsServer.from_config(tls.ServerConfig { identities: move all, fallback: .Some(0), alpn: ["http/1.1"], suites: [], groups: [] })?
+}
+
+/// Trusts one signer, and thinks it's `time`.
+fn trusting(signer: u8, time: std.time.Timestamp) -> Vec<Trust> fails { tls.CertWriteError, tls.CertRejected } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    roots.insert_der(a_signer(signer)?)?
+    let out: Vec<Trust> = Vec.new_linear<Trust>()
+    out.push_linear(Trust { roots: std.sync.Shared.new(move roots), secret: test_key(77), time, at: std.perf.now_ns() })
+    out
+}
+
+/// Somebody at the door. `clear` is what they've said, after taking off the lock if there is one.
+struct Guest { fd: std.os.Fd, greeting: Option<tls.ServerHandshake>, keys: Vec<tls.Session>, coming: std.bytes.Bytes, clear: std.bytes.Bytes, going: std.bytes.Bytes }
+
+fn Guest.leave(move g: Guest) needs { std.os.Libc } {
+    let Guest { fd, greeting, keys, .. } = move g
+    std.os.close_quiet(move fd)
+    if move greeting is .Some(hs) { let _ = hs.abort() }
+    for k in move keys { k.abort() }
+}
+
+fn Guest.flush(mut g: Guest) needs { std.os.Libc } fails { std.os.Errno } { std.os.send_all(g.fd, g.going)?; g.going.clear() }
+
+/// `None` when they've left, and nothing if they haven't finished asking.
+fn Guest.asks(mut g: Guest) -> Option<str> needs { std.os.Libc } {
+    try {
+        let n: u64 = g.coming.read_from_fd_upto(g.fd, 65_536)?
+        if n == 0 { return .None }
+        // Nobody would lock that up.
+        if g.keys.len() == 0 && std.bytes.starts_with(g.coming, std.bytes.of_str("GET /stop")) { return .Some("GET /stop") }
+        if std.mem.replace(mut g.greeting, .None) is .Some(hs) {
+            let next: Result<tls.ServerProgress, tls.Error> = try hs.step(mut g.coming, mut g.going)
+            let _ = try g.flush()
+            match move next {
+                .Ok(.NeedMore { hs: more }) => { if std.mem.replace(mut g.greeting, .Some(move more)) is .Some(x) { let _ = x.abort() } },
+                .Ok(.Established { session, .. }) => g.keys.push_linear(move session),
+                .Err(_) => return .None,
+            }
+        }
+        if g.greeting.is_some() { return .Some("") }
+        if g.keys.len() == 0 { g.clear.push_bytes(g.coming); g.coming.clear() }
+        else { loop { match g.keys[0].open(mut g.coming, mut g.clear, mut g.going)? { .NeedMore => { break }, .PeerClosed => return .None, _ => {} } } }
+        g.flush()?
+        let text: str = std.text.from_utf8_slice(g.clear)?
+        if !text.ends_with("\r\n\r\n") { return .Some("") }
+        g.clear.clear()
+        .Some(text)
+    } catch { _ => .None }
+}
+
+fn Guest.say(mut g: Guest, what: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    if g.keys.len() == 0 { std.os.send_all(g.fd, what)?; return }
+    g.going.reserve(tls.sealed_len(what.len))
+    let _ = g.keys[0].seal(what, mut g.going)
+    g.flush()?
+}
+
+/// What a server is up to: from request `from` on it plays `trick`, `times` times.
+@derive(Copy)
+struct Plot { trick: u64, from: u64, times: u64, safe: bool }
+
+/// Serves one file until it's asked for `/stop`. Returns how many bytes of the file it has sent.
+fn a_server(door: std.os.Fd, data: Vec<u8>, p: Plot) -> u64 needs { std.os.Libc } {
+    serve_badly(door, data, p) catch { _ => 0 }
+}
+
+fn serve_badly(door: std.os.Fd, data: Vec<u8>, p: Plot) -> u64 needs { std.os.Libc } fails { std.os.Errno, tls.CertWriteError, tls.ServerConfigError } {
+    let open: Vec<Option<Guest>> = Vec.new_linear<Option<Guest>>()
+    defer all_leave(move open)
+    let lock: tls.TlsServer = a_safe_server()?
+    defer lock.close()
+    let (sent, asked, played): (u64, u64, u64) = (0, 0, 0)
+    // The link that works at the moment, and how often it was used.
+    let (link, used): (u64, u64) = (0, 0)
+    loop {
+        let set: std.os.PollBatch = std.os.poll_batch(door.borrow().raw_fd(), std.os.POLLIN)
+        let who: Vec<u64> = [0]
+        for i in 0..open.len() { if open[i] is .Some(g) { if who.len() < 16 { set.items[who.len()] = std.os.PollFd.new(g.fd.borrow(), std.os.POLLIN); who.push(i) } } }
+        let _ = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(who.len()), 5000)?
+        if set.items[0].revents != 0 {
+            let fd: std.os.Fd = std.os.accept(door)?
+            let greeting: Option<tls.ServerHandshake> = if p.safe { .Some(lock.handshake(test_key(open.len().to_u8()))) } else { .None }
+            open.push_linear(.Some(Guest { fd: move fd, greeting: move greeting, keys: Vec.new_linear<tls.Session>(), coming: std.bytes.Bytes.new(), clear: std.bytes.Bytes.new(), going: std.bytes.Bytes.new() }))
+        }
+        for j in 1..who.len() {
+            if set.items[j].revents == 0 { continue }
+            let .Some(g) = std.mem.replace(mut open[who[j]], .None) else { continue }
+            let more: bool = false
+            if p.trick == TOO_OLD_FOR_US {
+                let _ = try g.coming.read_from_fd_upto(g.fd, 65_536)
+                let over: bool = std.bytes.starts_with(g.coming, std.bytes.of_str("GET /stop"))
+                // "That version of the protocol? No."
+                let _ = try std.os.send_all(g.fd, [21u8, 3, 3, 0, 2, 2, 70])
+                g.leave()
+                if over { return sent }
+                continue
+            }
+            if g.asks() is .Some(text) {
+                if text.starts_with("GET /stop") { g.leave(); return sent }
+                if text == "" { more = true } else {
+                    assert text.starts_with("GET /") && text.contains(" HTTP/1.1\r\nHost: localhost:") && text.contains("\r\nRange: bytes=")
+                    let r: str = text.split("Range: bytes=")[1].split("\r\n")[0].clone()
+                    let (a, b) = (std.num.parse_u64(r.split("-")[0]) ?? 0, std.num.parse_u64(r.split("-")[1]) ?? 0)
+                    let host: str = text.split("Host: ")[1].split("\r\n")[0].clone()
+                    let path: str = text.split(" ")[1].clone()
+                    asked += 1
+                    let play: u64 = if asked > p.from && played < p.times { played += 1; p.trick } else { FINE }
+                    if path == "/a/file.slab" && (p.trick == MOVES || p.trick == RUNS_OUT || play == IN_CIRCLES || play == OUT_IN_THE_OPEN) {
+                        if p.trick == MOVES && used == USES { link += 1; used = 0 }
+                        // As long as the ones Amazon signs, and longer.
+                        let to: str = if play == IN_CIRCLES { path.clone() } else if play == OUT_IN_THE_OPEN { "http://$host/b/$link" } else { "https://$host/b/$link?with=${"a-signature-".repeat(200)}" }
+                        more = (try g.say(std.bytes.of_str("HTTP/1.1 302 Found\r\nLocation: ${if p.safe { to.clone() } else { to.replace("https:", "http:") }}\r\nContent-Length: 0\r\n\r\n"))).is_ok()
+                    } else if path.starts_with("/b/") && (used == USES || !path.starts_with("/b/$link?")) {
+                        more = (try g.say(std.bytes.of_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))).is_ok()
+                    } else {
+                        assert path == "/a/file.slab" || path.starts_with("/b/")
+                        if path.starts_with("/b/") { used += 1 }
+                        more = answer(mut g, data, a, b + 1, play, mut sent) catch { _ => false }
+                    }
+                }
+            }
+            if more { if std.mem.replace(mut open[who[j]], .Some(move g)) is .Some(x) { x.leave() } } else { g.leave() }
+        }
+    }
+}
+
+fn all_leave(move v: Vec<Option<Guest>>) needs { std.os.Libc } { for x in move v { if move x is .Some(g) { g.leave() } } }
+
+/// Whether the connection can be used again.
+fn answer(mut g: Guest, data: Vec<u8>, a: u64, upto: u64, play: u64, mut sent: u64) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let b: u64 = std.num.min(upto, data.len())
+    assert a < b
+    if play == HANGS_UP { return false }
+    if play == SILENT { return true }
+    if play == BUSY { g.say(std.bytes.of_str("HTTP/1.1 503 Slow Down\r\nContent-Length: 4\r\n\r\nwait"))?; return true }
+    if play == GONE { g.say(std.bytes.of_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))?; return true }
+    if play == NONSENSE { g.say(std.bytes.of_str("220 mail.example.com ready\r\n\r\n"))?; return true }
+    let size: u64 = data.len() + (if play == OTHER_SIZE { 1 } else { 0 })
+    let shift: u64 = if play == WRONG_PLACE { 1 } else { 0 }
+    let long: u64 = b - a - (if play == TOO_FEW { 1 } else { 0 })
+    let tag: str = if play == OTHER_TAG { "new" } else { "old" }
+    let last: str = if play == ONCE_ONLY { "Connection: Close\r\n" } else { "" }
+    // Names in any case, and some that don't matter.
+    let head: str = if play == ALL_OF_IT { "HTTP/1.1 200 OK\r\nContent-Length: ${data.len()}\r\n\r\n" } else { "HTTP/1.1 206 Partial Content\r\nServer: x\r\ncontent-RANGE:  bytes ${a + shift}-${b - 1 + shift}/$size\r\n${last}Content-Length: $long\r\nETag: \"$tag\"\r\n\r\n" }
+    let body: Vec<u8> = if play == ALL_OF_IT { data.clone() } else { data[a..a + long].to_vec() }
+    if play == FLIPPED { body[body.len() / 2] ^= 4 }
+    if play == TOO_MANY { body.push(7) }
+    if play == ONE_BY_ONE { for x in std.bytes.of_str(head) { g.say([x])? } } else { g.say(std.bytes.of_str(head))? }
+    if play == NEW_KEYS && g.keys.len() > 0 { let _ = g.keys[0].update_keys(.Requested, mut g.going); g.flush()? }
+    if play == BENT && g.keys.len() > 0 {
+        // Changed after it was locked, as on a bad cable.
+        g.going.reserve(tls.sealed_len(body.len()))
+        let _ = g.keys[0].seal(body, mut g.going)
+        let middle: u64 = g.going.len() / 2
+        let one = g.going.slice_mut(middle, middle + 1)
+        one[0] ^= 4
+        g.flush()?
+        return true
+    }
+    let part: u64 = if play == CUT_SHORT { body.len() / 2 } else { body.len() }
+    g.say(body[0..part])?
+    sent += part
+    play != CUT_SHORT && play != ONCE_ONLY
+}
+
+fn stop(port: u16) needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.tcp_connect_addr(std.sys.SocketAddr.localhost(port), .None) catch { _ => return }
+    let _ = try std.os.send_all(fd, std.bytes.of_str("GET /stop HTTP/1.1\r\n\r\n"))
+    std.os.close_quiet(move fd)
+}
+
+fn far_away(port: u16, patience: i32, safe: bool) -> Part needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    Part.from(near_by(port, patience, safe)?)?
+}
+
+fn near_by(port: u16, patience: i32, safe: bool) -> Source needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno } {
+    let at: Address = Address.read("${if safe { "https" } else { "http" }}://localhost:$port/a/file.slab")?
+    let w: Web = Web.new(at, if safe { trusting(1, NOON) catch { _ => fail std.os.Errno { code: NO_ROOTS } } } else { Vec.new_linear<Trust>() }, patience)
+    try { w.find()? } catch { std.os.Errno { code } => { Web.close(move w); fail std.os.Errno { code } } }
+    Source.web(move w)
+}
+
+/// 0 if everything came back right, 1 for damage, 2 for wrong bytes, or the system's code.
+fn read_all(port: u16, data: Vec<u8>, patience: i32, safe: bool) -> i32 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } {
+    try {
+        let near: Part = Part.new(data.clone())?
+        defer Part.close(move near)
+        let p: Part = far_away(port, patience, safe)?
+        defer Part.close(move p)
+        for i in 0..p.o.blocks.len() {
+            let k: Block = p.o.blocks[i]
+            let (x, y) = (p.everything(k)?, near.everything(near.o.blocks[i])?)
+            for c in 0..x.len() { if !x[c].same(y[c]) { return 2 } }
+            if i % 3 == 0 { p.fd.forget() }
+        }
+        return 0
+    } catch { std.os.Errno { code } => { return code }, _ => { return 1 } }
+}
+
+/// Plays every trick on one file. `finished` says whether it has the layout that opens in one trip.
+fn all_tricks(file: Vec<u8>, finished: bool, safe: bool) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.sys.IoError, std.os.Errno } {
+    let all: u64 = std.u64.MAX
+    // The trick, how often, and what should come of it.
+    let (reset, proto): (i32, i32) = (std.os.ECONNRESET, std.os.EPROTO)
+    let plan: Vec<(u64, u64, i32)> = [
+        (FINE, 0, 0), (CUT_SHORT, 3, 0), (CUT_SHORT, 6, 0), (HANGS_UP, 3, 0), (HANGS_UP, all, reset), (BUSY, 2, 0), (BUSY, all, std.os.EBUSY), (SILENT, 1, 0), (SILENT, all, std.os.ETIMEDOUT),
+        (ONE_BY_ONE, all, 0), (ONCE_ONLY, all, 0), (WRONG_PLACE, 1, proto), (OTHER_SIZE, 1, CHANGED), (OTHER_TAG, 1, CHANGED), (GONE, 1, std.os.ENOENT), (ALL_OF_IT, 1, NO_PARTS),
+        (TOO_FEW, 1, proto), (FLIPPED, 1, 1), (NONSENSE, 1, proto), (TOO_MANY, 1, proto),
+        (MOVES, all, 0), (IN_CIRCLES, all, std.os.ELOOP), (RUNS_OUT, all, std.os.EACCES),
+    ]
+    if safe { plan.push((BENT, 2, 0)); plan.push((BENT, all, reset)); plan.push((NEW_KEYS, all, 0)); plan.push((OUT_IN_THE_OPEN, all, std.os.EPERM)); plan.push((TOO_OLD_FOR_US, 1, std.os.EPROTONOSUPPORT)) }
+    for x in plan {
+        // From the very first request, and once the file is open.
+        for from in [0u64, 1] {
+            let (trick, times, want) = x
+            // Half of 1 MB is progress. Half of a small block, five times in a row, isn't.
+            if times == 6 && from == 1 { want = reset }
+            // Nothing to compare the first reply with yet.
+            if from == 0 && (trick == OTHER_SIZE || trick == OTHER_TAG) { continue }
+            let door: std.os.Fd = std.os.tcp_listen(0x7F00_0001, 0, 16)?
+            defer std.os.close_quiet(move door)
+            let port: u16 = std.sys.Net.local_port(door)?
+            let got: i32 = -1
+            scope {
+                let s = fork { a_server(door, file, Plot { trick, from, times, safe }) }
+                got = read_all(port, file, 200, safe)
+                stop(port)
+                let _ = std.tasks.Task.join_ok(move s)
+            }
+            // A byte too many only shows when the connection is used again. An unfinished file whose index is
+            // damaged can still be read from front to back.
+            let right: bool = got == want || (got == 0 && (trick == TOO_MANY || (trick == FLIPPED && from == 1 && !finished)))
+            if !right { std.os.eprint("trick $trick, $times times, from $from: $got, not $want\n")? }
+            assert right
+        }
+    }
+}
+
+test "a server that misbehaves is asked again, or refused, and never believed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let packed: Vec<u8> = seal_front(big_file()?)?
+        assert packed.len() > PREVIEW + 200_000
+        all_tricks(packed, true, false)?
+    }
+}
+
+test "the same over HTTPS" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } { all_tricks(seal_front(big_file()?)?, true, true)? }
+}
+
+test "a server that can't be reached in one place is looked for in the next" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let data: Vec<u8> = Vec.zeroed_u8(100)
+        let door: std.os.Fd = std.os.tcp_listen(0x7F00_0001, 0, 16)?
+        defer std.os.close_quiet(move door)
+        let port: u16 = std.sys.Net.local_port(door)?
+        let (fine, late, nobody): (i32, i32, i32) = (-1, -1, -1)
+        scope {
+            let s = fork { a_server(door, data, Plot { trick: FINE, from: 0, times: 0, safe: false }) }
+            provide { std.sys.Dns.Memory } {
+                // The first is never anybody's, so there's no answer. Nothing listens at the second, and it says so.
+                std.sys.DnsTable.set("localhost", ["192.0.2.1", "127.0.0.2", "127.0.0.1"])
+                fine = try { Source.close(near_by(port, 200, false)?); 0 } catch { std.os.Errno { code } => code }
+                std.sys.DnsTable.set("localhost", ["127.0.0.2", "127.0.0.3"])
+                late = try { Source.close(near_by(port, 200, false)?); 0 } catch { std.os.Errno { code } => code }
+                std.sys.DnsTable.clear()
+                nobody = try { Source.close(near_by(port, 200, false)?); 0 } catch { std.os.Errno { code } => code }
+            }
+            stop(port)
+            let _ = std.tasks.Task.join_ok(move s)
+        }
+        assert fine == 0 && late == std.os.ECONNREFUSED && nobody == std.os.EHOSTUNREACH
+    }
+}
+
+/// What comes of opening the file over HTTPS, trusting that signer and thinking it's that time.
+fn believed(signer: u8, time: std.time.Timestamp, name: str) -> i32 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.sys.IoError, std.os.Errno, tls.CertWriteError, tls.CertRejected } {
+    let door: std.os.Fd = std.os.tcp_listen(0x7F00_0001, 0, 16)?
+    defer std.os.close_quiet(move door)
+    let port: u16 = std.sys.Net.local_port(door)?
+    let got: i32 = -1
+    let data: Vec<u8> = Vec.zeroed_u8(100)
+    let w: Web = Web.new(Address.read("https://$name:$port/a/file.slab")?, trusting(signer, time)?, 200)
+    scope {
+        let s = fork { a_server(door, data, Plot { trick: FINE, from: 0, times: 0, safe: true }) }
+        got = try { w.find()?; 0 } catch { std.os.Errno { code } => code }
+        stop(port)
+        // Nothing of the file goes out before the server is known to be the right one.
+        if (std.tasks.Task.join_ok(move s) == 0) == (got == 0) { got = -2 }
+    }
+    Web.close(move w)
+    got
+}
+
+test "only the right server is believed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let hour: i64 = 3_600_000_000_000
+        assert believed(1, NOON, "localhost")? == 0
+        assert believed(2, NOON, "localhost")? == NOT_THEM
+        assert believed(1, NOON, "127.0.0.1")? == NOT_THEM
+        assert believed(1, std.time.Timestamp { ns: NOON.ns + hour }, "localhost")? == TOO_OLD
+        assert believed(1, std.time.Timestamp { ns: NOON.ns - hour }, "localhost")? == TOO_OLD
+        // Every connection gets its own random bytes, and they can't be told from the last ones.
+        let t: Vec<Trust> = trusting(1, NOON)?
+        let seen: Set<Vec<u8>> = Set.new()
+        for _ in 0u64..100 { assert seen.insert(t[0].fresh().to_vec()) && !seen.contains(t[0].secret.to_vec()) }
+        for x in move t { x.close() }
+    }
+}
+
+test "the same for a file that isn't finished" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } { all_tricks(big_file()?, false, false)? }
+}
+
+
+fn any_order(port: u16, data: Vec<u8>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let seed: u64 = 90210
+    let f: Source = near_by(port, 5000, false)?
+    defer Source.close(move f)
+    assert f.size()? == data.len()
+    for round in 0u64..40 {
+        f.forget()
+        let mine: Vec<(u64, u64)> = [(0, PREVIEW)]
+        for _ in 0u64..1 + next_rand(mut seed) % 4 {
+            let ask: Vec<(u64, u64)> = []
+            for _ in 0u64..next_rand(mut seed) % (if round % 5 == 0 { 40 } else { 5 }) {
+                let a: u64 = next_rand(mut seed) % data.len()
+                let b: u64 = std.num.min(data.len(), a + next_rand(mut seed) % (if round % 3 == 0 { 9_000_000 } else { 90_000 }))
+                if a < b { ask.push((a, b)); mine.push((a, b)) }
+            }
+            f.ask(ask)?
+            for _ in 0u64..next_rand(mut seed) % 8 {
+                let a: u64 = next_rand(mut seed) % data.len()
+                let n: u64 = std.num.min(next_rand(mut seed) % 300_000, data.len() - a)
+                if n > 0 { mine.push((a, a + n)) }
+                assert f.fetch(a, n)? == data[a..a + n].to_vec()
+            }
+            // Now and then, change our mind while it's all still on its way.
+            if next_rand(mut seed) % 3 == 0 { f.forget(); continue }
+            for r in ask { assert f.fetch(r.0, r.1 - r.0)? == data[r.0..r.1].to_vec() }
+        }
+        // Once more, now that it's all here.
+        for r in joined(mine.clone()) { assert f.fetch(r.0, r.1 - r.0)? == data[r.0..r.1].to_vec() }
+    }
+    let (past, wild): (Option<Vec<u8>>, Option<Vec<u8>>) = (try f.fetch(data.len() - 5, 6), try f.fetch(std.u64.MAX - 3, 2))
+    assert past.is_none() && wild.is_none()
+}
+
+/// The server closes every connection after one reply and says so. Nothing should be sent down a closed one.
+fn one_reply_each(port: u16, data: Vec<u8>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let f: Source = near_by(port, 5000, false)?
+    defer Source.close(move f)
+    let ask: Vec<(u64, u64)> = []
+    for i in 0u64..24 { ask.push((2_000_000 + i * 900_000, 2_000_100 + i * 900_000)) }
+    f.ask(ask)?
+    for r in ask { assert f.fetch(r.0, r.1 - r.0)? == data[r.0..r.1].to_vec() }
+    let w: Web = f.take()?
+    let tries: u32 = 0
+    for p in w.pieces { tries += p.tries }
+    f.put(move w)
+    assert tries == 0
+}
+
+fn piece_by_piece(port: u16, data: Vec<u8>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let f: Source = near_by(port, 5000, false)?
+    defer Source.close(move f)
+    for x in 0u64..200 { f.ask([(PREVIEW / 2 + x * 100_000, PREVIEW / 2 + (x + 2) * 100_000)])? }
+    assert f.fetch(0, 20_000_000)? == data[0..20_000_000].to_vec()
+    f.ask([(0, data.len())])?
+    assert f.fetch(0, data.len())? == data
+}
+
+test "from a server, any bytes in any order, and none of them twice" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let seed: u64 = 414
+        let data: Vec<u8> = Vec.zeroed_u8(24_000_000)
+        for i in 0..data.len() / 8 { std.bytes.store_u64_le(mut data.items, i * 8, next_rand(mut seed)) }
+        for go in 0..3 {
+            let door: std.os.Fd = std.os.tcp_listen(0x7F00_0001, 0, 16)?
+            defer std.os.close_quiet(move door)
+            let port: u16 = std.sys.Net.local_port(door)?
+            let (sent, fine): (u64, bool) = (0, false)
+            scope {
+                let s = fork { a_server(door, data, Plot { trick: if go == 2 { ONCE_ONLY } else { FINE }, from: 0, times: std.u64.MAX, safe: false }) }
+                let ok: Option<()> = try { if go == 0 { any_order(port, data)? } else if go == 1 { piece_by_piece(port, data)? } else { one_reply_each(port, data)? } }
+                fine = ok.is_some()
+                stop(port)
+                sent = std.tasks.Task.join_ok(move s)
+            }
+            assert fine && (go != 1 || sent == data.len())
+        }
+    }
+}
+
+fn same_sums(near: Part, port: u16) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let p: Part = far_away(port, 5000, false)?
+    defer Part.close(move p)
+    let pool: ParPool = ParPool.new()
+    for threads in [1u64, 2, 4] {
+        let (want, w1) = scan_par(near, threads, false, mut pool)?
+        release_scan(move w1, mut pool)
+        let (got, w2) = scan_par(p, threads, false, mut pool)?
+        release_scan(move w2, mut pool)
+        if got != want || got == 0 { return false }
+        p.fd.forget()
+    }
+    true
+}
+
+test "several threads can share a recording that's far away" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let packed: Vec<u8> = seal_front(big_file()?)?
+        let near: Part = Part.new(packed.clone())?
+        defer Part.close(move near)
+        let door: std.os.Fd = std.os.tcp_listen(0x7F00_0001, 0, 16)?
+        defer std.os.close_quiet(move door)
+        let port: u16 = std.sys.Net.local_port(door)?
+        let ok: Option<bool> = .None
+        scope {
+            let s = fork { a_server(door, packed, Plot { trick: FINE, from: 0, times: 0, safe: false }) }
+            ok = try same_sums(near, port)
+            stop(port)
+            let _ = std.tasks.Task.join_ok(move s)
+        }
+        assert ok == .Some(true)
+    }
+}
+
+test "how requests are split and joined" {
+    let seed: u64 = 5
+    for round in 0u64..3000 {
+        let v: Vec<(u64, u64)> = []
+        for _ in 0u64..next_rand(mut seed) % 30 { let a: u64 = next_rand(mut seed) % 60_000_000; v.push((a, a + next_rand(mut seed) % (if round % 2 == 0 { 20_000_000 } else { 400_000 }))) }
+        let j: Vec<(u64, u64)> = joined(v.clone())
+        for i in 1..j.len() { assert j[i].0 > j[i - 1].1 }
+        for r in v { if r.0 < r.1 { let ok: bool = false; for x in j { ok = ok || (x.0 <= r.0 && r.1 <= x.1) }; assert ok } }
+        let b: Vec<(u64, u64)> = bridged(j.clone())
+        let (had, has): (u64, u64) = (0, 0)
+        for x in j { had += x.1 - x.0 }
+        for x in b { has += x.1 - x.0 }
+        for r in j { let ok: bool = false; for x in b { ok = ok || (x.0 <= r.0 && r.1 <= x.1) }; assert ok }
+        assert has >= had && (j.len() > 8 || b == j)
+        // Up to 5 MB for nothing, for each round of requests it saves.
+        assert has - had <= WASTE * ((j.len() + 7) / 8 - (b.len() + 7) / 8)
+        // The parts fit together again, in at most eight, and none is tiny unless it was to begin with.
+        let s: Vec<(u64, u64)> = shared_out(b)
+        assert joined(s.clone()) == b && (s.len() == b.len() || s.len() <= 8)
+        if s.len() > b.len() { for x in s { let whole: bool = false; for y in b { whole = whole || y == x }; assert whole || x.1 - x.0 >= 1_700_000 } }
+        if b.len() < 8 { for x in b { assert s.len() == 8 || (x.1 - x.0) < 4_000_000 || s.len() > b.len() } }
+    }
+    assert read_reply("HTTP/1.1 206 X\r\nContent-Range: bytes 5-9/x\r\n\r\n").is_none() && read_reply("HTTP/1.1 206 X\r\nContent-Length: -1\r\n\r\n").is_none() && read_reply("nope").is_none()
+}
+
+test "addresses, and where they lead" {
+    for x in ["ftp://a/b", "a/b", "http:///b", "https://?a", "http://a:0/b", "http://a:99999/b", "http://a/b c", "http://a/b\r\nX: y", "https://me:word@a/b", "https://"] { assert (try Address.read(x)).is_err() }
+    let whole: Vec<(str, Address)> = [
+        ("http://a.b:81/c/d?e=f", Address { safe: false, name: "a.b", port: 81, host: "a.b:81", path: "/c/d?e=f" }),
+        ("http://[::1]:9/x", Address { safe: false, name: "::1", port: 9, host: "[::1]:9", path: "/x" }),
+        ("http://a", Address { safe: false, name: "a", port: 80, host: "a", path: "/" }),
+        ("https://a.b/c#d", Address { safe: true, name: "a.b", port: 443, host: "a.b", path: "/c" }),
+        ("https://a?b=/c", Address { safe: true, name: "a", port: 443, host: "a", path: "/?b=/c" }),
+    ]
+    for x in whole { assert Address.read(x.0)? == x.1 }
+    let at: Address = Address.read("https://a.b:81/c/d?e=/f")?
+    for x in [("https://x/y", "https://x/y"), ("//x/y", "https://x/y"), ("/y?z", "https://a.b:81/y?z"), ("y", "https://a.b:81/c/y"), ("?z=http://q", "https://a.b:81/c/d?z=http://q")] { assert at.next(x.0)? == Address.read(x.1)? }
+    // To HTTPS is fine. Away from it isn't.
+    assert Address.read("http://a/b")?.next("https://x/y")?.safe && (try at.next("http://x/y")).err() == .Some(std.os.Errno { code: std.os.EPERM })
+}

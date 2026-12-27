@@ -1,0 +1,190 @@
+/// A file that keeps what a program said, one JSON object to a line, through crashes and restarts.
+///
+/// It knows nothing about rules or recordings. This is what it promises:
+///
+/// - One writer at a time. The lock is on the file itself, and it's held before the file has a name.
+/// - What `commit` returned from is on the disk. The line that ends a commit is the last one written, so whatever
+///   comes after the last such line was never acknowledged to anyone.
+/// - Every line carries its number and a SHA-256 over the line before it and itself. A line that was changed,
+///   lost or moved doesn't fit any more, and then nothing is read or written.
+/// - Only an incomplete last line can come from a write that was cut off. It's never taken for damage, and
+///   damage is never taken for it.
+namespace slab.journal
+
+/// The longest line that's written, and so the longest that has to be read. It keeps a file that isn't a journal from
+/// filling the memory.
+priv const LONGEST: u64 = 16_777_216
+priv const STEP: u64 = 262_144
+priv const NUMBER: str = ",\"seq\":"
+priv const CHECK: str = ",\"check\":\""
+
+pub linear struct Journal {
+    fd: std.os.Fd
+    path: str
+    file: Option<std.sys.FileId>
+    /// Up to where the file is good, and what goes into the next line.
+    end: u64
+    seq: u64
+    chain: str
+    /// Lines that aren't in the file yet.
+    pending: Vec<u8>
+    /// One of them couldn't be read back.
+    too_long: bool
+    /// While reading: how long the file is, what's been read of it, and how much of that has been used.
+    size: u64
+    ahead: Vec<u8>
+    used: u64
+    /// The end of the last whole commit.
+    kept: (u64, u64, str)
+}
+
+/// A line without its number and check, which are the same every time, and as it is in the file.
+pub struct Line { pub body: str, pub seq: u64, pub text: str }
+
+fn bad(path: str, what: str) -> slab.Refused { slab.Refused { why: "The journal $path $what" } }
+
+fn failed(path: str, what: str, code: i32) -> slab.Refused { slab.Refused { why: "Can't $what the journal $path. ${std.os.Errno { code }.message()}." } }
+
+/// Adds the number and the check to a JSON object. `chain` is the check of the line before.
+fn sealed(body: str, seq: u64, chain: str) -> (str, str) {
+    let front: str = "${body[0..body.len() - 1]}$NUMBER$seq"
+    let check: str = slab.artifacts.hex(std.crypto.sha256(std.bytes.of_str("$chain$front")))
+    ("$front$CHECK$check\"}", check)
+}
+
+fn lock(fd: std.os.Fd, path: str) needs { std.os.Libc } fails { slab.Refused } {
+    std.os.flock(fd, .ExclusiveNonBlocking) catch { std.os.Errno { code } => {
+        if code == std.os.EAGAIN { fail bad(path, "is in use. Something else is following into it.") }
+        fail failed(path, "lock", code)
+    } }
+}
+
+/// Makes a journal with one line in it. It gets its name once it's whole and locked, and never takes the place of
+/// another file.
+pub fn create(path: str, body: str) -> Journal needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { slab.Refused, std.sys.IoError, std.os.Errno } {
+    let (text, chain) = sealed(body, 0, "")
+    if text.len() > LONGEST { fail bad(path, "would start with a line that's too long to read back. Nothing was made.") }
+    let draft: str = "$path.${slab.artifacts.hex(std.sys.Random.bytes(6)?)}.part"
+    let fd: std.os.Fd = std.os.open(draft, std.os.O_RDWR | std.os.O_APPEND | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o644) catch { std.os.Errno { code } => { fail failed(path, "make", code) } }
+    defer std.os.unlink_quiet(draft)
+    errdefer std.os.close_quiet(move fd)
+    lock(fd, path)?
+    std.os.write_all(fd, std.bytes.of_str("$text\n")) catch { std.os.Errno { code } => { fail failed(path, "write", code) } }
+    std.os.sync(fd) catch { std.os.Errno { code } => { fail failed(path, "save", code) } }
+    std.os.link(draft, path) catch { std.os.Errno { code } => {
+        if code == std.os.EEXIST { fail bad(path, "is already there. Add --resume to go on with it, or choose a new name.") }
+        fail failed(path, "name", code)
+    } }
+    std.os.sync_dir(slab.folder_of(path)) catch { std.os.Errno { code } => { fail failed(path, "save the name of", code) } }
+    let file = std.sys.Fs.stat_fd(fd)?.file_id()
+    let end: u64 = text.len() + 1
+    Journal { fd: move fd, path: path.clone(), file, end, seq: 1, chain: chain.clone(), pending: [], too_long: false, size: end, ahead: [], used: 0, kept: (end, 1, chain) }
+}
+
+/// Opens a journal to go on with it. Read it with `next` first. Nothing is changed before `cut`.
+pub fn open(path: str) -> Journal needs { std.sys.Fs, std.os.Libc } fails { slab.Refused, std.sys.IoError } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDWR | std.os.O_APPEND | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0) catch { std.os.Errno { code } => {
+        if code == std.os.ENOENT { fail bad(path, "isn't there. Leave out --resume to start it.") }
+        if code == std.os.ELOOP { fail bad(path, "is a link. Name the file itself.") }
+        fail failed(path, "open", code)
+    } }
+    errdefer std.os.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File { fail bad(path, "isn't a regular file.") }
+    lock(fd, path)?
+    // Whoever held the lock may have added to it since.
+    stat = std.sys.Fs.stat_fd(fd)?
+    still_there(path, stat.file_id(), stat.len)?
+    Journal { fd: move fd, path: path.clone(), file: stat.file_id(), end: 0, seq: 0, chain: "", pending: [], too_long: false, size: stat.len, ahead: [], used: 0, kept: (0, 0, "") }
+}
+
+pub fn Journal.close(move j: Journal) needs { std.os.Libc } {
+    let Journal { fd, .. } = move j
+    std.os.close_quiet(move fd)
+}
+
+/// The next line, or nothing if what's left isn't a whole one.
+pub fn Journal.next(mut j: Journal) -> Option<Line> needs { std.sys.Fs } fails { slab.Refused, std.sys.IoError } {
+    let from: u64 = j.used
+    loop {
+        while from < j.ahead.len() && j.ahead[from] != '\n' { from += 1 }
+        if from < j.ahead.len() { break }
+        if from - j.used > LONGEST { fail bad(j.path, "has a line that's too long to be one of ours. Nothing was changed.") }
+        let at: u64 = j.end + (from - j.used)
+        if at == j.size { return .None }
+        let rest: Vec<u8> = j.ahead.slice(j.used, from)
+        rest.push_bytes(std.sys.Fs.read_exact_at(j.fd, at, std.num.min(STEP, j.size - at))?)
+        from -= j.used
+        j.used = 0
+        j.ahead = move rest
+    }
+    let .Some(line) = j.fitting(j.ahead[j.used..from]) else { fail bad(j.path, "is damaged at line ${j.seq + 1}, or isn't a journal. Nothing was changed.") }
+    j.end += from + 1 - j.used
+    j.used = from + 1
+    j.chain = line.text[line.text.len() - 66..line.text.len() - 2].clone()
+    j.seq += 1
+    .Some(line)
+}
+
+/// A line, if it's the one that belongs here. Making it again from what's in it leaves no room for differences.
+fn Journal.fitting(j: Journal, b: [u8]) -> Option<Line> {
+    let text: str = std.bytes.to_str(b) ?? ""
+    let tail: u64 = NUMBER.len() + "${j.seq}".len() + CHECK.len() + 66
+    if text.len() <= tail || !text.is_char_boundary(text.len() - tail) { return .None }
+    let body: str = "${text[0..text.len() - tail]}}"
+    if sealed(body, j.seq, j.chain).0 != text { return .None }
+    .Some(Line { body, seq: j.seq, text })
+}
+
+/// Everything read so far belongs to whole commits.
+pub fn Journal.keep(mut j: Journal) { j.kept = (j.end, j.seq, j.chain.clone()) }
+
+/// Takes off what comes after the last whole commit, and gives back how many bytes that was. From here on lines can
+/// be added.
+pub fn Journal.cut(mut j: Journal) -> u64 needs { std.sys.Fs, std.os.Libc } fails { slab.Refused } {
+    still_there(j.path, j.file, j.size)?
+    if j.kept.1 == 0 { fail bad(j.path, "has no validated header. Nothing was changed.") }
+    let extra: u64 = j.size - j.kept.0
+    j.end = j.kept.0
+    j.seq = j.kept.1
+    j.chain = j.kept.2.clone()
+    j.size = j.end
+    j.ahead = []
+    j.used = 0
+    if extra > 0 { std.os.ftruncate(mut j.fd, j.end) catch { std.os.Errno { code } => { fail failed(j.path, "shorten", code) } } }
+    // What was read may have been in memory only, if the last writer was stopped before it was saved.
+    std.os.sync(j.fd) catch { std.os.Errno { code } => { fail failed(j.path, "save", code) } }
+    extra
+}
+
+/// Adds a line, and gives it back. It's in the file after `commit`, which refuses one that's too long to read back.
+pub fn Journal.put(mut j: Journal, body: str) -> str {
+    let (text, chain) = sealed(body, j.seq, j.chain)
+    j.too_long = j.too_long || text.len() > LONGEST
+    j.seq += 1
+    j.chain = chain
+    j.pending.push_bytes(std.bytes.of_str(text))
+    j.pending.push('\n')
+    text
+}
+
+/// Writes what was added and waits until the disk has it. After a failure this journal can't be used any more.
+pub fn Journal.commit(mut j: Journal) needs { std.sys.Fs, std.os.Libc } fails { slab.Refused } {
+    if j.too_long { fail bad(j.path, "would get a line that's too long to read back. Nothing was written.") }
+    still_there(j.path, j.file, j.end)?
+    try { std.os.write_all(j.fd, j.pending)?; std.os.sync_ordered(j.fd)? } catch { std.os.Errno { code } => {
+        // Nobody was told about these lines, so they'd better not be there.
+        std.os.ftruncate(mut j.fd, j.end) catch { std.os.Errno { code: also } => { fail failed(j.path, "write or shorten", also) } }
+        fail failed(j.path, "write", code)
+    } }
+    j.end += j.pending.len()
+    j.pending.clear()
+}
+
+/// The name still has to lead to the open file, and nobody else may have written to it. Otherwise what's saved
+/// would be where no one looks for it.
+fn still_there(path: str, file: Option<std.sys.FileId>, long: u64) needs { std.sys.Fs } fails { slab.Refused } {
+    let now = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { fail bad(path, "was moved or deleted while it was in use.") } }
+    if file.is_none() || now.file_id() != file { fail bad(path, "was replaced while it was in use.") }
+    if now.len != long { fail bad(path, "was changed by something else while it was in use.") }
+}

@@ -1,0 +1,31 @@
+namespace slab.mcap
+
+/// The salvage importer can stop at Data End. A strict import also requires
+/// the footer and checks the summary CRC when present (https://mcap.dev/spec).
+pub fn Imported.complete(r: Imported, path: str) -> bool needs { std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.os.Errno } {
+    if !r.ended || r.bad != 0 || r.doubtful || r.trailer < 37 { return false }
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let size = std.os.regular_file_size(fd)
+    if r.trailer > size || size - r.trailer < 13 { return false }
+    let after = size - r.trailer
+    let end = slab.read_span(fd, after - 13, 9)?
+    if end[0] != 15 || std.bytes.load_u64_le(end, 1) != 4 { return false }
+    let at = size - 37
+    let footer = slab.read_span(fd, at, 37)?
+    if footer[0] != 2 || std.bytes.load_u64_le(footer, 1) != 20 || footer[29..37] != MAGIC[0..8] { return false }
+    let summary = std.bytes.load_u64_le(footer, 9)
+    let offsets = std.bytes.load_u64_le(footer, 17)
+    if summary != (if at == after { 0u64 } else { after }) { return false }
+    if offsets != 0 && (offsets < after || offsets >= at) { return false }
+    let expected = std.bytes.load_u32_le(footer, 25)
+    if expected == 0 { return true }
+    let crc: u32 = 0
+    let pos = after
+    while pos < at {
+        let n = std.num.min(at - pos, 1_048_576)
+        crc = std.hash.crc32_from(crc, slab.read_span(fd, pos, n)?)
+        pos += n
+    }
+    std.hash.crc32_from(crc, footer[0..25]) == expected
+}

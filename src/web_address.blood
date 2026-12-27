@@ -1,0 +1,68 @@
+/// Web addresses: their parts, and where a server sends us on to.
+namespace slab
+
+/// An address in its parts. `host` is the name and port as the server should see them, and `safe` is HTTPS.
+@derive(Eq, Show)
+pub struct Address { safe: bool, name: str, port: u16, host: str, path: str }
+
+pub fn is_web(p: str) -> bool { p.starts_with("http://") || p.starts_with("https://") }
+
+fn Address.read(url: str) -> Address fails { std.os.Errno } {
+    if !is_web(url) { fail std.os.Errno { code: std.os.EINVAL } }
+    let safe: bool = url.starts_with("https://")
+    // What comes after a `#` is for whoever asks, not for the server.
+    let rest: str = url[(if safe { 8u64 } else { 7u64 })..url.find("#") ?? url.len()].clone()
+    // Nothing that could end the line and start another.
+    for i in 0..rest.len() { if rest.byte(i) <= 32 || rest.byte(i) == 127 { fail std.os.Errno { code: std.os.EINVAL } } }
+    let cut: u64 = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let host: str = rest[0..cut].clone()
+    let path: str = if cut == rest.len() { "/" } else if rest.byte(cut) == '?' { "/${rest[cut..rest.len()]}" } else { rest[cut..rest.len()].clone() }
+    let (name, port) = (host.clone(), if safe { 443u16 } else { 80u16 })
+    let colon: u64 = 0
+    for i in 0..host.len() { if host.byte(i) == ':' { colon = i + 1 } }
+    if colon > 0 && !host.ends_with("]") {
+        let n: u64 = std.num.parse_u64(host[colon..host.len()]) ?? 0
+        if n == 0 || n > 65535 { fail std.os.Errno { code: std.os.EINVAL } }
+        port = n.to_u16()
+        name = host[0..colon - 1].clone()
+    }
+    if name.starts_with("[") && name.ends_with("]") { name = name[1..name.len() - 1].clone() }
+    // A password in an address would end up in the wrong places. There's no way to send one yet.
+    if name.is_empty() || host.contains("@") { fail std.os.Errno { code: std.os.EINVAL } }
+    Address { safe, name, port, host, path }
+}
+
+/// Where `to` leads from here, as a server says it when a file is somewhere else. Never from HTTPS to plain
+/// HTTP, where anyone in between could read along and change what comes back.
+fn Address.next(a: Address, to: str) -> Address fails { std.os.Errno } {
+    let start: str = "${if a.safe { "https" } else { "http" }}:"
+    let here: str = a.path[0..a.path.find("?") ?? a.path.len()].clone()
+    let last: u64 = 0
+    for i in 0..here.len() { if here.byte(i) == '/' { last = i + 1 } }
+    let there: str = if is_web(to) { to.clone() } else if to.starts_with("//") { "$start$to" } else { "$start//${a.host}${if to.starts_with("/") { "" } else if to.starts_with("?") { here } else { here[0..last].clone() }}$to" }
+    let new: Address = Address.read(there)?
+    if a.safe && !new.safe { fail std.os.Errno { code: std.os.EPERM } }
+    new
+}
+
+/// What went wrong with an address, for a person.
+pub fn far_trouble(code: i32) -> Option<str> {
+    if code == std.os.EPROTONOSUPPORT { return .Some("The server only speaks an older kind of HTTPS. We need TLS 1.3.") }
+    if code == std.os.EINVAL { return .Some("That isn't a web address we can use. They start with http:// or https://.") }
+    if code == std.os.EHOSTUNREACH || code == std.os.ENETUNREACH { return .Some("That server can't be found. Check the address and the network.") }
+    if code == std.os.ECONNREFUSED { return .Some("Nothing answers at that address.") }
+    if code == std.os.ETIMEDOUT { return .Some("The server took too long to answer.") }
+    if code == std.os.ECONNRESET { return .Some("The server kept hanging up before the end.") }
+    if code == std.os.EBUSY { return .Some("The server is too busy.") }
+    if code == std.os.ENOENT { return .Some("There's no file at that address.") }
+    if code == std.os.EACCES { return .Some("The server won't let us read that file. If it's private, use a signed link. If it is one, it may have run out.") }
+    if code == std.os.EPERM { return .Some("The server sent us on to an address without HTTPS, so we stopped.") }
+    if code == std.os.ELOOP { return .Some("The server kept sending us on to other addresses.") }
+    if code == NO_PARTS { return .Some("This server can only send whole files, and we need to ask it for parts.") }
+    if code == CHANGED { return .Some("The file was replaced while we were reading it.") }
+    if code == NO_ROOTS { return .Some("This computer has no list of trusted certificates, so we can't tell who a server is. Install `ca-certificates`, or set SSL_CERT_FILE.") }
+    if code == TOO_OLD { return .Some("The server's certificate has run out or isn't valid yet. Or this computer's clock is wrong.") }
+    if code == NOT_THEM { return .Some("The server couldn't prove it's the right one: its certificate is for another name, or signed by someone this computer doesn't trust.") }
+    if code == std.os.EPROTO { return .Some("The server's answer made no sense.") }
+    .None
+}

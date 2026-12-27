@@ -1,0 +1,7 @@
+/// `slab`, the program: import, export, check, compare, split, and the timings. See ../README.md#run-it.
+Package {
+    name: "slab.tool"
+    entry: "slab.tool.main"
+    deps: [Dep { name: "slab", caps: [.Fs], allow_ffi: true }]
+    ffi: .Some { value: Ffi {} }
+}

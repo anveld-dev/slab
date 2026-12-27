@@ -1,0 +1,602 @@
+/// Whether a recorder's proof that nothing is missing still holds for what a file has now.
+///
+/// A proof is about one capture, from its first message to its last. It says nothing about what came between two
+/// captures, or about a piece of one. So a recorder leaves a receipt: which capture it was, how many messages it
+/// had, and which stretches of it are here. Cutting a recording takes stretches away, and joining the pieces adds
+/// them up again. Only a receipt for all of one capture, with the rows to go with it, counts as a proof.
+///
+/// Rows that were calculated from a capture never were messages, so its receipt doesn't count them. Their channel has a
+/// mark that says so and names the capture, and a receipt of its own. Without both of those they count as rows that
+/// someone added. The capture is only whole if everything calculated from it that's here is whole too.
+///
+/// Rows that were imported next to a capture, such as a trace, go the same way. Their mark says that they were imported,
+/// and all channels of one import share a receipt of level "imported". It only says that every row the importer wrote is
+/// still here. It never says that the program that sent them left nothing out, because no file can show that.
+///
+/// That's worked out again whenever a file is opened or made. What the notes say is never taken at its word.
+namespace slab
+
+pub const RECEIPT_NOTE: str = "autopsy:capture_receipt"
+/// The same for the rows of one calculated channel. Its `capture` is the number in the channel's mark.
+const MADE_NOTE: str = "autopsy:derived_receipt"
+/// The mark on a channel whose rows never were messages: its number, and the capture that it goes with, or `-` if that has no
+/// receipt. If it wasn't calculated from what was captured, a word says so.
+const DERIVED: str = "slab:derived"
+
+/// What `LOSS_NOTE` says when a claim about delivery doesn't hold. The first can be undone by adding what was
+/// left out. The others can't, because no receipt covers what happened.
+const PARTIAL: str = "capture:partial"
+const JOINED: str = "capture:joined"
+const ALTERED: str = "capture:changed"
+const UNVERIFIED: str = "capture:unverified"
+
+/// The level of a receipt for imported rows, and the word in their mark.
+const BROUGHT: str = "imported"
+/// The word in the mark on rows that were calculated from imported ones.
+const FROM_BROUGHT: str = "from-imported"
+
+const ALL_TIME: (i64, i64) = (std.i64.MIN, std.i64.MAX)
+/// With more stretches than this, a receipt only says that it's a piece.
+const MOST_SPANS: u64 = 256
+
+/// `level` is "proven" or "assumed", or "imported" for rows that were imported. The capture had `of` rows with a time, and this file has `rows` of them. It has
+/// every one inside `spans`, which are on `clock`, in order, and both ends included. More rows than `of` are repeats.
+@derive(Eq)
+struct Receipt { capture: u64, level: str, of: u64, rows: u64, clock: str, spans: Vec<(i64, i64)> }
+
+/// What becomes of a claim: a receipt for what's here of the capture, with those of what was added to it, or what to say
+/// against it. Something that was imported can be here by itself. Then there's no receipt for a capture.
+enum Standing { Here(Option<Receipt>, Vec<Receipt>), Not(str) }
+
+/// Which receipt some rows go by: the capture's own, or the one with this number.
+const SENT: u64 = 0
+/// How many rows there are for each receipt, by recording and number.
+struct Counts { all: Map<(u64, u64), u64> }
+
+fn Counts.of(c: Counts, recording: u64, which: u64) -> u64 { c.all.lookup((recording, which)) ?? 0 }
+fn Counts.add(mut c: Counts, recording: u64, which: u64, rows: u64) { let had: u64 = c.of(recording, which); c.all.insert((recording, which), had + rows) }
+
+fn Receipt.whole(r: Receipt) -> bool { r.rows >= r.of && r.spans == [ALL_TIME] }
+
+fn Receipt.text(r: Receipt) -> str {
+    let where_: Vec<str> = [("${if s.0 == std.i64.MIN { "" } else { "${s.0}" }}..${if s.1 == std.i64.MAX { "" } else { "${s.1}" }}") for s in r.spans]
+    "1 ${r.capture} ${r.level} ${r.of} ${r.rows} ${if where_.is_empty() { "-" } else { std.text.join(where_, ",") }} ${r.clock}"
+}
+
+/// Nothing if it isn't exactly what `text` writes, or if it can't be true.
+fn Receipt.read(s: str) -> Option<Receipt> {
+    let x: Vec<str> = s.split(" ")
+    if x.len() < 7 || x[0] != "1" || !(x[2] is "proven" | "assumed" | "imported") { return .None }
+    let r: Receipt = try {
+        let spans: Vec<(i64, i64)> = []
+        if x[5] != "-" {
+            for one in x[5].split(",") {
+                let y: Vec<str> = one.split("..")
+                if y.len() != 2 { return .None }
+                spans.push((if y[0] == "" { std.i64.MIN } else { std.num.parse_i64(y[0])? }, if y[1] == "" { std.i64.MAX } else { std.num.parse_i64(y[1])? }))
+            }
+        }
+        Receipt { capture: std.num.parse_u64(x[1])?, level: x[2].clone(), of: std.num.parse_u64(x[3])?, rows: std.num.parse_u64(x[4])?, clock: std.text.join(x.slice(6, x.len()), " "), spans: move spans }
+    } catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    for i in 0..r.spans.len() { if r.spans[i].0 > r.spans[i].1 || (i > 0 && r.spans[i].0 <= r.spans[i - 1].1) { return .None } }
+    if r.of == 0 || r.text() != s { return .None }
+    .Some(move r)
+}
+
+/// Adds what another file has of the same capture. Gives back what's wrong, or nothing.
+fn Receipt.add(mut r: Receipt, x: Receipt) -> str {
+    if r.capture != x.capture { return JOINED }
+    if r.level != x.level || r.of != x.of || r.clock != x.clock || x.rows > std.u64.MAX - r.rows { return ALTERED }
+    r.rows += x.rows
+    for s in x.spans { r.spans.push(s) }
+    r.spans = joined_up(r.spans)
+    ""
+}
+
+/// Takes away what a cut leaves out.
+fn Receipt.cut(mut r: Receipt, clock: str, to: Vec<(i64, i64)>) {
+    let left: Vec<(i64, i64)> = []
+    // Which moments of one clock are which of another isn't known here.
+    if clock == r.clock { for a in r.spans { for b in to { let (x, y) = (std.num.max(a.0, b.0), std.num.min(a.1, b.1)); if x <= y { left.push((x, y)) } } } }
+    r.spans = joined_up(left)
+    if r.spans.len() > MOST_SPANS { r.spans.clear() }
+}
+
+/// Everything receipts say, as one.
+fn tally(all: Vec<Receipt>) -> Standing {
+    if all.is_empty() { return .Not(UNVERIFIED) }
+    let r: Receipt = all[0].clone()
+    for i in 1..all.len() { let why: str = r.add(all[i]); if why != "" { return .Not(why) } }
+    .Here(.Some(move r), [])
+}
+
+/// The same with everything that was added to it. Each of those adds up by itself.
+fn tally_with(own: Vec<Receipt>, made: Vec<Receipt>) -> Standing {
+    let r: Option<Receipt> = .None
+    if !own.is_empty() || made.is_empty() { match tally(own) { .Here(x, _) => { r = x.clone() }, .Not(why) => { return .Not(why.clone()) } } }
+    let (out, numbers): (Vec<Receipt>, Vec<u64>) = ([], [])
+    for x in made { if !numbers.contains(x.capture) { numbers.push(x.capture) } }
+    for n in numbers { match tally([x.clone() for x in made if x.capture == n]) { .Here(x, _) => { if x is .Some(y) { out.push(y.clone()) } }, .Not(why) => { return .Not(why.clone()) } } }
+    .Here(move r, move out)
+}
+
+// ---- Notes ----
+
+/// Says that a recorder has all of a capture: `rows` rows with a time, all of them on `clock`. `level` is "proven" or
+/// "assumed", and `capture` a number that no other capture has, such as the file's ID. Nothing else can make a claim.
+pub fn Recording.vouch(mut r: Recording, level: str, capture: u64, rows: u64, clock: str) {
+    r.restate(.Here(.Some(Receipt { capture, level: level.clone(), of: rows, rows, clock: clock.clone(), spans: [ALL_TIME] }), []))
+}
+
+/// How rows came about that never were messages of the capture. The last are calculated, but from imported rows.
+@derive(Copy, Eq)
+enum Way { Calculated, Imported, FromImported }
+
+/// Which rows these are, and the capture they go with. Channels of one import share a number, and others have their own.
+@derive(Copy, Eq)
+struct Derived { number: u64, capture: Option<u64>, way: Way }
+
+fn Derived.text(d: Derived) -> str { "${d.number} ${if d.capture is .Some(c) { "$c" } else { "-" }}${match d.way { .Calculated => "", .Imported => " $BROUGHT", .FromImported => " $FROM_BROUGHT" }}" }
+
+/// Nothing if it isn't exactly what `text` writes. Then the rows are like any others.
+fn Derived.read(s: str) -> Option<Derived> {
+    let x: Vec<str> = s.split(" ")
+    if x.len() < 2 || x.len() > 3 { return .None }
+    let way: Way = if x.len() == 2 { .Calculated } else if x[2] == BROUGHT { .Imported } else { .FromImported }
+    let d: Derived = try { Derived { number: std.num.parse_u64(x[0])?, capture: if x[1] == "-" { .None } else { .Some(std.num.parse_u64(x[1])?) }, way } } catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    if d.number == SENT || d.text() != s { .None } else { .Some(d) }
+}
+
+fn Schema.mark(mut s: Schema, capture: Option<u64>, number: u64, way: Way) { s.notes.push((DERIVED, Derived { number, capture, way }.text())) }
+fn Recording.capture(r: Recording) -> Option<u64> { if r.receipt() is .Some(x) { .Some(x.capture) } else { .None } }
+
+/// What rows that were calculated from a recording go with: the number of a capture, and the level of their receipt.
+pub struct Ground { capture: u64, level: str }
+
+/// Nothing if no receipt holds. With a trace that was imported next to a capture, but isn't combined with it yet, the
+/// marks say which capture that was. Nothing was proven about the trace itself, so the level is the lower one.
+pub fn ground_of(names: Vec<Recording>, lanes: Vec<Lane>, who: u64) -> Option<Ground> {
+    if names[who].receipt() is .Some(r) { return .Some(Ground { capture: r.capture, level: r.level }) }
+    let capture: Option<u64> = .None
+    for l in lanes {
+        if l.to.recording.to_u64() != who || l.to.counts_for().is_none() { continue }
+        let .Some(d) = l.to.derived() else { return .None }
+        if d.capture.is_none() || (capture.is_some() && capture != d.capture) || names[who].receipt_for(d.number).is_none() { return .None }
+        capture = d.capture
+    }
+    if capture is .Some(c) { .Some(Ground { capture: c, level: "assumed" }) } else { .None }
+}
+
+/// Marks a channel as calculated. `from` is what `ground_of` says of the recording it's calculated from, and `number` one that
+/// no other channel has. `imported` is whether any of what it's calculated from was.
+pub fn Schema.derive_from(mut s: Schema, from: Option<Ground>, number: u64, imported: bool) { s.mark(if from is .Some(g) { .Some(g.capture) } else { .None }, number, if imported { .FromImported } else { .Calculated }) }
+
+/// Marks a channel as imported. `beside` is the recording that it's put next to, which can be one without notes, and
+/// `number` one that only channels of this import have.
+pub fn Schema.import_beside(mut s: Schema, beside: Recording, number: u64) { s.mark(beside.capture(), number, .Imported) }
+
+fn Schema.derived(s: Schema) -> Option<Derived> { if s.note(DERIVED) is .Some(x) { Derived.read(x) } else { .None } }
+/// Whether a channel was calculated from others in the recording, instead of recorded.
+pub fn Schema.is_derived(s: Schema) -> bool { if s.derived() is .Some(d) { d.way != .Imported } else { false } }
+/// Whether a channel was imported next to what was recorded.
+pub fn Schema.is_imported(s: Schema) -> bool { if s.derived() is .Some(d) { d.way == .Imported } else { false } }
+/// Whether what a channel says goes back to something imported, so that no proof of delivery covers it.
+pub fn Schema.rests_on_import(s: Schema) -> bool { if s.derived() is .Some(d) { d.way != .Calculated } else { false } }
+
+/// Says that all rows of a calculated channel are here: `rows` of them, on `clock`.
+pub fn Recording.vouch_derived(mut r: Recording, from: Ground, s: Schema, rows: u64, clock: str) {
+    let .Some(d) = s.derived() else { return }
+    if rows > 0 { r.notes.push((MADE_NOTE, Receipt { capture: d.number, level: from.level.clone(), of: rows, rows, clock: clock.clone(), spans: [ALL_TIME] }.text())) }
+}
+
+/// Says that all rows of an import with this number are here: `rows` of them, on `clock`. They go with the capture in
+/// `beside`. If that has no receipt there's nothing to say.
+pub fn Recording.vouch_imported(mut r: Recording, beside: Recording, number: u64, rows: u64, clock: str) {
+    if beside.receipt().is_some() && rows > 0 { r.notes.push((MADE_NOTE, Receipt { capture: number, level: BROUGHT, of: rows, rows, clock: clock.clone(), spans: [ALL_TIME] }.text())) }
+}
+
+/// Whether anything in a recording's notes claims that some of its rows are complete, or shows that something once did.
+pub fn Recording.claims(r: Recording) -> bool { r.notes.any({ n => n.0 == MADE_NOTE }) || r.claims_capture() }
+/// The same about what was captured. An import by itself has nothing to say about that.
+fn Recording.claims_capture(r: Recording) -> bool {
+    let added: bool = r.notes.any({ n => n.0 == MADE_NOTE })
+    r.notes.any({ n => n.0 == RECEIPT_NOTE || is_claim(n) || (is_partial(n) && !added) })
+}
+
+fn is_claim(n: (str, str)) -> bool { n.0 == DELIVERY_NOTE && (n.1 is "proven" | "assumed") }
+fn is_partial(n: (str, str)) -> bool { n.0 == LOSS_NOTE && n.1 == PARTIAL }
+/// Whether a note says that a claim can't hold any more, whatever is added.
+fn is_refuted(n: (str, str)) -> bool { n.0 == LOSS_NOTE && (n.1 == JOINED || n.1 == ALTERED || n.1 == UNVERIFIED || n.1 == INCOMPLETE_PARENT) }
+
+/// The receipts under one of the two keys. Nothing if one of them can't be read, or doesn't belong there.
+fn receipts_in(notes: Vec<(str, str)>, key: str) -> Option<Vec<Receipt>> {
+    let out: Vec<Receipt> = []
+    for n in notes { if n.0 == key { let .Some(r) = Receipt.read(n.1) else { return .None }; if key == RECEIPT_NOTE && r.level == BROUGHT { return .None }; out.push(move r) } }
+    .Some(move out)
+}
+
+/// The only receipt, if there's just the one and nothing has been said against it.
+fn Recording.receipt(r: Recording) -> Option<Receipt> {
+    if r.notes.any({ n => is_refuted(n) }) { return .None }
+    let .Some(all) = receipts_in(r.notes, RECEIPT_NOTE) else { return .None }
+    if all.len() == 1 { .Some(all[0].clone()) } else { .None }
+}
+
+/// The receipt that some rows go by, if there's just the one.
+fn Recording.receipt_for(r: Recording, which: u64) -> Option<Receipt> {
+    if which == SENT { return r.receipt() }
+    let mine: Vec<Receipt> = [x.clone() for x in receipts_in(r.notes, MADE_NOTE) ?? [] if x.capture == which]
+    if mine.len() == 1 { .Some(mine[0].clone()) } else { .None }
+}
+
+/// What a claim still comes to, going by the notes alone: "proven", "assumed" or "unproven". It's about what was captured,
+/// so an import by itself has none.
+fn Recording.claimed(r: Recording) -> str {
+    if !r.claims_capture() { return "" }
+    let .Some(x) = r.receipt() else { return "unproven" }
+    if !x.whole() || r.notes.any({ n => is_partial(n) || (is_claim(n) && n.1 != x.level) }) { "unproven" } else { x.level }
+}
+
+/// Puts down what became of the claims, and leaves every other note as it is. Doing it twice changes nothing.
+fn Recording.restate(mut r: Recording, s: Standing) {
+    let refuted: bool = r.notes.any({ n => is_refuted(n) })
+    let fresh: bool = !refuted && s is .Here(_, _)
+    r.notes = [n.clone() for n in r.notes if !is_claim(n) && !is_partial(n) && !(fresh && (n.0 == RECEIPT_NOTE || n.0 == MADE_NOTE))]
+    if refuted { return }
+    match s {
+        .Here(x, made) => {
+            let whole: bool = !made.any({ y => !y.whole() })
+            if x is .Some(own) {
+                whole = whole && own.whole()
+                if whole { r.notes.push((DELIVERY_NOTE, own.level.clone())) }
+                r.notes.push((RECEIPT_NOTE, own.text()))
+            }
+            for y in made { r.notes.push((MADE_NOTE, y.text())) }
+            if !whole { r.notes.push((LOSS_NOTE, PARTIAL)) }
+        },
+        .Not(why) => { r.notes.push((LOSS_NOTE, why.clone())) },
+    }
+}
+
+/// What one receipt covers, for people. `what` is "proven" or "assumed" for the capture, and "calculated" or "imported" for
+/// what was added to it. Of `of` rows, `rows` are here, and `whole` is whether that's all of them.
+pub struct Covered { pub what: str, pub number: u64, pub rows: u64, pub of: u64, pub whole: bool }
+
+/// What each receipt covers, the capture's own first. Nothing if they don't hold.
+pub fn Recording.covered(r: Recording) -> Vec<Covered> {
+    if r.notes.any({ n => is_refuted(n) }) { return [] }
+    let out: Vec<Covered> = []
+    for key in [RECEIPT_NOTE, MADE_NOTE] {
+        for x in receipts_in(r.notes, key) ?? [] { out.push(Covered { what: if key == MADE_NOTE && x.level != BROUGHT { "calculated" } else { x.level.clone() }, number: x.capture, rows: x.rows, of: x.of, whole: x.whole() }) }
+    }
+    out
+}
+
+pub fn Covered.show(c: Covered) -> str {
+    let n: str = if c.whole { "all ${c.of}" } else { "${c.rows} of ${c.of}" }
+    match c.what {
+        "calculated" => "calculated from it: $n rows",
+        "imported" => "imported next to it: $n rows. $IMPORTED",
+        x => "captured, $x: $n messages",
+    }
+}
+
+// ---- One file ----
+
+/// Which receipt a channel's rows go by. Only readings with a time have one, and not those from before a cut.
+fn Schema.counts_for(s: Schema) -> Option<u64> {
+    if s.role != READINGS || s.clocks == 0 || s.note(BEFORE).is_some() { return .None }
+    .Some(if s.derived() is .Some(d) { d.number } else { SENT })
+}
+/// Whether a channel's rows are what a proof of delivery is about.
+fn Schema.is_delivered(s: Schema) -> bool { s.counts_for() == .Some(SENT) }
+
+/// How many rows a proof could be about each recording has.
+fn Opened.delivered(o: Opened) -> Counts {
+    let by: Vec<Option<u64>> = [s.counts_for() for s in o.schemas]
+    let out: Counts = Counts { all: Map.new() }
+    for k in o.blocks { let c: u64 = k.channel.to_u64(); if by[c] is .Some(which) { out.add(o.schemas[c].recording.to_u64(), which, k.rows.to_u64()) } }
+    out
+}
+
+/// Holds every claim in a file against the rows that are in it: `some`, or those in the index.
+fn Opened.settle_claims(mut o: Opened, some: Option<Counts>) {
+    if !o.recordings.any({ r => r.claims() && !r.is_layout }) { return }
+    let rows: Counts = if some is .Some(x) { x.clone() } else { o.delivered() }
+    for i in 0..o.recordings.len() {
+        if o.recordings[i].is_layout || !o.recordings[i].claims() { continue }
+        let s: Standing = o.standing(i.to_u32(), rows)
+        o.recordings[i].restate(s)
+    }
+    // Some files have one recording under several numbers. Then a claim by one of them has to go with the others' rows.
+    let wrong: Vec<(u64, str)> = []
+    for i in 0..o.recordings.len() { if o.recordings[i].claims() { if o.at_odds(i, rows) is .Some(why) { wrong.push((i, move why)) } } }
+    for x in wrong { o.recordings[x.0].restate(.Not(x.1.clone())) }
+}
+
+/// Why recording `i` can't be what it claims together with the others of its name, if that's so.
+fn Opened.at_odds(o: Opened, i: u64, rows: Counts) -> Option<str> {
+    let r: view Recording = o.recordings[i]
+    let all: Vec<Receipt> = []
+    if r.receipt() is .Some(x) { all.push(move x) } else { return .None }
+    for j in 0..o.recordings.len() {
+        let x: view Recording = o.recordings[j]
+        // Calculated rows count too: they have to be from the same capture.
+        if j == i || !rows.all.keys_view().any({ k => k.0 == j }) || x.app != r.app || x.name != r.name || x.is_layout != r.is_layout { continue }
+        if x.receipt() is .Some(y) { all.push(move y) } else { return .Some(ALTERED) }
+    }
+    if tally(all) is .Not(why) { .Some(why.clone()) } else { .None }
+}
+
+fn Opened.standing(o: Opened, i: u32, counts: Counts) -> Standing {
+    let rows: u64 = counts.of(i.to_u64(), SENT)
+    let captured: bool = o.recordings[i.to_u64()].claims_capture()
+    let .Some(all) = receipts_in(o.recordings[i.to_u64()].notes, RECEIPT_NOTE) else { return .Not(UNVERIFIED) }
+    let .Some(made) = receipts_in(o.recordings[i.to_u64()].notes, MADE_NOTE) else { return .Not(UNVERIFIED) }
+    if all.is_empty() { if o.old_receipt(i, rows) is .Some(x) { all.push(move x) } }
+    match tally_with(all, made) {
+        .Not(why) => .Not(why),
+        .Here(.None, some) => if rows > 0 || captured { .Not(ALTERED) } else { o.with_calculated(i, .None, some, counts) },
+        .Here(.Some(x), some) => {
+            // Some version that knows nothing of receipts, or another program, has been at it.
+            if x.rows != rows || (x.spans == [ALL_TIME] && rows < x.of) { return .Not(ALTERED) }
+            // There may be more to come.
+            if !o.clean { x.spans.clear() }
+            o.with_calculated(i, .Some(x.clone()), some, counts)
+        },
+    }
+}
+
+/// The marks on a recording's channels whose rows have a receipt of their own.
+fn Opened.marks_of(o: Opened, i: u32) -> Vec<Derived> {
+    let out: Vec<Derived> = []
+    for s in o.schemas { if s.recording == i && s.counts_for().is_some() { if s.derived() is .Some(d) { out.push(d) } } }
+    out
+}
+
+/// Holds the receipts for calculated and imported rows against the ones that are there. Every such row needs one, and has
+/// to go with the capture that `own` is about. Without that, all of them have to go with the same one.
+fn Opened.with_calculated(o: Opened, i: u32, own: Option<Receipt>, made: Vec<Receipt>, counts: Counts) -> Standing {
+    let marks: Vec<Derived> = o.marks_of(i)
+    let left: Vec<Receipt> = []
+    for y in made {
+        let n: u64 = counts.of(i.to_u64(), y.capture)
+        // Leaving all of a channel out takes nothing from the capture.
+        if y.rows > 0 && !marks.any({ d => d.number == y.capture }) { continue }
+        if y.rows != n || (y.spans == [ALL_TIME] && n < y.of) { return .Not(ALTERED) }
+        let z: Receipt = y.clone()
+        if !o.clean { z.spans.clear() }
+        left.push(move z)
+    }
+    let of: Option<u64> = if own is .Some(x) { .Some(x.capture) } else { .None }
+    for d in marks {
+        if counts.of(i.to_u64(), d.number) == 0 { continue }
+        // What the mark says about how the rows came about has to be what the receipt says.
+        if !left.any({ y => y.capture == d.number && (y.level == BROUGHT) == (d.way == .Imported) }) || d.capture.is_none() { return .Not(ALTERED) }
+        if of.is_none() { of = d.capture }
+        if d.capture != of { return .Not(JOINED) }
+    }
+    .Here(own.clone(), move left)
+}
+
+/// Before there were receipts, a capture only noted how many messages it had. That will do if the rows still add up
+/// and nothing looks like it's there twice. Any copy of the same capture gets the same number.
+fn Opened.old_receipt(o: Opened, i: u32, rows: u64) -> Option<Receipt> {
+    let r: view Recording = o.recordings[i.to_u64()]
+    let level: Vec<str> = [n.1.clone() for n in r.notes if n.0 == DELIVERY_NOTE]
+    let .Some(received) = r.only_count("received") else { return .None }
+    let .Some(rejected) = r.only_count("rejected") else { return .None }
+    if level.len() != 1 || rows == 0 || rejected > received || received - rejected != rows { return .None }
+    let last: Vec<Option<i64>> = Vec.filled(o.schemas.len(), Option<i64>.None)
+    let (from, to): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for k in o.blocks {
+        let c: u64 = k.channel.to_u64()
+        if o.schemas[c].recording != i || !o.schemas[c].is_delivered() { continue }
+        if o.schemas[c].fields[0].name != LOGGED { return .None }
+        if last[c] is .Some(t) { if k.first_time <= t { return .None } }
+        last[c] = .Some(k.last_time)
+        from = std.num.min(from, k.first_time)
+        to = std.num.max(to, k.last_time)
+    }
+    let b: Vec<u8> = r.packed(0)
+    for x in [rows, from.to_u64(), to.to_u64()] { b.push_u64_le(x) }
+    .Some(Receipt { capture: sum(b), level: level[0].clone(), of: rows, rows, clock: LOGGED, spans: [ALL_TIME] })
+}
+
+fn Recording.only_count(r: Recording, key: str) -> Option<u64> {
+    let all: Vec<str> = [n.1.clone() for n in r.notes if n.0 == key]
+    if all.len() == 1 { try std.num.parse_u64(all[0]) } else { .None }
+}
+
+// ---- Several files, or part of one ----
+
+/// Works out what the claims come to once some channels of some files are together. `lanes` are the channels that are
+/// left. If they're cut as well, `cut` has the clock and the stretches that stay. `rows` are how many rows with a
+/// time each recording ends up with, if that's known.
+fn settle_together(parts: Vec<Part>, lanes: Vec<Lane>, mut names: Vec<Recording>, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) {
+    for i in 0..names.len() {
+        if names[i].is_layout || !names[i].claims() { continue }
+        names[i].restate(standing_together(parts, lanes, i.to_u32(), !names[i].claims_capture(), cut, rows))
+    }
+}
+
+/// `alone` is whether none of the files claims anything about a capture. Then there can only be imported rows.
+fn standing_together(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, alone: bool, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) -> Standing {
+    let own: Option<Receipt> = .None
+    if !alone || captured_in(parts, lanes, who) { match one_together(parts, lanes, who, SENT, cut, rows) { .Here(r, _) => { own = r.clone() }, .Not(why) => { return .Not(why.clone()) } } }
+    let of: Option<u64> = if own is .Some(x) { .Some(x.capture) } else { .None }
+    let made: Vec<Receipt> = []
+    for d in calculated(parts, lanes, who) {
+        // All of a channel can be left out without taking anything from the capture.
+        if d.gone { continue }
+        if of.is_none() && d.rows > 0 { of = d.from }
+        if d.rows > 0 && (d.from.is_none() || d.from != of) { return .Not(if d.from.is_some() { JOINED } else { ALTERED }) }
+        match one_together(parts, lanes, who, d.number, cut, rows) { .Here(r, _) => { if r is .Some(x) { made.push(x.clone()) } }, .Not(why) => { if d.rows > 0 { return .Not(why.clone()) } } }
+    }
+    .Here(move own, move made)
+}
+
+/// Whether any of the files a recording is made of has rows that a proof of delivery would be about.
+fn captured_in(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> bool {
+    let from: Set<(u64, u32)> = sources_of(parts, lanes, who)
+    from.items_view().any({ x => parts[x.0].o.schemas.any({ s => s.recording == x.1 && s.is_delivered() && parts[x.0].rows_in(s.channel.to_u64()) > 0 }) })
+}
+
+/// What the receipts for one kind of rows come to. `which` is a calculated channel's number, or `SENT`.
+fn one_together(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: Option<(str, Vec<(i64, i64)>)>, rows: Option<Counts>) -> Standing {
+    let .Some((all, entire)) = receipts_of(parts, lanes, who, which, cut) else { return .Not(ALTERED) }
+    match tally(all) {
+        .Not(why) => .Not(why),
+        .Here(.None, _) => .Not(UNVERIFIED),
+        .Here(.Some(r), _) => {
+            if rows is .Some(n) { r.rows = n.of(who.to_u64(), which) }
+            // A cut that left nothing out isn't one.
+            if entire && all.len() == 1 && r.rows == r.of { r.spans = [ALL_TIME] }
+            if r.spans == [ALL_TIME] && r.rows < r.of { return .Not(ALTERED) }
+            .Here(.Some(r.clone()), [])
+        },
+    }
+}
+
+/// A calculated channel in some files: which capture it's from, how many rows they have, and whether it's left out. Some
+/// formats have no place for a channel without rows. Then only its receipt is there, and `from` is unknown.
+@derive(Copy)
+struct Calculated { number: u64, from: Option<u64>, rows: u64, gone: bool }
+
+fn calculated(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> Vec<Calculated> {
+    let out: Vec<Calculated> = []
+    let sources: Set<(u64, u32)> = sources_of(parts, lanes, who)
+    for x in sources.items_view() {
+        let p: view Part = parts[x.0]
+        for c in 0..p.o.schemas.len() {
+            let s: view Schema = p.o.schemas[c]
+            if s.recording != x.1 || s.counts_for().is_none() { continue }
+            let .Some(d) = s.derived() else { continue }
+            let at: u64 = place_of(mut out, d.number)
+            out[at].from = d.capture
+            out[at].rows += p.rows_in(c)
+        }
+        for r in receipts_in(p.o.recordings[x.1.to_u64()].notes, MADE_NOTE) ?? [] { let _ = place_of(mut out, r.capture) }
+    }
+    for y in mut out {
+        let n: u64 = y.number
+        // Going by the marks, because a channel can stay without its clock.
+        let there: bool = lanes.any({ l => l.to.recording == who && l.to.note(BEFORE).is_none() && (if l.to.derived() is .Some(d) { d.number == n } else { false }) })
+        y.gone = !there && (y.rows > 0 || y.from.is_some())
+    }
+    out
+}
+
+fn place_of(mut all: Vec<Calculated>, number: u64) -> u64 {
+    for i in 0..all.len() { if all[i].number == number { return i } }
+    all.push(Calculated { number, from: .None, rows: 0, gone: false })
+    all.len() - 1
+}
+
+/// Which recordings of which files a new one is made of.
+fn sources_of(parts: Vec<Part>, lanes: Vec<Lane>, who: u32) -> Set<(u64, u32)> {
+    let out: Set<(u64, u32)> = Set.new()
+    for l in lanes { if l.to.recording == who && l.to.role != DEFINITIONS { let _ = out.insert((l.part, parts[l.part].o.schemas[l.channel].recording)) } }
+    out
+}
+
+/// The receipts behind a recording, each for what's left of its rows, and whether they all had everything once each
+/// to begin with. None if nothing vouches for some of the rows.
+fn receipts_of(parts: Vec<Part>, lanes: Vec<Lane>, who: u32, which: u64, cut: Option<(str, Vec<(i64, i64)>)>) -> Option<(Vec<Receipt>, bool)> {
+    let from: Set<(u64, u32)> = sources_of(parts, lanes, who)
+    let kept: Set<(u64, u64)> = Set.new()
+    for l in lanes { if l.to.recording == who && l.to.counts_for() == .Some(which) { let _ = kept.insert((l.part, l.channel)) } }
+    let (some, empty): (Vec<Receipt>, Vec<Receipt>) = ([], [])
+    let entire = true
+    for x in from.items_view() {
+        let had: Share = parts[x.0].share_of(x.1, x.0, which, kept, cut)
+        let .Some(r) = parts[x.0].o.recordings[x.1.to_u64()].receipt_for(which) else {
+            if had.rows > 0 { return .None }
+            continue
+        }
+        if had.rows == 0 { empty.push(move r); continue }
+        entire = entire && r.whole() && r.rows == r.of
+        if had.missing { r.spans.clear() }
+        if had.moved && cut is .Some(y) { r.cut(y.0, y.1) }
+        some.push(move r)
+    }
+    // A piece can be empty and still show that nothing came in its time. Of another capture it means nothing.
+    for r in move empty { if some.is_empty() || some[0].capture == r.capture { some.push(move r) } }
+    if some.is_empty() { .None } else { .Some((move some, entire)) }
+}
+
+/// What one file adds to a recording: how many rows it has itself, whether some of its channels were left out, and
+/// whether the cut goes through any of them.
+@derive(Copy)
+struct Share { rows: u64, missing: bool, moved: bool }
+
+/// `kept` are the channels that stay, by part and number.
+fn Part.share_of(p: Part, recording: u32, part: u64, which: u64, kept: Set<(u64, u64)>, cut: Option<(str, Vec<(i64, i64)>)>) -> Share {
+    let out: Share = Share { rows: 0, missing: false, moved: false }
+    for c in 0..p.o.schemas.len() {
+        let s: view Schema = p.o.schemas[c]
+        if s.recording != recording || s.counts_for() != .Some(which) || p.by_channel[c].is_empty() { continue }
+        out.rows += p.rows_in(c)
+        if !kept.contains((part, c)) { out.missing = true }
+        if cut is .Some(y) { if s.find_clock(y.0).is_some() { out.moved = true } }
+    }
+    out
+}
+
+fn Part.rows_in(p: Part, channel: u64) -> u64 {
+    let n: u64 = 0
+    for b in p.by_channel[channel] { n += p.o.blocks[b].rows.to_u64() }
+    n
+}
+
+/// MCAP repeats a channel's metadata on every piece but collapses identical
+/// receipts on import. Do the same with the bytes they vouch for. A file ID
+/// is only a reason to compare two parts, never evidence that they match.
+/// Ordinary MCAP messages can legitimately repeat, so leave them alone.
+pub fn capture_inputs(parts: Vec<Part>) -> Vec<u64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let keep: Vec<u64> = []
+    let seen: Map<(u64, u64), Vec<u64>> = Map.new()
+    for i in 0..parts.len() {
+        let p: view Part = parts[i]
+        if p.long > 0 && p.o.clean && p.o.recordings.any({ r => r.claims() }) {
+            let key = (p.o.id, p.long)
+            let group: Vec<u64> = seen.remove(key) ?? []
+            let same = for k in group { if p.same_capture_bytes(parts[k])? { break true } } else { false }
+            if !same { group.push(i) }
+            seen.insert(key, move group)
+            if same { continue }
+        }
+        keep.push(i)
+    }
+    keep
+}
+
+fn Part.same_capture_bytes(p: Part, other: Part) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if p.long != other.long || p.o.recordings != other.o.recordings { return false }
+    let pos: u64 = 0
+    while pos < p.long {
+        let n = std.num.min(p.long - pos, 1_048_576)
+        if p.capture_bytes(pos, n)? != other.capture_bytes(pos, n)? { return false }
+        pos += n
+    }
+    true
+}
+
+/// Compare the bytes as stored. `long` counts the physical file, while
+/// Part.bytes uses logical addresses inside its optional front index.
+fn Part.capture_bytes(p: Part, pos: u64, n: u64) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if p.fd.on() { return p.fd.fetch(pos, n)? }
+    p.bytes(pos, n)?
+}
+
+/// In order, with those that touch or overlap as one.
+fn joined_up(some: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let all: Vec<(i64, i64)> = some.clone()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(i64, i64)> = []
+    for x in all {
+        let n: u64 = out.len()
+        if n > 0 && (out[n - 1].1 == std.i64.MAX || x.0 <= out[n - 1].1 + 1) { out[n - 1] = (out[n - 1].0, std.num.max(out[n - 1].1, x.1)) } else { out.push(x) }
+    }
+    out
+}

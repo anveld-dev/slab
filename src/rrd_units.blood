@@ -1,0 +1,440 @@
+/// The units of a recording's values, in an `.rrd`.
+///
+/// A unit is a note on its column, and while that's there it's what counts. But Rerun only knows notes of its own,
+/// and `rerun rrd optimize` and `merge` leave out the others. So the units are also in a property of the recording,
+/// together with the IDs of the rows they're for. Rerun never changes those.
+///
+/// Files that share a recording can use another unit for the same thing, and Rerun makes one chunk of both. That's
+/// why a unit is only given back to rows that a property names, and a chunk with rows in different units is taken
+/// apart again.
+namespace slab.rrd
+
+const UNITS_OF: str = "autopsy.Units"
+/// More stretches of rows than this aren't worth writing down. The notes are still there.
+priv const MOST_RUNS: u64 = 4_000_000
+const NOBODY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The unit of a component. `item` is the one of what's in its list, for a list of ours.
+@derive(Eq)
+struct Measure { component: str, unit: str, item: str, derived: str = "" }
+
+/// Rows whose IDs follow each other. `table` is which of `Measures.tables` goes for them.
+@derive(Copy, Eq)
+struct Run { hi: u64, lo: u64, n: u64, table: u64 }
+
+/// What the rows of one path are in. `known` finds a table again.
+struct Measures { path: str, tables: Vec<Vec<Measure>>, known: std.Map<str, u64>, runs: Vec<Run>, tidy: bool }
+
+fn Measures.new(path: str) -> Measures { Measures { path: path.clone(), tables: [], known: std.Map.new(), runs: [], tidy: true } }
+
+/// A table as text, which is another one for every other table.
+fn key_of(table: Vec<Measure>) -> str { let out: str = ""; for m in table { for s in [m.component.clone(), m.unit.clone(), m.item.clone(), m.derived.clone()] { out.push("${s.len()} $s") } }; out }
+
+fn Measures.table(mut m: Measures, move t: Vec<Measure>) -> u64 {
+    let key: str = key_of(t)
+    if m.known.lookup(key) is .Some(k) { return k }
+    m.known.insert(move key, m.tables.len())
+    m.tables.push(move t)
+    m.tables.len() - 1
+}
+
+/// Adds rows, which often go on where the last ones ended.
+fn Measures.add(mut m: Measures, r: Run) {
+    if r.n == 0 { return }
+    m.tidy = false
+    let last: u64 = m.runs.len()
+    if last > 0 { let x: Run = m.runs[last - 1]; if x.hi == r.hi && x.table == r.table && x.lo + x.n == r.lo { m.runs[last - 1].n += r.n; return } }
+    m.runs.push(r)
+}
+
+/// Sorts the rows, and joins what belongs together. Where two tables are for the same rows, only what they agree on
+/// is left, for all of the rows of both.
+fn Measures.settle(mut m: Measures) {
+    if m.tidy { return }
+    m.tidy = true
+    let all: Vec<Run> = std.mem.take(mut m.runs)
+    all.sort_by { a, b => if a.hi != b.hi { a.hi.cmp(b.hi) } else { a.lo.cmp(b.lo) } }
+    for r in all {
+        let k: u64 = m.runs.len()
+        if k == 0 { m.runs.push(r); continue }
+        let x: Run = m.runs[k - 1]
+        let end: u64 = x.lo + x.n
+        if x.hi != r.hi || r.lo > end || (r.lo == end && r.table != x.table) { m.runs.push(r); continue }
+        if r.table != x.table {
+            let both: Vec<Measure> = [a.clone() for a in m.tables[x.table] if m.tables[r.table].contains(a)]
+            m.runs[k - 1].table = m.table(move both)
+        }
+        m.runs[k - 1].n = std.num.max(end, r.lo + r.n) - x.lo
+    }
+}
+
+/// Which table goes for a row, or `NOBODY`. `near` is where the last one was found, and most are next to it.
+fn Measures.find(m: Measures, hi: u64, lo: u64, mut near: u64) -> u64 {
+    if near < m.runs.len() { let r: Run = m.runs[near]; if r.hi == hi && lo >= r.lo && lo - r.lo < r.n { return r.table } }
+    let (a, b): (u64, u64) = (0, m.runs.len())
+    while a < b { let mid: u64 = (a + b) / 2; let r: Run = m.runs[mid]; if r.hi < hi || (r.hi == hi && r.lo <= lo) { a = mid + 1 } else { b = mid } }
+    if a == 0 { return NOBODY }
+    let r: Run = m.runs[a - 1]
+    if r.hi != hi || lo - r.lo >= r.n { return NOBODY }
+    near = a - 1
+    r.table
+}
+
+fn unit_in(table: Vec<Measure>, component: str) -> (str, str) { for m in table { if m.component == component { return (m.unit.clone(), m.item.clone()) } }; ("", "") }
+
+// ---- Out ----
+
+/// The units of a channel's columns. Those deeper inside a value are part of its Arrow type, and Rerun keeps them.
+fn measured(s: slab.Schema) -> Vec<Measure> {
+    let out: Vec<Measure> = []
+    let mark: str = if s.derived() is .Some(d) { d.text() } else { "" }
+    for f in s.fields.slice(s.first_value(), s.fields.len()) {
+        let item: str = if f.kind is .List { f.kids[0].unit.clone() } else { "" }
+        // Also give a unitless calculated channel (e.g. the recipe) a table of its own.
+        if f.unit != "" || item != "" || (mark != "" && out.is_empty()) {
+            out.push(Measure { component: f.name.clone(), unit: f.unit.clone(), item: move item, derived: mark.clone() })
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.component, b.component) }
+    out
+}
+
+/// A property's column, with everything in one list.
+fn units_field(name: str, kind: slab.Kind) -> slab.Field {
+    let f: slab.Field = slab.Field.new("$UNITS_OF:$name", "", .List)
+    f.kids.push(slab.Field.new("item", "", kind))
+    f.notes = [(ARCHETYPE, UNITS_OF)]
+    if kind is .Text { f.notes.push((COMPONENT_TYPE, "rerun.components.Text")) }
+    f
+}
+
+fn in_one(move kid: slab.Column) -> slab.Column { let c: slab.Column = slab.Column.new(.List); c.ends.push_u32_le(kid.len().to_u32()); c.kids.push(move kid); c }
+
+/// The property for these paths. Each table gets a number, which its units and its rows have in common.
+fn units_property(all: Vec<Measures>) -> (slab.Schema, Vec<slab.Column>) {
+    let texts: Vec<slab.Column> = [slab.Column.new(.Text) for _ in 0..4]
+    let marks: slab.Column = slab.Column.new(.Text)
+    let any: bool = false
+    let (sets, rows): (slab.Column, slab.Column) = (slab.Column.new(.U64), slab.Column.new(.U64))
+    let before: u64 = 0
+    for m in all {
+        for t in 0..m.tables.len() {
+            for x in m.tables[t] {
+                texts[0].push_text(m.path); texts[1].push_text(x.component); texts[2].push_text(x.unit); texts[3].push_text(x.item)
+                sets.push_bits(before + t)
+                marks.push_text(x.derived)
+                if x.derived != "" { any = true }
+            }
+        }
+        for r in m.runs { for v in [before + r.table, r.hi, r.lo, r.n] { rows.push_bits(v) } }
+        before += m.tables.len()
+    }
+    let s: slab.Schema = slab.Schema.new("")
+    let cols: Vec<slab.Column> = []
+    for name in ["path", "component", "unit", "item_unit"] { s.fields.push(units_field(name, .Text)) }
+    for c in move texts { cols.push(in_one(move c)) }
+    s.fields.push(units_field("set", .U64)); cols.push(in_one(move sets))
+    s.fields.push(units_field("rows", .U64)); cols.push(in_one(move rows))
+    if any { s.fields.push(units_field("derived", .Text)); cols.push(in_one(move marks)) }
+    // Two that say something else can't be on the same path, or Rerun would only keep one.
+    let b: Vec<u8> = []
+    for c in cols { all_of(c, mut b) }
+    s.path = "${PROPERTIES}autopsy_units_${hex_number(slab.sum(b))}"
+    (move s, move cols)
+}
+
+/// Every path of a file that has units, with the number of its recording, and where the rows of each channel go: which path,
+/// and which table there. A channel without units has `NOBODY`.
+fn measured_paths(o: slab.Opened, stores: Vec<u64>) -> (Vec<(u64, Measures)>, Vec<(u64, u64)>) {
+    let all: Vec<(u64, Measures)> = []
+    let known: std.Map<str, u64> = std.Map.new()
+    let to: Vec<(u64, u64)> = []
+    for s in o.schemas {
+        let t: Vec<Measure> = if s.role == slab.READINGS { measured(s) } else { [] }
+        if t.is_empty() { to.push((NOBODY, 0)); continue }
+        let (store, path): (u64, str) = (stores[s.recording.to_u64()], path_of(s))
+        let key: str = "$store $path"
+        let k: u64 = known.lookup(key) ?? all.len()
+        if k == all.len() { known.insert(move key, k); all.push((store, Measures.new(path))) }
+        to.push((k, all[k].1.table(move t)))
+    }
+    (move all, move to)
+}
+
+/// Writes down which units a file's rows are in. `firsts` are the numbers of each block's first row, for rows that
+/// don't have an ID yet.
+fn Export.units(mut e: Export, p: slab.Part, stores: Vec<u64>, hi: u64, firsts: Vec<u64>) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let (all, to) = measured_paths(p.o, stores)
+    if all.is_empty() { return }
+    let shelf: slab.Shelf = slab.Shelf.new()
+    for i in 0..p.o.blocks.len() {
+        let b: slab.Block = p.o.blocks[i]
+        let (k, table) = to[b.channel.to_u64()]
+        if k == NOBODY { continue }
+        let s: view slab.Schema = p.o.schemas[b.channel.to_u64()]
+        if !s.ids { all[k].1.add(Run { hi, lo: firsts[i], n: b.rows.to_u64(), table }); continue }
+        let ids: Vec<slab.Column> = p.columns(b, s.clocks.to_u64(), s.first_value(), mut shelf)?
+        for j in 0..ids[0].len() { let lo: u64 = ids[1].bits(j); if lo < std.u64.MAX { all[k].1.add(Run { hi: ids[0].bits(j), lo, n: 1, table }) } }
+    }
+    for store in 0..e.stores.len() {
+        let mine: Vec<Measures> = [x.1.in_order() for x in all if x.0 == store]
+        if !mine.is_empty() { e.say_units(store, move mine)? }
+    }
+}
+
+fn Export.say_units(mut e: Export, store: u64, move all: Vec<Measures>) fails { slab.Refused } {
+    let runs: u64 = 0
+    for m in all { runs += m.runs.len() }
+    if runs > MOST_RUNS { return }
+    all.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let (s, cols) = units_property(all)
+    // Rerun puts chunks in the order of their IDs. With one this low it comes before the rows it's about.
+    let lo: u64 = own_number(e.stores[store].0, s.path, []) >> 16
+    let (b, look, said) = arrow_message(s, move cols, e.stores[store].0, Marks { hi: 0, lo, first_row: lo })?
+    e.put(store, move b, move look, move said, mut .None)
+}
+
+/// The same with its tables sorted, so that the order of a file's channels makes no difference.
+fn Measures.in_order(m: Measures) -> Measures {
+    let old: Measures = m.clone()
+    old.settle()
+    let out: Measures = Measures.new(m.path)
+    let keys: Vec<(str, u64)> = [(key_of(old.tables[i]), i) for i in 0..old.tables.len()]
+    keys.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let now: Vec<u64> = Vec.filled(keys.len(), 0u64)
+    for k in keys { now[k.1] = out.table(old.tables[k.1].clone()) }
+    for r in old.runs { out.runs.push(Run { hi: r.hi, lo: r.lo, n: r.n, table: now[r.table] }) }
+    out
+}
+
+// ---- And back ----
+
+/// What's in one of the property's lists, or nothing if it isn't as we write it.
+fn units_list(s: slab.Schema, cols: Vec<slab.Column>, name: str, kind: slab.Kind) -> Option<slab.Column> {
+    let .Some(i) = s.find("$UNITS_OF:$name") else { return .None }
+    if !(cols[i].kind is .List) || cols[i].len() != 1 || cols[i].is_null(0) { return .None }
+    let kid: slab.Column = cols[i].kids[0].clone()
+    if kid.kind != kind || kid.valid.len() > 0 || cols[i].range_at(0) != (0, kid.len()) { return .None }
+    .Some(move kid)
+}
+
+/// The units in a chunk, or nothing if it isn't a property of ours that makes sense. Then it's a reading like any other.
+fn units_in(s: slab.Schema, cols: Vec<slab.Column>) -> Option<Vec<Measures>> {
+    if !s.path.starts_with(PROPERTIES) || s.clocks != 0 { return .None }
+    let .Some(paths) = units_list(s, cols, "path", .Text) else { return .None }
+    let .Some(components) = units_list(s, cols, "component", .Text) else { return .None }
+    let .Some(units) = units_list(s, cols, "unit", .Text) else { return .None }
+    let .Some(items) = units_list(s, cols, "item_unit", .Text) else { return .None }
+    let .Some(sets) = units_list(s, cols, "set", .U64) else { return .None }
+    let .Some(rows) = units_list(s, cols, "rows", .U64) else { return .None }
+    if rows.len() % 4 != 0 { return .None }
+    let marks: Option<slab.Column> = units_list(s, cols, "derived", .Text)
+    if marks.is_none() && s.find("$UNITS_OF:derived").is_some() { return .None }
+    let .Some(tables) = read_tables(paths, components, units, items, sets, marks) else { return .None }
+    let out: Vec<Measures> = []
+    let at: Vec<(u64, u64)> = []
+    for (path, t) in move tables {
+        if out.is_empty() || out[out.len() - 1].path != path { out.push(Measures.new(path)) }
+        let k: u64 = out.len() - 1
+        at.push((k, out[k].table(move t)))
+    }
+    for i in 0..rows.len() / 4 {
+        let (k, r) = (rows.bits(i * 4), Run { hi: rows.bits(i * 4 + 1), lo: rows.bits(i * 4 + 2), n: rows.bits(i * 4 + 3), table: 0 })
+        if k >= at.len() || r.n == 0 || r.lo > std.u64.MAX - r.n { return .None }
+        out[at[k].0].add(Run { hi: r.hi, lo: r.lo, n: r.n, table: at[k].1 })
+    }
+    .Some(move out)
+}
+
+/// The co-indexed lists of the property have one entry for each component.
+priv fn read_tables(paths: slab.Column, components: slab.Column, units: slab.Column, items: slab.Column, sets: slab.Column, marks: Option<slab.Column>) -> Option<Vec<(str, Vec<Measure>)>> {
+    let n: u64 = paths.len()
+    if marks is .Some(c) && c.len() != n { return .None }
+    if components.len() != n || units.len() != n || items.len() != n || sets.len() != n { return .None }
+    // The tables come one after the other, and have a path each.
+    let tables: Vec<(str, Vec<Measure>)> = []
+    for i in 0..n {
+        let k: u64 = sets.bits(i)
+        if k == tables.len() { tables.push((paths.text(i), [])) }
+        if k >= tables.len() || k != tables.len() - 1 || tables[k].0 != paths.text(i) { return .None }
+        let mark: str = if marks is .Some(c) { c.text(i) } else { "" }
+        if mark != "" && slab.Derived.read(mark).is_none() { return .None }
+        let x: Measure = Measure { component: components.text(i), unit: units.text(i), item: items.text(i), derived: move mark }
+        // They're sorted, so none is there twice.
+        let had: u64 = tables[k].1.len()
+        if had > 0 && tables[k].1[0].derived != x.derived { return .None }
+        if had > 0 && std.text.cmp(tables[k].1[had - 1].component, x.component) != .Less { return .None }
+        tables[k].1.push(move x)
+    }
+    .Some(move tables)
+}
+
+/// Remembers which units a recording's rows are in.
+fn Reading.learn(mut r: Reading, recording: u32, move all: Vec<Measures>) {
+    for m in move all {
+        let key: str = "$recording ${m.path}"
+        let .Some(k) = r.measured.lookup(key) else { r.measured.insert(move key, r.units.len()); r.units.push(move m); continue }
+        for x in m.runs { let t: u64 = r.units[k].table(m.tables[x.table].clone()); r.units[k].add(Run { hi: x.hi, lo: x.lo, n: x.n, table: t }) }
+        // One without any rows counts too, see `Measures.agreed`.
+        for t in m.tables { let _ = r.units[k].table(t.clone()) }
+    }
+}
+
+/// A chunk, or part of one, with the key of its channel.
+struct Piece { s: slab.Schema, key: Vec<u8>, cols: Vec<slab.Column> }
+
+/// Gives a chunk's columns back the units they lost. That's nearly always one piece, and it's untouched if it has
+/// them still.
+fn Reading.with_units(mut r: Reading, recording: u32, move x: Piece) -> Vec<Piece> {
+    if r.units.is_empty() || !x.s.ids { return [move x] }
+    let .Some(k) = r.measured.lookup("$recording ${x.s.path}") else { return [move x] }
+    let bare: Vec<u64> = []
+    for i in x.s.first_value()..x.s.fields.len() {
+        let f: view slab.Field = x.s.fields[i]
+        if f.unit == "" && (f.kids.is_empty() || f.kids[0].unit == "") && r.units[k].tables.any({ t => t.any({ m => m.component == f.name }) }) { bare.push(i) }
+    }
+    if bare.is_empty() && (x.s.note(slab.DERIVED).is_some() || !r.units[k].calculations()) { return [move x] }
+    r.units[k].settle()
+    r.units[k].give(move x, bare)
+}
+
+/// Part of a chunk that's being worked on. `rows` says which table goes for each row, and the columns in `bare` before
+/// `next` are done.
+struct Work { x: Piece, rows: Vec<u64>, next: u64 }
+
+priv fn Measures.calculations(m: Measures) -> bool {
+    m.tables.any({ t => !t.is_empty() && t[0].derived != "" })
+}
+
+priv fn Measures.origin(m: Measures, table: u64) -> str {
+    if table >= m.tables.len() || m.tables[table].is_empty() { "" } else { m.tables[table][0].derived.clone() }
+}
+
+/// A rewrite can combine rows from several calculations, or from both a
+/// capture and a calculation. Only an exact row ID can give a row its
+/// original mark. In particular, the fallback for units doesn't apply.
+priv fn Measures.by_origin(m: Measures, move w: Work) -> Vec<Work> {
+    if w.x.s.note(slab.DERIVED).is_some() || w.rows.is_empty() || !m.calculations() { return [move w] }
+    let first: u64 = w.rows[0]
+    if w.rows.all({ i => i == first }) {
+        let mark: str = m.origin(first)
+        if mark != "" { w.x.s.notes.push((slab.DERIVED, move mark)) }
+        return [move w]
+    }
+    let (out, known): (Vec<Work>, std.Map<str, u64>) = ([], std.Map.new())
+    let start: u64 = 0
+    while start < w.rows.len() {
+        let mark: str = m.origin(w.rows[start])
+        let k: u64 = known.lookup(mark) ?? out.len()
+        if k == out.len() {
+            known.insert(mark.clone(), k)
+            let s: slab.Schema = w.x.s.clone()
+            if mark != "" { s.notes.push((slab.DERIVED, move mark)) }
+            out.push(Work { x: Piece { s: move s, key: [], cols: [c.like() for c in w.x.cols] }, rows: [], next: 0 })
+        }
+        let end: u64 = start
+        while end < w.rows.len() && w.rows[end] == w.rows[start] { out[k].rows.push(w.rows[end]); end += 1 }
+        for j in 0..w.x.cols.len() { out[k].x.cols[j].append(w.x.cols[j], start, end) }
+        start = end
+    }
+    for part in mut out { for c in mut part.x.cols { c.materialize() } }
+    out.reverse()
+    out
+}
+
+fn Measures.give(m: Measures, move x: Piece, bare: Vec<u64>) -> Vec<Piece> {
+    let (clocks, near): (u64, u64) = (x.s.clocks.to_u64(), 0)
+    let rows: Vec<u64> = [m.find(x.cols[clocks].bits(j), x.cols[clocks + 1].bits(j), mut near) for j in 0..x.cols[clocks].len()]
+    let todo: Vec<Work> = m.by_origin(Work { x: move x, rows: move rows, next: 0 })
+    let out: Vec<Piece> = []
+    while (try todo.pop()) is .Ok(w) {
+        if w.next == bare.len() { w.x.key = w.x.s.packed(); let Work { x: done, .. } = move w; out.push(move done); continue }
+        let i: u64 = bare[w.next]
+        w.next += 1
+        let (units, which) = m.units_for(w.x.s.fields[i].name, w.x.cols[i], w.rows)
+        if units.len() == 1 { put_unit(units[0], mut w.x.s.fields[i], mut w.x.cols[i]); todo.push(move w); continue }
+        for k in 0..units.len() {
+            // The last one goes on top, and the first one should come out first.
+            let u: u64 = units.len() - 1 - k
+            let part: Work = w.only(which, u)
+            put_unit(units[u], mut part.x.s.fields[i], mut part.x.cols[i])
+            todo.push(move part)
+        }
+    }
+    out
+}
+
+/// The units a column has, and which of them each row is in. Rows without a value go with the ones before them.
+fn Measures.units_for(m: Measures, component: str, c: slab.Column, rows: Vec<u64>) -> (Vec<(str, str)>, Vec<u64>) {
+    let units: Vec<(str, str)> = []
+    // What each table comes to. The last place is for rows without one.
+    let seen: Vec<u64> = Vec.filled(m.tables.len() + 1, NOBODY)
+    let which: Vec<u64> = Vec.with_capacity<u64>(rows.len())
+    let now: u64 = 0
+    for j in 0..rows.len() {
+        if has_value(c, j) {
+            let t: u64 = std.num.min(rows[j], m.tables.len())
+            if seen[t] == NOBODY {
+                let u: (str, str) = if t < m.tables.len() { unit_in(m.tables[t], component) } else { ("", "") }
+                seen[t] = 0
+                while seen[t] < units.len() && units[seen[t]] != u { seen[t] += 1 }
+                if seen[t] == units.len() { units.push(move u) }
+            }
+            now = seen[t]
+        }
+        which.push(now)
+    }
+    if units.is_empty() { units.push(m.agreed(component)) }
+    (move units, move which)
+}
+
+fn has_value(c: slab.Column, i: u64) -> bool { if c.is_null(i) { return false }; if !(c.kind is .List) { return true }; let (a, b) = c.range_at(i); b > a }
+
+/// The unit for a column without a single value, which can't be wrong about any. It has one if every table that knows the
+/// component says the same.
+fn Measures.agreed(m: Measures, component: str) -> (str, str) {
+    let got: Option<(str, str)> = .None
+    for t in m.tables {
+        let u: (str, str) = unit_in(t, component)
+        if u == ("", "") { continue }
+        if got is .Some(x) { if x != u { return ("", "") } }
+        got = .Some(move u)
+    }
+    got ?? ("", "")
+}
+
+/// Sets a column's unit. Rerun's lists of bytes are one value to us, unless what's in them has a unit.
+fn put_unit(u: (str, str), mut f: slab.Field, mut c: slab.Column) {
+    f.unit = u.0.clone()
+    if u.1 == "" { return }
+    if f.kind is .Bytes && (f.note(TYPE) ?? "").starts_with("list<uint8") {
+        f.kind = .List
+        f.notes = [n.clone() for n in f.notes if n.0 != TYPE]
+        f.kids.push(slab.Field.new("item", "", .U8))
+        let kid: slab.Column = slab.Column.of(.U8, std.mem.take(mut c.data))
+        c.kind = .List
+        c.kids.push(move kid)
+    }
+    if f.kids.len() == 1 { f.kids[0].unit = u.1.clone() }
+}
+
+/// The rows that are in unit `u`, in the order they were.
+fn Work.only(w: Work, which: Vec<u64>, u: u64) -> Work {
+    let out: Work = Work { x: Piece { s: w.x.s.clone(), key: [], cols: [c.like() for c in w.x.cols] }, rows: [], next: w.next }
+    let i: u64 = 0
+    while i < which.len() {
+        if which[i] != u { i += 1; continue }
+        let from: u64 = i
+        while i < which.len() && which[i] == u { out.rows.push(w.rows[i]); i += 1 }
+        for k in 0..w.x.cols.len() { out.x.cols[k].append(w.x.cols[k], from, i) }
+    }
+    for c in mut out.x.cols { c.materialize() }
+    out
+}
+
+/// A number for what's on a path, for its IDs. The same always gets the same one, so it doesn't matter if
+/// two files that have it are joined.
+fn own_number(store: Vec<u8>, path: str, more: Vec<u8>) -> u64 { let b: Vec<u8> = store.clone(); b.push_str(path); b.push_bytes(more); std.bytes.load_u64_le(std.crypto.sha256(b), 0) >> 1 }
+
+/// Everything in a column, for telling it from others.
+fn all_of(c: slab.Column, mut b: Vec<u8>) { b.push_u64_le(c.len()); b.push_bytes(c.valid); b.push_bytes(c.data); b.push_bytes(c.ends); for k in c.kids { all_of(k, mut b) } }

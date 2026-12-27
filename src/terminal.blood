@@ -1,0 +1,53 @@
+/// Text from files and recordings can reach a terminal through reports,
+/// errors and paths. Leave layout intact without emitting control sequences.
+namespace slab.terminal
+
+fn invisible(c: u32) -> bool {
+    (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) ||
+    (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+}
+
+/// Escape nonprinting Unicode as JSON-compatible escapes. For example DEL
+/// can legally occur unescaped in JSON, where a backslash-x escape cannot.
+pub fn harmless(s: str) -> str {
+    let out: str = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 && b != '\n' && b != '\t' {
+            out.push(s[start..i])
+            out.push("\\x${slab.artifacts.hex([b])}")
+            start = i + 1
+        } else if b == 127 || b == 0xc2 || b == 0xe2 || b == 0xef {
+            let next = if b < 128 { i + 1 } else if b == 0xc2 { i + 2 } else { i + 3 }
+            for c in s[i..next].chars() {
+                if invisible(c) {
+                    out.push(s[start..i])
+                    out.push("\\u${slab.artifacts.hex([(c >> 8).to_u8(), (c & 255).to_u8()])}")
+                    start = next
+                }
+            }
+            i = next
+            continue
+        }
+        i += 1
+    }
+    if start == 0 { return s.clone() }
+    out.push(s[start..])
+    out
+}
+
+test "terminal control codes stay printable and JSON still carries the original text" {
+    let label = "23°C Δ 🚁\u{7f}left\u{9b}3J\u{202e}right\u{feff}雪"
+    let clean = harmless(label)
+    assert clean == "23°C Δ 🚁\\u007fleft\\u009b3J\\u202eright\\ufeff雪"
+    assert std.json.decode<str>(harmless(std.json.encode(label)))? == label
+}
+
+/// Print a complete report, preserving the command status unless stdout failed.
+pub fn report(out: str, code: u8, trouble: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(harmless(out))) catch { std.sys.IoError { .. } => return 2 }
+    if trouble != "" { std.sys.Stdio.eprintln(harmless(trouble)) }
+    code
+}

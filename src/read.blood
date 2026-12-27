@@ -1,0 +1,529 @@
+/// Questions you can ask of a finished or crashed file.
+namespace slab
+
+/// Runs of rows whose clock is in `from <= t < to`. A sorted clock has at most one. Here and in
+/// every other question about a range, the highest `to` there is means "to the very end".
+pub fn hits(clock: Column, sorted: bool, from: i64, to: i64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if sorted {
+        let a: u64 = lower(clock, from)
+        let b: u64 = if to == std.i64.MAX { clock.len() } else { lower(clock, to) }
+        if a < b { out.push((a, b)) }
+        return out
+    }
+    let n: u64 = clock.len()
+    let i: u64 = 0
+    while i < n {
+        let a: u64 = i
+        while i < n && !clock.is_null(i) && clock.bits(i).to_i64() >= from && before(clock.bits(i).to_i64(), to) { i += 1 }
+        if i > a { out.push((a, i)) } else { i += 1 }
+    }
+    out
+}
+
+@inline fn before(t: i64, to: i64) -> bool { t < to || to == std.i64.MAX }
+
+/// The columns a query returns: the clock, then the fields asked for.
+pub fn picked(clock: u64, want: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [clock]
+    for k in want { out.push(k) }
+    out
+}
+
+/// Rows of one channel with `from <= clock < to`, in clock order. Rows at the same moment go by
+/// the main clock, then the order they arrived. Column 0 of the answer is the clock, then `fields`.
+/// The channel must have a clock.
+pub fn query(f: [u8], o: Opened, channel: u32, clock: u64, fields: [u64], from: i64, to: i64) -> Rows fails { Damaged } {
+    if channel.to_u64() >= o.schemas.len() { fail Damaged { at: 0 } }
+    let s: view Schema = o.schemas[channel.to_u64()]
+    if clock >= s.clocks.to_u64() { fail Damaged { at: 0 } }
+    let want: Vec<u64> = asked(clock, fields)
+    for x in want { if x >= s.fields.len() { fail Damaged { at: 0 } } }
+    let out: Rows = Rows.blank(s.fields, picked(clock, want), false)
+    for k in o.blocks {
+        if k.channel != channel { continue }
+        let .Some(r) = o.range(k, clock) else { continue }
+        if r.2.to_i64() < from || !before(r.1.to_i64(), to) { continue }
+        let cols: Vec<ColumnInfo> = o.columns(f, k)?
+        let times: Column = read_column(f, cols[clock])?
+        let runs: Vec<(u64, u64)> = hits(times, cols[clock].sorted, from, to)
+        if runs.len() == 0 { continue }
+        for r in runs { out.cols[0].append(times, r.0, r.1); out.n += r.1 - r.0 }
+        for j in 0..want.len() {
+            let c: Column = read_column(f, cols[want[j]])?
+            for r in runs { out.cols[j + 1].append(c, r.0, r.1) }
+        }
+    }
+    out.settle(clock)
+    out
+}
+
+/// Smallest and largest value per step. Exact: a chunk's stored range is only used when the whole
+/// chunk falls in one step, and otherwise its values are read.
+pub fn overview(f: [u8], o: Opened, channel: u32, column: u64, from: i64, to: i64, most: u64) -> Overview fails { Damaged } {
+    let v: Overview = Overview.blank(from, to, most)
+    if v.bins.len() == 0 { return v }
+    let (a, z) = v.range()
+    for k in o.blocks {
+        if k.channel != channel || k.still || k.last_time < a || k.first_time > z { continue }
+        let .Some(r) = o.range(k, column) else { continue }
+        if k.first_time >> v.shift == k.last_time >> v.shift {
+            v.put(k.first_time, plot_value(r.0, r.1), plot_value(r.0, r.2))
+        } else {
+            let cols: Vec<ColumnInfo> = o.columns(f, k)?
+            v.put_all(read_column(f, cols[0])?, read_column(f, cols[column])?)
+        }
+    }
+    v
+}
+
+pub struct Report {
+    pub blocks: u64
+    pub rows: u64
+    pub bad_columns: u64
+    pub bad_blocks: u64
+    pub lost: u64
+    /// Finished properly, with an index that agrees with every block.
+    pub good_index: bool
+    pub good_header: bool
+    /// Things wrong with how a finished file was sealed.
+    pub faults: u64
+    /// Index parts that are damaged. That loses nothing, but opening an unfinished file takes longer.
+    pub bad_index: u64
+}
+
+/// Which of a block's columns are damaged, or nothing if you can't even tell what's in it.
+fn health(f: [u8], base: u64, o: Opened, k: Block) -> Option<Vec<u64>> {
+    let .Ok(cols) = try o.columns_in(f, base, k) else { return .None }
+    let s: Shop = Shop.new()
+    .Some([i for i in 0..cols.len() if !honest_with(f, base, cols[i], mut s)])
+}
+
+/// How many of the zeros in front of a block's big runs aren't zeros. Nothing reads them.
+fn stained(f: [u8], base: u64, k: Block) -> u64 {
+    let from: u64 = k.at + k.head()
+    let n: u64 = 0
+    if k.body > k.small { for x in f[from - base..std.num.min(round_up(from, LINE), k.end()) - base] { if x != 0 { n += 1 } } }
+    n
+}
+
+/// Whether what's in an index part is what its directory says.
+fn part_is_whole(b: [u8]) -> bool {
+    let from: u64 = HEADER + PART_FIXED + 4
+    b.len >= from && std.bytes.load_u32_le(b, 28).to_u64() == PART_FIXED + 4 && std.hash.crc32c(b[from..b.len]) == std.bytes.load_u32_le(b, HEADER + 32)
+}
+
+/// True when every byte of the file is accounted for and right.
+pub fn Report.perfect(r: Report) -> bool { r.bad_columns + r.bad_blocks + r.lost + r.faults == 0 && r.good_index && r.good_header }
+
+/// Checks a file of either layout.
+pub fn check_file(move f: Vec<u8>) -> Report needs { std.tasks.Tasks } fails { Damaged, Unsupported } {
+    let x: Recovered = recover(move f)?
+    if !x.front.on() { return check(x.data)? }
+    x.o.report(std.tasks.par_map_dynamic(x.o.blocks, 1) { k => x.o.look_at(x.data[k.at..k.end()], k.at, k) }, x.faults)
+}
+
+/// What came of looking at a block: how many of its columns are damaged, or nothing if you can't even tell what's in
+/// it, how many of the zeros in it aren't, and whether the index is right about it.
+struct Looked { harm: Option<u64>, stained: u64, right: bool }
+
+fn Opened.look_at(o: Opened, f: [u8], base: u64, k: Block) -> Looked {
+    let harm: Option<u64> = if health(f, base, o, k) is .Some(h) { .Some(h.len()) } else { .None }
+    Looked { harm, stained: stained(f, base, k), right: o.index_is_right(f[k.at - base..k.end() - base], k) }
+}
+
+/// What to say about a sealed file, going by all of its blocks.
+fn Opened.report(o: Opened, all: Vec<Looked>, faults: u64) -> Report {
+    let r: Report = Report { blocks: 0, rows: 0, bad_columns: 0, bad_blocks: o.lost_blocks, lost: o.lost, good_index: o.clean, good_header: o.good_header, faults, bad_index: 0 }
+    for i in 0..all.len() {
+        r.lost += all[i].stained
+        if !all[i].right { r.good_index = false }
+        if all[i].harm is .Some(n) { r.bad_columns += n; r.blocks += 1; r.rows += o.blocks[i].rows.to_u64() } else { r.bad_blocks += 1 }
+    }
+    r
+}
+
+/// Reads the whole file and checks all of it, including the parts `open` takes on trust.
+pub fn check(f: [u8]) -> Report needs { std.tasks.Tasks } fails { Damaged, Unsupported } {
+    let c: Checking = Checking.new(open(f)?, f.len)
+    while c.want() is .Some(_) { c.step(f, 0)? }
+    Checking.done(move c)
+}
+
+/// A check that's under way. Like `Opening`, it's shown a file whole or a piece at a time. It compares `quick`,
+/// which is what `open` said, with what it finds by going over every block. So far it has checked `blocks`
+/// blocks and `parts` index parts.
+struct Checking { quick: Opened, x: Opening, blocks: u64, parts: u64, r: Report }
+
+fn Checking.new(move quick: Opened, size: u64) -> Checking {
+    let x: Opening = Opening.over_all(size, quick.id, quick.good_header)
+    Checking { quick: move quick, x: move x, blocks: 0, parts: 0, r: Report { blocks: 0, rows: 0, bad_columns: 0, bad_blocks: 0, lost: 0, good_index: false, good_header: false, faults: 0, bad_index: 0 } }
+}
+
+/// What it has to see next, or nothing once it has seen it all. When a block went on past the end of the last
+/// piece, that's all of that block.
+fn Checking.want(c: Checking) -> Option<(u64, u64)> {
+    if c.blocks < c.x.o.blocks.len() { let k: Block = c.x.o.blocks[c.blocks]; return .Some((k.at, k.end())) }
+    if c.parts < c.x.parts.len() { let (at, n) = c.x.parts[c.parts]; return .Some((at, at + n)) }
+    if c.x.stage is .Done { .None } else { .Some((c.x.from, c.x.to)) }
+}
+
+/// Goes on with `b`, which is the file from byte `base` on.
+fn Checking.step(mut c: Checking, b: [u8], base: u64) needs { std.tasks.Tasks } fails { Damaged, Unsupported } {
+    let end: u64 = base + b.len
+    if c.x.from >= base && c.x.to <= end { c.x.step(b, base)? }
+    let (from, first) = (c.blocks, c.parts)
+    while c.blocks < c.x.o.blocks.len() && c.x.o.blocks[c.blocks].end() <= end { c.blocks += 1 }
+    while c.parts < c.x.parts.len() && c.x.parts[c.parts].0 + c.x.parts[c.parts].1 <= end { c.parts += 1 }
+    let found: Vec<Option<Vec<u64>>> = std.tasks.par_map_dynamic(c.x.o.blocks[from..c.blocks], 1) { k => health(b, base, c.x.o, k) }
+    for x in found { if x is .Some(h) { c.r.bad_columns += h.len() } else { c.r.bad_blocks += 1 } }
+    for k in c.x.o.blocks[from..c.blocks] { c.r.lost += stained(b, base, k) }
+    for p in c.x.parts[first..c.parts] { if !part_is_whole(b[p.0 - base..p.0 + p.1 - base]) { c.r.bad_index += 1 } }
+}
+
+fn Checking.done(move c: Checking) -> Report {
+    let Checking { quick, x, r, .. } = move c
+    let o: Opened = Opening.done(move x)
+    r.blocks = o.blocks.len()
+    r.bad_blocks += o.lost_blocks
+    r.lost += o.lost
+    r.good_index = quick.clean && quick.blocks.len() == o.blocks.len() && quick.ranges == o.ranges
+    r.good_header = o.good_header
+    for i in 0..o.blocks.len() {
+        let k: Block = o.blocks[i]
+        r.rows += k.rows.to_u64()
+        if r.good_index {
+            let q: Block = quick.blocks[i]
+            if q.at != k.at || q.seq != k.seq || q.small != k.small || q.channel != k.channel || q.rows != k.rows || q.still != k.still || q.first_time != k.first_time || q.last_time != k.last_time { r.good_index = false }
+        }
+    }
+    if r.good_index && !quick.names_are_right(mut o) { r.good_index = false }
+    r
+}
+
+/// Whether the index has the same names, types and notes as the blocks, which were read into `o`.
+fn Opened.names_are_right(quick: Opened, mut o: Opened) -> bool { o.name_all(); quick.schemas == o.schemas && quick.recordings == o.recordings }
+
+/// Whether `c` is a non-null `List`/`Bytes` chain (or plain leaf) ending in an uncompressed `RAW` leaf.
+fn is_raw_chain(c: ColumnInfo) -> bool {
+    if c.has_nulls { return false }
+    if c.kind is .List | .Bytes { return c.kids.len() == 1 && is_raw_chain(c.kids[0]) }
+    c.tag == RAW && c.count > 0 && (c.kind is .U8 | .Bool | .U32 | .I32 | .U64 | .I64 | .F32 | .F64)
+}
+
+/// Verifies a `List`/`Bytes` chain ending in a non-null `RAW` leaf directly on `f`, avoiding
+/// allocating and copying multi-megabyte video/image payloads during `Draft.put` and `check`.
+fn honest_raw_chain(f: [u8], base: u64, c: ColumnInfo, need_range: bool, mut s: Shop) -> Option<Option<(u64, u64)>> fails { Damaged } {
+    if c.has_nulls { return .None }
+    let n: u64 = c.count.to_u64()
+    let size: u64 = c.size.to_u64()
+    if size > 0 && (c.from < base || c.from - base > f.len || size > f.len - (c.from - base) || c.sums < base || c.sums - base + pieces(size) * 8 > f.len) { fail Damaged { at: c.from } }
+    let mine: [u8] = if size == 0 { f[0..0] } else { f[c.from - base..c.from - base + size] }
+    if c.kind is .List | .Bytes {
+        if c.kids.len() != 1 { return .None }
+        if size > 0 && !checked_run(mine, f[c.sums - base..c.sums - base + pieces(size) * 8], size, 0, size) { fail Damaged { at: c.from } }
+        let kid_n: u64 = c.kids[0].count.to_u64()
+        if c.tag == CONST {
+            if mine.len != 0 || n * c.a != kid_n || kid_n > std.u32.MAX.to_u64() { fail Damaged { at: c.from } }
+        } else {
+            let own: Column = decode_with(.U32, c.tag, c.a, c.b, false, mine, n, mut s)?
+            if own.repr != REPR_PLAIN { own.materialize() }
+            if !add_up(mut own.data.view_of_mut(), n, 0, kid_n) { fail Damaged { at: c.from } }
+        }
+        return honest_raw_chain(f, base, c.kids[0], need_range, mut s)?
+    }
+    let w: u64 = c.kind.width()
+    if w == 0 || c.tag != RAW || n == 0 || n > MAX_BLOB_BYTES || n * w > MAX_BLOB_BYTES { return .None }
+    if size != n * w { fail Damaged { at: c.from } }
+    if !checked_run(mine, f[c.sums - base..c.sums - base + pieces(size) * 8], size, 0, size) { fail Damaged { at: c.from } }
+    if !need_range { return .Some(.None) }
+    bounds(c.kind, mine, n)
+}
+
+/// Whether a column reads back, and what the directory says about it is true.
+fn honest(f: [u8], base: u64, c: ColumnInfo) -> bool {
+    let s: Shop = Shop.new()
+    honest_with(f, base, c, mut s)
+}
+
+/// Whether a column reads back, and what the directory says about it is true, reusing `s`.
+fn honest_with(f: [u8], base: u64, c: ColumnInfo, mut s: Shop) -> bool {
+    if !c.sorted && !c.all_null && is_raw_chain(c) {
+        let need_range: bool = c.plots().width() > 0
+        let .Ok(got) = try honest_raw_chain(f, base, c, need_range, mut s) else { return false }
+        if got is .Some(r) {
+            if !need_range { return true }
+            return match r {
+                .Some(b) => c.has_range && b.0 == c.lo && b.1 == c.hi,
+                .None => !c.has_range,
+            }
+        }
+    }
+    let .Ok(got) = try decode_tree(f, base, c, mut s) else { return false }
+    if c.sorted && !rising(got, c.count.to_u64()) { return false }
+    if c.all_null != (got.valid.len() > 0 && !any_real(got)) { return false }
+    if got.plots().width() == 0 { return true }
+    match range_within(got) {
+        .Some(r) => c.has_range && r.0 == c.lo && r.1 == c.hi,
+        .None => !c.has_range,
+    }
+}
+
+/// Rewrites a whole file into an empty `w` with its small chunks merged, keeping every row and which one counts at every
+/// moment, on every clock. Channels where that would change are left in turns, see `last_moved.blood`. What's ready is moved to `out` as it goes. The caller closes the writer. Fails if anything
+/// it reads is damaged.
+///
+/// Video comes out in chunks that start with a keyframe, so showing any moment takes one chunk, and
+/// gets its keyframes marked if they aren't yet. With `remark`, marks already there are thrown away
+/// and made again, where the codec is known.
+pub fn tidy(f: [u8], o: Opened, remark: bool, mut w: Writer) needs { std.tasks.Tasks, Mem } fails { Damaged, Refused } {
+    w.expect(f.len + f.len / 8)
+    tidy_by(o, o.incomplete(), remark, mut w, Queue.new(), { k, a, b => o.got(f, k, a, b) }, { mut _ => .Yes(true) }) catch { std.os.Errno { .. } => { fail Damaged { at: 0 } }, _ => ? }
+}
+
+/// Columns `a..b` of a block of a file in memory.
+fn Opened.got(o: Opened, f: [u8], k: Block, a: u64, b: u64) -> Got<Vec<Column>> {
+    try {
+        let cols: Vec<ColumnInfo> = o.columns(f, k)?
+        let out: Vec<Column> = []
+        for i in a..b { out.push(read_column(f, cols[i])?) }
+        .Yes(move out)
+    } catch { Damaged { at } => .Bad(at) }
+}
+
+/// The same for a file that may not be in memory. `get` reads some of a block's columns, and `drain` is called
+/// whenever there's more in the writer, to take it from there.
+fn tidy_by(o: Opened, incomplete: bool, remark: bool, mut w: Writer, move q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    for r in o.recordings { let _ = w.record(r.for_copy(incomplete), .None)? }
+    // The same video can be on several channels, because only some frames came with a mark. Without
+    // the marks, those are the same.
+    let kinds: Vec<Vec<u8>> = []
+    for s in o.schemas { kinds.push(if s.clocks > 0 && s.find(FRAME).is_some() { unmarked(s).packed() } else { [] }) }
+    let (turns, doubt): (Vec<u64>, Vec<Vec<str>>) = in_turns_or_doubt(o, get)?
+    for c in 0..o.schemas.len() {
+        if turns[c] != c { continue }
+        let mine: Vec<u64> = [d for d in 0..o.schemas.len() if turns[d] == c]
+        if mine.len() > 1 { tidy_in_turns(o, mine, mut w, mut q, get, drain)?; continue }
+        if kinds[c].len() == 0 { tidy_channel(o, c.to_u32(), remark, doubt[c], mut w, mut q, get, drain)?; continue }
+        let same: Vec<u64> = []
+        for d in 0..o.schemas.len() { if kinds[d] == kinds[c] { same.push(d) } }
+        if same[0] == c { tidy_video(o, same, remark, doubt, mut w, mut q, get, drain)? }
+    }
+    q.finish(mut w)?
+    let _ = drain(mut w).out()?
+}
+
+/// Which channels have to stay in turns with others, as the first of them, and otherwise the channel itself. Video can't,
+/// because it's put together by keyframes. So for that it says on which clocks the order will be in doubt.
+fn in_turns_or_doubt(o: Opened, get: (Block, u64, u64) -> Got<Vec<Column>>) -> (Vec<u64>, Vec<Vec<str>>) fails { std.os.Errno, Damaged, Refused } {
+    let blocks: Vec<Vec<(u64, Block)>> = [[] for _ in o.schemas]
+    for i in 0..o.blocks.len() { blocks[o.blocks[i].channel.to_u64()].push((i, o.blocks[i])) }
+    let all: Vec<Speaker> = [Speaker { run: if o.recordings[s.recording.to_u64()].is_layout { "layout ${s.recording}" } else { "${s.recording}" }, s: s.clone(), blocks: blocks[s.channel.to_u64()].clone() } for s in o.schemas]
+    let bad: Vec<Clash> = clashes(all, { a, b => if o.schemas[a].ids || o.schemas[b].ids { .Never } else { .Places } }, { i, k, c => if o.range(all[i].blocks[k].1, c) is .Some(r) { .Some((r.1.to_i64(), r.2.to_i64())) } else { .None } }, { i, k, c => times_of(get(all[i].blocks[k].1, c, c + 1), all[i].s.clocks == 0, []) })?
+    let up: Joined = Joined { up: [c for c in 0..o.schemas.len()] }
+    // Keeping some in turns moves them to where the first of them goes, which can be a problem for another.
+    let more: bool = true
+    while more {
+        more = false
+        for x in bad {
+            let (a, b) = (up.root(x.a), up.root(x.b))
+            if a != b && (if a < b { x.first } else { x.after }) { up.join(a, b); more = true }
+        }
+    }
+    let turns: Vec<u64> = [up.root(c) for c in 0..o.schemas.len()]
+    let film: Vec<bool> = [false for _ in o.schemas]
+    for s in o.schemas { if s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { film[turns[s.channel.to_u64()]] = true } }
+    let doubt: Vec<Vec<str>> = [[] for _ in o.schemas]
+    for x in bad { if turns[x.a] == turns[x.b] && film[turns[x.a]] { add_name(mut doubt[x.a], x.clock); add_name(mut doubt[x.b], x.clock) } }
+    ([if film[turns[c]] { c } else { turns[c] } for c in 0..turns.len()], move doubt)
+}
+
+/// Copies channels in the order their blocks are in, and only merges those that are next to each other.
+fn tidy_in_turns(o: Opened, channels: Vec<u64>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    let to: Map<u32, u32> = Map.new()
+    for c in channels { to.insert(c.to_u32(), w.describe(o.schemas[c].as_tidied(o, [], get)?)?) }
+    // Rows that wait, where they go, and how many clocks they have.
+    let now: Option<(u32, Rows, u64)> = .None
+    for k in o.blocks {
+        let .Some(n) = to.lookup(k.channel) else { continue }
+        let s: view Schema = o.schemas[k.channel.to_u64()]
+        let cols: Vec<Column> = get(k, 0, s.fields.len()).out()?
+        if now is .Some(x) {
+            if x.0 == n && x.1.n + k.rows.to_u64() <= 4096 && x.1.bytes() + k.body.to_u64() <= 524_288 {
+                let r: Rows = x.1.clone()
+                for j in 0..cols.len() { r.cols[j].append(cols[j], 0, cols[j].len()) }
+                r.n += k.rows.to_u64()
+                now = .Some((n, move r, x.2))
+                continue
+            }
+            put(mut w, mut q, x.0, x.1.clone(), x.2, drain)?
+        }
+        let r: Rows = Rows.blank(s.fields, [i for i in 0..s.fields.len()], s.clocks == 0)
+        r.cols = move cols
+        r.n = k.rows.to_u64()
+        now = .Some((n, move r, s.clocks.to_u64()))
+    }
+    if now is .Some(x) { put(mut w, mut q, x.0, x.1.clone(), x.2, drain)? }
+}
+
+/// A channel as it's described in the tidied file. Rows go in order of time, so if they weren't, that the last one written was
+/// the last one recorded isn't so any more. That only matters if it ever loses its clocks.
+fn Schema.as_tidied(s: Schema, o: Opened, doubt: Vec<str>, get: (Block, u64, u64) -> Got<Vec<Column>>) -> Schema fails { std.os.Errno, Damaged, Refused } {
+    let out: Schema = s.clone()
+    if s.clocks == 0 || s.ids || s.role != READINGS { return out }
+    let (last, sorted): (i64, bool) = (std.i64.MIN, true)
+    for k in o.blocks {
+        if k.channel != s.channel { continue }
+        if k.first_time < last { sorted = false; break }
+        if k.rows > 1 && k.first_time != k.last_time {
+            let t: Vec<Column> = get(k, 0, 1).out()?
+            for i in 1..t[0].len() { if t[0].bits(i).to_i64() < t[0].bits(i - 1).to_i64() { sorted = false; break } }
+            if !sorted { break }
+        }
+        last = k.last_time
+    }
+    if sorted && doubt.is_empty() { return out }
+    let all: Vec<str> = s.in_doubt()
+    for x in doubt { add_name(mut all, x) }
+    if !sorted {
+        add_name(mut all, "")
+        // Video is put in order of time whatever that does to other clocks.
+        if s.find(FRAME).is_some() { for c in 1..std.num.max(1, s.clocks.to_u64()) { add_name(mut all, s.fields[c].name) } }
+    }
+    out.note_doubt(all)
+    out
+}
+
+fn unmarked(s: Schema) -> Schema {
+    let u: Schema = s.clone()
+    u.channel = 0
+    u.fields.clear()
+    for i in 0..s.fields.len() { if s.find(KEYFRAME) != .Some(i) { u.fields.push(s.fields[i].clone()) } }
+    u
+}
+
+fn tidy_channel(o: Opened, channel: u32, remark: bool, doubt: Vec<str>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    let s: view Schema = o.schemas[channel.to_u64()]
+    // Marks with nothing else are made again along with the video.
+    if remark && s.clocks > 0 && s.find(KEYFRAME).is_some() && s.fields.len() == s.first_value() + 1 && has_video(o, s) && knows(codec_of(o, s.path, s.recording, get)?) { return }
+    let to: u32 = w.describe(s.as_tidied(o, doubt, get)?)?
+    let every: Vec<u64> = []
+    for i in 0..s.fields.len() { every.push(i) }
+    let all: Rows = Rows.blank(s.fields, every, s.clocks == 0)
+    for i in 0..o.blocks.len() {
+        let k: Block = o.blocks[i]
+        if k.channel != channel { continue }
+        // Keep large individual samples independently readable. Combining
+        // them can make a single image or scan fetch several megabytes.
+        if all.n > 0 && (all.n + k.rows.to_u64() > 4096 || all.bytes() + k.body.to_u64() > 524_288) { put(mut w, mut q, to, std.mem.replace(mut all, Rows.blank(s.fields, every, s.clocks == 0)), s.clocks.to_u64(), drain)? }
+        let cols: Vec<Column> = get(k, 0, s.fields.len()).out()?
+        // A block can be big, so the first one isn't copied.
+        if all.n == 0 { all.cols = move cols } else { for j in 0..cols.len() { all.cols[j].append(cols[j], 0, cols[j].len()) } }
+        all.n += k.rows.to_u64()
+    }
+    if all.n > 0 { put(mut w, mut q, to, all, s.clocks.to_u64(), drain)? }
+}
+
+fn has_video(o: Opened, s: Schema) -> bool {
+    for x in o.schemas { if x.clocks > 0 && x.path == s.path && x.recording == s.recording && x.find(FRAME).is_some() { return true } }
+    false
+}
+
+/// Merges the video on these channels, which are the same but for their marks.
+fn tidy_video(o: Opened, channels: Vec<u64>, remark: bool, doubt: Vec<Vec<str>>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    let s: Schema = unmarked(o.schemas[channels[0]])
+    let codec: u64 = codec_of(o, s.path, s.recording, get)?
+    // Without the codec there's no making marks, so the ones there are stay.
+    let redo: bool = remark && knows(codec)
+    let make: bool = redo || !marked(o, s.path, s.recording)
+    let clocks: u64 = s.clocks.to_u64()
+    let .Some(v) = s.find(FRAME) else { return }
+    let all_doubt: Vec<str> = []
+    for c in channels { for x in o.schemas[c].as_tidied(o, doubt[c], get)?.in_doubt() { add_name(mut all_doubt, x) } }
+    if !all_doubt.is_empty() { s.note_doubt(all_doubt) }
+    let to: u32 = w.describe(s)?
+    let every: Vec<u64> = []
+    for i in 0..s.fields.len() { every.push(i) }
+    let order: Vec<Key> = []
+    for i in 0..o.blocks.len() { for c in channels { if o.blocks[i].channel.to_u64() == c { order.push(Key { t: o.blocks[i].first_time, i }) } } }
+    // Row IDs settle ties, so with them the chunks can go in order of time.
+    if s.ids { order.sort_by { a, b => if a.t == b.t { a.i.cmp(b.i) } else { a.t.cmp(b.t) } } }
+    // Whether anything still to come belongs before a moment: the earliest time from here on.
+    let next: Vec<i64> = Vec.filled(order.len() + 1, std.i64.MAX)
+    for i in 0..order.len() { let x: u64 = order.len() - 1 - i; next[x] = std.num.min(next[x + 1], order[x].t) }
+    // Whether a row is a keyframe goes along as one more column, so it's sorted with the rest.
+    let flag: u64 = s.fields.len()
+    let all: Rows = Rows.blank(s.fields, every, false)
+    all.cols.push(Column.new(.Bool))
+    let m: Schema = marks_for(s)
+    let marks: Rows = Rows.blank(m.fields, every[0..m.fields.len()], false)
+    for i in 0..order.len() {
+        let k: Block = o.blocks[order[i].i]
+        let old: Option<u64> = o.schemas[k.channel.to_u64()].find(KEYFRAME)
+        let more: Rows = all.like()
+        more.n = k.rows.to_u64()
+        let n: u64 = o.schemas[k.channel.to_u64()].fields.len()
+        let at: u64 = 0
+        for c in move get(k, 0, old ?? n).out()? { more.cols[at] = move c; at += 1 }
+        if old is .Some(j) { if j + 1 < n { for c in move get(k, j + 1, n).out()? { more.cols[at] = move c; at += 1 } } }
+        for x in keyframes(codec, more.cols[v]) { more.cols[flag].push_bits(if x { 1 } else { 0 }) }
+        if old is .Some(j) {
+            if !redo { let c: Vec<Column> = get(k, j, j + 1).out()?; for r in 0..more.n { if c[0].number_at(r) is .Some(yes) { mark_row(more, r, yes, mut marks) } } }
+        }
+        if all.n == 0 { all = move more } else { all.append(more, 0, more.n) }
+        if s.ids { all.sort_with_ids(clocks) } else { all.sort() }
+        // Whole groups go out as soon as they're big enough. A group is only ever split if it's too
+        // big to store.
+        let from: u64 = 0
+        for x in 1..all.n {
+            if all.cols[flag].data[x] == 0 || next[i + 1] <= all.time(x) { continue }
+            if x - from < 4096 && size_to(all.cols[v], x) - size_to(all.cols[v], from) < VIDEO_CHUNK { continue }
+            put_video(mut w, mut q, to, all, from, x, make, mut marks, drain)?
+            from = x
+        }
+        if from == 0 && (all.n > 500_000 || all.bytes() > 128_000_000) { put_video(mut w, mut q, to, all, 0, all.n, make, mut marks, drain)?; from = all.n }
+        if from > 0 { let rest: Rows = all.like(); rest.append(all, from, all.n); all = move rest }
+    }
+    if all.n > 0 { put_video(mut w, mut q, to, all, 0, all.n, make, mut marks, drain)? }
+    if marks.n > 0 { let c: u32 = w.describe(m)?; put(mut w, mut q, c, marks, 1, drain)? }
+}
+
+/// Showing a moment reads a whole chunk of video, so they're kept small: groups are only put
+/// together until they reach this.
+priv const VIDEO_CHUNK: u64 = 1_000_000
+
+/// Writes rows `a..b` as one chunk, and with `make`, marks the keyframes in it.
+fn put_video(mut w: Writer, mut q: Queue, to: u32, all: Rows, a: u64, b: u64, make: bool, mut marks: Rows, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    let head: Rows = all.like()
+    head.append(all, a, b)
+    let .Ok(keys) = try head.cols.pop() else { return }
+    if make { for i in 0..head.n { if keys.data[i] == 1 { mark_row(head, i, 1, mut marks) } } }
+    put(mut w, mut q, to, head, 1, drain)?
+}
+
+/// Gives row `i` a mark: its clocks and ID, then yes or no.
+fn mark_row(r: Rows, i: u64, yes: u64, mut marks: Rows) {
+    let last: u64 = marks.cols.len() - 1
+    for c in 0..last { marks.cols[c].append(r.cols[c], i, i + 1) }
+    marks.cols[last].kids[0].push_bits(yes)
+    marks.n += 1
+    marks.cols[last].ends.push_u32_le(marks.n.to_u32())
+}
+
+/// Bytes in the first `n` rows, or near enough: what's in them, but not where each one ends.
+fn size_to(c: Column, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    if c.kind.is_blob() { let (_, b) = c.span(n - 1); return b }
+    if c.kind is .List { let (_, b) = c.span(n - 1); return size_to(c.kids[0], b) }
+    n * c.kind.width()
+}
+
+/// Writes some rows, in order of time. If that would change which one is last at some moment on another of the `clocks`, they
+/// stay as they are.
+fn put(mut w: Writer, mut q: Queue, channel: u32, move r: Rows, clocks: u64, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    if !r.sort_mixes(clocks) { r.sort() }
+    // A big one doesn't wait with the rest.
+    if q.bytes > 0 && q.bytes + r.bytes() > q.most { q.finish(mut w)?; let _ = drain(mut w).out()? }
+    q.add(mut w, channel, move r.cols)?
+    let _ = drain(mut w).out()?
+}

@@ -1,0 +1,231 @@
+/// Whether a recording is complete, in an `.rrd`. Without this, one with messages missing would pass a check
+/// once it has been through Rerun's format.
+///
+/// Each note about that is a property of the recording, the way Rerun's own `send_property` writes one. Rerun
+/// shows it, keeps it, and copies it to every part when it splits a recording.
+///
+/// Of two properties on one path, Rerun only keeps the newest. So each note has a path of its own, and joining
+/// a bad recording with a better one can't hide what was wrong. All of them come before the data, so a file that's
+/// cut off still has them. A receipt also needs a seal, which comes last and says which rows the file had. If those
+/// aren't the rows that come back, something was added or left out in between, and the receipt is no use.
+namespace slab.rrd
+
+const PROPERTIES: str = "/__properties/"
+const EVIDENCE: str = "autopsy.Evidence"
+/// How many rows with a time a file had, and a check value of when they are.
+const SEAL: str = "autopsy:capture_seal"
+
+/// `file` is which file a receipt or a seal is from. It's empty for the rest, which say the same from any file.
+@derive(Eq)
+struct Claim { note: str, value: str, file: str }
+
+fn is_evidence(note: str) -> bool { note == slab.LOSS_NOTE || note == slab.DELIVERY_NOTE || note == slab.IMPORT_NOTE || is_receipt(note) }
+fn is_receipt(note: str) -> bool { note == slab.RECEIPT_NOTE || note == slab.MADE_NOTE }
+/// Whether it only says that all is well. That has to be worked out again from the receipts.
+fn Claim.vouches(c: Claim) -> bool { slab.is_claim((c.note.clone(), c.value.clone())) || slab.is_partial((c.note.clone(), c.value.clone())) }
+
+/// What to make of evidence that can't be read, or that a later version wrote.
+fn unclear() -> Claim { Claim { note: slab.LOSS_NOTE, value: "unclear", file: "" } }
+
+/// How many rows with a time there are, and a sum over them that doesn't depend on their order, or on which chunks
+/// they're in.
+@derive(Copy, Eq)
+struct Timed { rows: u64, sum: u64 }
+
+@overflow(wrap) fn Timed.add(mut t: Timed, x: Timed) { t.rows += x.rows; t.sum += x.sum }
+
+/// `path` is how Rerun writes it. Without a clock there's nothing to count.
+@overflow(wrap) fn Timed.of(path: str, s: slab.Schema, cols: Vec<slab.Column>) -> Timed {
+    let out: Timed = Timed { rows: if s.clocks == 0 || cols.len() == 0 { 0 } else { cols[0].len() }, sum: 0 }
+    if out.rows == 0 { return out }
+    for c in 0..s.clocks.to_u64() {
+        let key: u64 = slab.sum(std.bytes.of_str("$path ${s.fields[c].name}"))
+        for i in 0..out.rows {
+            let x: u64 = (cols[c].bits(i) ^ key) * 0x9E37_79B9_7F4A_7C15
+            x = (x ^ (x >> 32)) * 0xD6E8_FEB8_6659_FD93
+            out.sum += x ^ (x >> 32)
+        }
+    }
+    out
+}
+
+/// A channel's path in the `.rrd`. One that came from Rerun has it already.
+fn path_of(s: slab.Schema) -> str { if s.note(SORBET).is_some() { s.path.clone() } else { escaped(s.path) } }
+
+fn Timed.text(t: Timed) -> str { "${t.rows} ${hex_number(t.sum)}" }
+
+// ---- Out ----
+
+/// Where a claim goes. Values that only differ in punctuation share a path, and none that we write do.
+fn Claim.path(c: Claim) -> str {
+    let words: str = if c.file == "" { "${c.note}:${c.value}" } else { "${c.note}:${c.file}:${hex_number(slab.sum(std.bytes.of_str(c.value)))}" }
+    let out: Vec<u8> = std.bytes.of_str(PROPERTIES)
+    for x in std.bytes.of_str(words) { out.push(if (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') { x } else { '_' }) }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "${PROPERTIES}autopsy_evidence" }
+}
+
+/// The same for people who see it in Rerun.
+fn Claim.meaning(c: Claim) -> str {
+    if c.note == SEAL { return "The rows this recording had when it was exported, to tell if any were added or left out." }
+    let r: slab.Recording = slab.Recording { app: "", name: "", is_layout: false, notes: [(c.note.clone(), c.value.clone())] }
+    if c.note == slab.IMPORT_NOTE { return "What the importer noted about its rows, which a check on them has to know." }
+    if c.note == slab.MADE_NOTE { return if slab.Receipt.read(c.value) is .Some(x) && x.level == slab.BROUGHT { "Which rows of an import are here. They don't count as messages. ${slab.IMPORTED}" } else { "Which rows of a calculated channel are here. They don't count as messages." } }
+    if c.note == slab.RECEIPT_NOTE { if slab.Receipt.read(c.value) is .Some(x) { r.restate(.Here(.Some(x), [])) } }
+    let why: str = r.caution()
+    if why == "" { "Message delivery: ${r.delivery()}" } else { why }
+}
+
+fn evidence_field(name: str) -> slab.Field {
+    let f: slab.Field = slab.Field.new("$EVIDENCE:$name", "", .Text)
+    f.notes = [(ARCHETYPE, EVIDENCE), (COMPONENT_TYPE, "rerun.components.Text")]
+    f
+}
+
+fn Export.claim(mut e: Export, store: u64, hi: u64, c: Claim) fails { slab.Refused } {
+    let s: slab.Schema = slab.Schema.new(c.path())
+    let cols: Vec<slab.Column> = []
+    for (name, text) in [("note", c.note.clone()), ("value", c.value.clone()), ("meaning", c.meaning()), ("file", c.file.clone())] {
+        if text == "" && name == "file" { continue }
+        s.fields.push(evidence_field(name))
+        let one: slab.Column = slab.Column.new(.Text)
+        one.push_text(text)
+        cols.push(move one)
+    }
+    let lo: u64 = own_number(e.stores[store].0, s.path, std.bytes.of_str(c.value))
+    let (b, look, said) = arrow_message(s, move cols, e.stores[store].0, Marks { hi, lo, first_row: lo })?
+    e.put(store, move b, move look, move said, mut .None)
+}
+
+/// Adds what file `id` says about whether a recording is complete, unless another file already said the same.
+fn Export.warn(mut e: Export, store: u64, hi: u64, id: u64, r: slab.Recording) fails { slab.Refused } {
+    for n in r.notes {
+        let c: Claim = Claim { note: n.0.clone(), value: n.1.clone(), file: if is_receipt(n.0) { hex_number(id) } else { "" } }
+        if !is_evidence(c.note) || c.vouches() || e.warned.contains((store, c.clone())) { continue }
+        e.claim(store, hi, c)?
+        e.warned.push((store, move c))
+    }
+}
+
+/// Seals what each file's receipts are for. `numbers` are which stores the recordings of each part are.
+fn Export.seal(mut e: Export, parts: Vec<slab.Part>, numbers: Vec<Vec<u64>>, hi: u64) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let shelf: slab.Shelf = slab.Shelf.new()
+    for p in 0..parts.len() {
+        let o: view slab.Opened = parts[p].o
+        for i in 0..o.recordings.len() {
+            if !o.recordings[i].claims() { continue }
+            let t: Timed = Timed { rows: 0, sum: 0 }
+            for b in o.blocks {
+                let s: view slab.Schema = o.schemas[b.channel.to_u64()]
+                if s.recording.to_u64() != i || s.role != slab.READINGS || s.clocks == 0 { continue }
+                t.add(Timed.of(path_of(s), s, parts[p].columns(b, 0, s.clocks.to_u64(), mut shelf)?))
+            }
+            let c: Claim = Claim { note: SEAL, value: t.text(), file: hex_number(o.id) }
+            if e.warned.contains((numbers[p][i], c.clone())) { continue }
+            e.claim(numbers[p][i], hi, c)?
+            e.warned.push((numbers[p][i], move c))
+        }
+    }
+}
+
+// ---- And back ----
+
+/// A cell's only value, as a column and a place in it. Rerun has every cell as a list.
+fn sole(s: slab.Schema, cols: Vec<slab.Column>, name: str, row: u64) -> Option<(u64, u64)> {
+    let .Some(i) = s.find("$EVIDENCE:$name") else { return .None }
+    if !(cols[i].kind is .List) || row >= cols[i].len() || cols[i].is_null(row) { return .None }
+    let (from, to) = cols[i].range_at(row)
+    if to != from + 1 || cols[i].kids[0].is_null(from) { return .None }
+    .Some((i, from))
+}
+
+fn sole_text(s: slab.Schema, cols: Vec<slab.Column>, name: str, row: u64) -> Option<str> {
+    let .Some((i, at)) = sole(s, cols, name, row) else { return .None }
+    if !(cols[i].kids[0].kind is .Text) { return .None }
+    try std.text.from_utf8(cols[i].kids[0].blob(at))
+}
+
+fn read_claim(s: slab.Schema, cols: Vec<slab.Column>, row: u64) -> Claim {
+    let .Some(note) = sole_text(s, cols, "note", row) else { return unclear() }
+    let .Some(value) = sole_text(s, cols, "value", row) else { return unclear() }
+    let file: str = sole_text(s, cols, "file", row) ?? ""
+    let known: bool = if is_receipt(note) { file != "" && slab.Receipt.read(value).is_some() }
+        else if note == SEAL { file != "" && read_seal(value).is_some() }
+        else if note == slab.DELIVERY_NOTE { value is "assumed" | "proven" | "unproven" | "incomplete" }
+        else if note == slab.IMPORT_NOTE { slab.read_aside(value).is_some() }
+        else { note == slab.LOSS_NOTE }
+    if known { Claim { note: move note, value: move value, file: move file } } else { unclear() }
+}
+
+fn read_seal(s: str) -> Option<Timed> {
+    let x: Vec<str> = s.split(" ")
+    if x.len() != 2 { return .None }
+    let count: Option<u64> = try std.num.parse_u64(x[0])
+    let .Some(rows) = count else { return .None }
+    let sum: u64 = 0
+    // Anything that isn't a digit comes out as another number, and then as another text.
+    for d in std.bytes.of_str(x[1]) { sum = (sum & 0x0FFF_FFFF_FFFF_FFFF) << 4 | ((if d >= 'a' { d.to_u64() + 9 } else { d.to_u64() }) & 15) }
+    let t: Timed = Timed { rows, sum }
+    if t.text() == s { .Some(t) } else { .None }
+}
+
+/// The claims in a chunk, or nothing if it isn't one of ours. Evidence that says nothing is still evidence.
+fn claims_in(s: slab.Schema, cols: Vec<slab.Column>) -> Option<Vec<Claim>> {
+    if !s.path.starts_with(PROPERTIES) || !s.fields.any({ f => f.name.starts_with("$EVIDENCE:") }) { return .None }
+    let n: u64 = if cols.len() == 0 { 0 } else { cols[0].len() }
+    if n == 0 { return .Some([unclear()]) }
+    .Some([read_claim(s, cols, i) for i in 0..n])
+}
+
+/// Which of two claims about delivery comes first: the one that promises least.
+fn Claim.rank(c: Claim) -> u64 { match c.value { "incomplete" => 0, "unproven" => 1, _ => 2 } }
+
+/// Counts the rows with a time, which is what a seal is about.
+fn Reading.count(mut r: Reading, recording: u32, t: Timed) {
+    if t.rows == 0 { return }
+    while r.timed.len() <= recording.to_u64() { r.timed.push(Timed { rows: 0, sum: 0 }) }
+    r.timed[recording.to_u64()].add(t)
+}
+
+/// Remembers what a chunk said. The same twice is still the same.
+fn Reading.hear(mut r: Reading, recording: u32, move all: Vec<Claim>) {
+    for c in move all { if !r.claims.contains((recording, c.clone())) { r.claims.push((recording, move c)) } }
+}
+
+/// Puts the notes back, once everything has been read. Nothing in the file can take one away. Without any claims,
+/// nothing is written.
+fn Reading.settle(mut r: Reading, mut w: slab.Writer) fails { slab.Refused } {
+    let claims: Vec<(u32, Claim)> = std.mem.take(mut r.claims)
+    claims.sort_by { a, b => a.1.rank().cmp(b.1.rank()) }
+    for i in 0..w.recordings.len() {
+        let mine: Vec<Claim> = [c.1.clone() for c in claims if c.0.to_u64() == i]
+        let now: slab.Recording = w.recordings[i].clone()
+        if mine.is_empty() && !now.claims() { continue }
+        let vouched: bool = now.claims()
+        for c in mine {
+            if c.vouches() || c.note == SEAL { vouched = true; continue }
+            if is_receipt(c.note) { vouched = true }
+            let n: (str, str) = (c.note.clone(), c.value.clone())
+            if !now.notes.contains(n) { now.notes.push(move n) }
+        }
+        if vouched { now.restate(standing(mine, if i < r.timed.len() { r.timed[i] } else { Timed { rows: 0, sum: 0 } })) }
+        if now != w.recordings[i] { let _ = w.record(now, .Some(i.to_u32()))? }
+    }
+}
+
+/// What the receipts among some claims come to, if `there` are the rows that came back.
+fn standing(claims: Vec<Claim>, there: Timed) -> slab.Standing {
+    let (receipts, made): (Vec<slab.Receipt>, Vec<slab.Receipt>) = ([], [])
+    let sealed: Vec<str> = [c.file.clone() for c in claims if c.note == SEAL]
+    for c in claims {
+        if !is_receipt(c.note) { continue }
+        if !sealed.contains(c.file) { return .Not(slab.ALTERED) }
+        if slab.Receipt.read(c.value) is .Some(x) { if c.note == slab.MADE_NOTE { made.push(move x) } else { receipts.push(move x) } }
+    }
+    // Older versions only wrote that it was proven, whatever had been done to the rows before.
+    if receipts.is_empty() && sealed.is_empty() { return .Not(slab.UNVERIFIED) }
+    let had: Timed = Timed { rows: 0, sum: 0 }
+    for c in claims { if c.note == SEAL { if read_seal(c.value) is .Some(t) { had.add(t) } } }
+    // An import by itself has no receipt for a capture. Whether that's all there is comes out when the file is opened.
+    if (receipts.is_empty() && made.is_empty()) || had != there { return .Not(slab.ALTERED) }
+    slab.tally_with(receipts, made)
+}

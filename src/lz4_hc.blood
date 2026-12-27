@@ -1,0 +1,166 @@
+/// A thorough packer for the LZ4 block format. Any LZ4 reader unpacks the result.
+namespace slab.lz4
+
+priv const HC_BITS: u64 = 15
+priv const HC_HASH: u64 = 32_768
+priv const HC_WIN: u64 = 65_536
+priv const HC_MASK: u64 = 65_535
+priv const HC_DOWN: u64 = 32 - HC_BITS
+
+/// Reusable hash-chain workspace. A monotonic `origin` invalidates prior-block entries without
+/// zeroing the tables on every call.
+pub struct HcScratch { head: Vec<u32>, prev: Vec<u16>, origin: u64 }
+
+pub fn HcScratch.new() -> HcScratch { HcScratch { head: [], prev: [], origin: HC_WIN } }
+
+@inline @overflow(wrap)
+fn hc_hash_w(w: u32) -> u64 { ((w.to_u64() * 2_654_435_761) & 0xFFFF_FFFF) >> HC_DOWN }
+
+/// How many bytes match from `a` and `c` (first 4 bytes already verified), stopping at `end`.
+@inline @overflow(wrap)
+fn hc_same(b: [u8], a: u64, c: u64, end: u64) -> u64 {
+    let n: u64 = 4
+    while c + n + 16 <= end {
+        let diff: u32 = (std.simd.u8x16.load(b, a + n) != std.simd.u8x16.load(b, c + n)).bitmask()
+        if diff != 0 { return n + diff.trailing_zeros().to_u64() }
+        n += 16
+    }
+    while c + n + 8 <= end {
+        let x: u64 = std.bytes.load_u64_le(b, a + n) ^ std.bytes.load_u64_le(b, c + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while c + n < end && b[a + n] == b[c + n] { n += 1 }
+    n
+}
+
+@inline @overflow(wrap)
+fn hc_insert(mut head: [u32], mut prev: [u16], org: u32, b: [u8], i: u64) {
+    let h: u64 = hc_hash_w(std.bytes.load_u32_le(b, i))
+    let org_i: u32 = org + i.to_u32()
+    let old: u32 = head[h]
+    let d: u32 = if old >= org && org_i - old <= 65_535 { org_i - old } else { 0 }
+    prev[i & HC_MASK] = d.to_u16()
+    head[h] = org_i
+}
+
+@overflow(wrap)
+fn hc_best(head: [u32], prev: [u16], org: u32, b: [u8], i: u64, end: u64, over: u64, depth: u64) -> (u64, u64) {
+    let len: u64 = over
+    let from: u64 = 0
+    if i + len >= end { return (len, 0) }
+    let w0: u32 = std.bytes.load_u32_le(b, i)
+    let c: u32 = head[hc_hash_w(w0)]
+    let org_i: u32 = org + i.to_u32()
+    if c < org || org_i - c > 65_535 || c >= org_i { return (len, 0) }
+    let tail_b: u8 = b[i + len]
+    let tail_w: u32 = if len >= 4 { std.bytes.load_u32_le(b, i + len - 3) } else { 0 }
+    let at: u64 = (c - org).to_u64()
+    let left: u64 = depth
+    while left > 0 {
+        if b[at + len] == tail_b && std.bytes.load_u32_le(b, at) == w0 && (len < 4 || std.bytes.load_u32_le(b, at + len - 3) == tail_w) {
+            let m: u64 = hc_same(b, at, i, end)
+            if m > len {
+                len = m; from = at
+                if len >= 256 || i + len >= end { break }
+                tail_b = b[i + len]
+                tail_w = std.bytes.load_u32_le(b, i + len - 3)
+            }
+        }
+        let d: u64 = prev[at & HC_MASK].to_u64()
+        if d == 0 || d > at { break }
+        at -= d
+        if i - at > 65_535 { break }
+        left -= 1
+    }
+    (len, from)
+}
+
+fn hc_len(mut out: Vec<u8>, n: u64) { let x: u64 = n; while x >= 255 { out.push(255); x -= 255 }; out.push(x.to_u8()) }
+
+fn hc_emit(mut out: Vec<u8>, lits: [u8], back: u64, len: u64) {
+    let l: u64 = std.num.min(lits.len, 15)
+    let m: u64 = if len == 0 { 0 } else { std.num.min(len - 4, 15) }
+    out.push(((l << 4) | m).to_u8())
+    if l == 15 { hc_len(mut out, lits.len - 15) }
+    out.push_bytes(lits)
+    if len == 0 { return }
+    out.push_u16_le(back.to_u16())
+    if m == 15 { hc_len(mut out, len - 19) }
+}
+
+pub fn compress_block_hc(b: [u8], depth: u64) -> Vec<u8> {
+    let sc: HcScratch = HcScratch.new()
+    compress_block_hc_with(b, depth, mut sc)
+}
+
+pub fn compress_block_hc_with(b: [u8], depth: u64, mut sc: HcScratch) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len / 2 + 64)
+    let _ = compress_block_hc_into(b, depth, mut sc, mut out)
+    out
+}
+
+@overflow(wrap)
+pub fn compress_block_hc_into(b: [u8], depth: u64, mut sc: HcScratch, mut out: Vec<u8>) -> u64 {
+    let start_len: u64 = out.len()
+    let anchor: u64 = 0
+    if b.len > 13 {
+        if sc.head.len() < HC_HASH {
+            sc.head = Vec.filled(HC_HASH, 0u32)
+            sc.prev = Vec.filled(HC_WIN, 0u16)
+            sc.origin = HC_WIN
+        } else if sc.origin + b.len >= 0xFFFF_0000 {
+            let h_all: [u32] = sc.head.slice_mut(0, HC_HASH)
+            for slot in mut h_all { slot = 0u32 }
+            sc.origin = HC_WIN
+        }
+        let org: u32 = sc.origin.to_u32()
+        sc.origin += b.len + HC_WIN
+        let head: [u32] = sc.head.slice_mut(0, HC_HASH)
+        let prev: [u16] = sc.prev.slice_mut(0, HC_WIN)
+        let (last, end) = (b.len - 12, b.len - 5)
+        let lazy_depth: u64 = std.num.min(depth, 16)
+        let inserted: u64 = 0
+        let i: u64 = 0
+        while i < last {
+            let (len, from) = hc_best(head, prev, org, b, i, end, 3, depth)
+            if len < 4 {
+                if i >= inserted { hc_insert(mut head, mut prev, org, b, i); inserted = i + 1 }
+                // Skip further into incompressible runs without hashing the skipped bytes.
+                i += 1 + ((i - anchor) >> 6)
+                continue
+            }
+            // A longer match one or two bytes on is worth waiting for.
+            let steps: u64 = 0
+            while i + 1 < last && len < 48 && steps < 2 {
+                if i >= inserted { hc_insert(mut head, mut prev, org, b, i); inserted = i + 1 }
+                let (l2, f2) = hc_best(head, prev, org, b, i + 1, end, len, lazy_depth)
+                if l2 <= len { break }
+                i += 1; len = l2; from = f2; steps += 1
+            }
+            while i > anchor && from > 0 && b[i - 1] == b[from - 1] { i -= 1; from -= 1; len += 1 }
+            hc_emit(mut out, b[anchor..i], i - from, len)
+            let m_start: u64 = i
+            let back: u64 = i - from
+            i += len
+            anchor = i
+            let lim: u64 = std.num.min(i, last)
+            // Real matches index every byte so later frames can match inside them; RLE runs only index their ends.
+            if back > 4 || len <= 24 {
+                let p: u64 = std.num.max(m_start, inserted)
+                while p < lim { hc_insert(mut head, mut prev, org, b, p); p += 1 }
+                inserted = std.num.max(inserted, lim)
+            } else {
+                let p: u64 = std.num.max(m_start, inserted)
+                let hi: u64 = std.num.min(m_start + 3, lim)
+                while p < hi { hc_insert(mut head, mut prev, org, b, p); p += 1 }
+                let tail: u64 = if lim > 2 { lim - 2 } else { lim }
+                let q: u64 = std.num.max(tail, p)
+                while q < lim { hc_insert(mut head, mut prev, org, b, q); q += 1 }
+                inserted = std.num.max(inserted, lim)
+            }
+        }
+    }
+    hc_emit(mut out, b[anchor..b.len], 0, 0)
+    out.len() - start_len
+}

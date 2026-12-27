@@ -1,0 +1,187 @@
+/// Which files could have the same rows, and why, for `once.blood`.
+///
+/// Two channels are only compared if there's a reason for some of their rows to be the same ones:
+///
+/// - They first were in the same file, going by the note `FROM`. Every cut adds it, so it needs no receipt. A channel
+///   without it was first in the file it's in now, so that goes for a piece and what it was cut from.
+/// - They're in copies of one file: the ID is the same, and so is the first block.
+/// - Both files have a receipt for the same capture.
+/// - They have row IDs, unless those were only made up by an export, or they're about the whole recording and not a moment.
+///
+/// Rows marked as repeats that don't say of what are from before there was `FROM`, and can be of any. The other way round,
+/// a piece from then doesn't say what it's a piece of. So a marked row that does can be a repeat of one in there. Nothing
+/// goes missing if that's really another recording, because an unmarked row never makes way for a marked one.
+namespace slab
+
+/// Groups of lanes. The rows of one that's `ALONE` can only be what a loose row repeats. `EVERYONE` are those that go by an ID
+/// or have no time, so a reason is never needed.
+const ALONE: u64 = 0
+priv const EVERYONE: u64 = 1
+
+/// How the files and channels are related. By lane:
+/// - `kinds`: those with the same number only differ in where their rows are from.
+/// - `ties`: which channels of one path have rows of the same source, or `ALONE`.
+/// - `groups`: whose rows could be the same.
+/// - `old`: whether it could be from a piece that doesn't say so.
+/// - `books`: whose row IDs can be compared to put rows in order, or `NO_BOOK`.
+///
+/// By file, `holders` is the first of those that count as one, and `seats` has the order in which holders get to keep rows.
+/// If some went through `.rrd`, rows are `listed`: compared as they'd be after that.
+struct Kin { kinds: Vec<u64>, ties: Vec<u64>, groups: Vec<u64>, old: Vec<bool>, books: Vec<u64>, holders: Vec<u64>, seats: Vec<u64>, listed: bool }
+
+/// For rows that only their place puts in order. See `Schema.book`.
+const NO_BOOK: u64 = 0
+
+/// The same number for those that are equal.
+fn numbered<T: Eq + Hash + Clone>(all: Vec<T>) -> Vec<u64> {
+    let known: Map<T, u64> = Map.new()
+    let out: Vec<u64> = []
+    for x in all {
+        let n: u64 = known.lookup(x) ?? known.len()
+        if n == known.len() { known.insert(x.clone(), n) }
+        out.push(n)
+    }
+    out
+}
+
+/// Things that turn out to be the same, one pair at a time. Each points at another, or at itself.
+struct Joined { up: Vec<u64> }
+
+fn Joined.root(j: Joined, i: u64) -> u64 { let at: u64 = i; while j.up[at] != at { at = j.up[at] }; at }
+fn Joined.join(mut j: Joined, a: u64, b: u64) { let (x, y): (u64, u64) = (j.root(a), j.root(b)); if x < y { j.up[y] = x } else { j.up[x] = y } }
+
+fn Kin.of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, copies: bool) -> Kin needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let twins: Vec<Option<u64>> = if copies { copied(parts)? } else { Vec.filled(parts.len(), Option<u64>.None) }
+    let listed: bool = lanes.any({ l => l.new_ids(parts) })
+    let paths: Vec<u64> = numbered([(l.to.recording, l.to.path.clone()) for l in lanes])
+    let (why, old): (Vec<Vec<str>>, Vec<bool>) = reasons(parts, lanes, paths, twins)
+    // What's joined are channels of one path with the same reason, and files.
+    let (nodes, joined, by_file): (Map<(u64, str), u64>, Joined, Joined) = (Map.new(), Joined { up: [] }, Joined { up: [p for p in 0..parts.len()] })
+    let (first, ties): (Map<str, u64>, Vec<u64>) = (Map.new(), [])
+    for i in 0..lanes.len() {
+        let mine: Option<u64> = .None
+        for w in why[i] {
+            let key: (u64, str) = (paths[i], w.clone())
+            let n: u64 = nodes.lookup(key) ?? joined.up.len()
+            if n == joined.up.len() { nodes.insert(move key, n); joined.up.push(n) }
+            if mine is .Some(m) { joined.join(m, n) } else { mine = .Some(n) }
+            if first.lookup(w) is .Some(p) { by_file.join(p, lanes[i].part) } else { first.insert(w.clone(), lanes[i].part) }
+        }
+        ties.push(if mine is .Some(n) { n + 2 } else { ALONE })
+    }
+    for i in 0..ties.len() { if ties[i] != ALONE { ties[i] = joined.root(ties[i] - 2) + 2 } }
+    let kinds: Vec<u64> = numbered([l.kind(parts, listed) for l in lanes])
+    let groups: Vec<u64> = [if lanes[i].needs_no_reason(parts) { EVERYONE } else { ties[i] } for i in 0..lanes.len()]
+    let holders: Vec<u64> = holders_of(parts, copies)
+    let seats: Vec<u64> = seats_of(parts, lanes, all, holders, [by_file.root(p) for p in 0..parts.len()])
+    let named: Vec<str> = [""]
+    for l in lanes { named.push(l.source(parts).book()) }
+    let books: Vec<u64> = numbered(named).slice(1, named.len())
+    Kin { kinds: move kinds, ties: move ties, groups: move groups, old: move old, books: move books, holders: move holders, seats: move seats, listed }
+}
+
+fn from_file(id: u64) -> str { "$FROM $id" }
+
+/// Why rows of each lane would be in other files as well, and which lanes could be from an older piece.
+fn reasons(parts: Vec<Part>, lanes: Vec<Lane>, paths: Vec<u64>, twins: Vec<Option<u64>>) -> (Vec<Vec<str>>, Vec<bool>) {
+    // Files that were never cut don't share anything because of their ID alone.
+    let cut: Set<(u64, u64)> = Set.new()
+    for i in 0..lanes.len() { if lanes[i].source(parts).began() is .Some(n) { let _ = cut.insert((paths[i], n)) } }
+    let slips: Map<(u64, u32, u64), Option<Receipt>> = Map.new()
+    let (out, old): (Vec<Vec<str>>, Vec<bool>) = ([], [])
+    for i in 0..lanes.len() {
+        let (l, why): (view Lane, Vec<str>) = (lanes[i], [])
+        let s: view Schema = l.source(parts)
+        let known: bool = false
+        if l.origin(parts) is .Some(n) { if cut.contains((paths[i], n)) { known = true; why.push(from_file(n)) } }
+        old.push(!known && s.note(BEFORE).is_none())
+        if twins[l.part] is .Some(n) { why.push("copy $n") }
+        if s.counts_for().is_some() || s.note(BEFORE).is_some() {
+            let key: (u64, u32, u64) = (l.part, s.recording, if s.derived() is .Some(d) { d.number } else { SENT })
+            if !slips.contains(key) { slips.insert(key, parts[l.part].o.recordings[s.recording.to_u64()].receipt_for(key.2)) }
+            if (slips.lookup(key) ?? .None) is .Some(x) { if !x.spans.is_empty() && s.find_clock(x.clock).is_some() { why.push("${x.capture} ${x.level} ${x.of} ${x.clock}") } }
+        }
+        out.push(move why)
+    }
+    (move out, move old)
+}
+
+/// Whether its rows have an ID that says enough, or are about the whole recording.
+fn Lane.needs_no_reason(l: Lane, parts: Vec<Part>) -> bool {
+    let s: view Schema = l.source(parts)
+    // One that lost its only clock started over, and says so.
+    if s.ids && !l.new_ids(parts) { true } else { parts[l.part].o.recordings[s.recording.to_u64()].is_layout || (s.clocks == 0 && s.origin().is_none()) }
+}
+
+/// Whether its row IDs are only from an export to `.rrd`, and say nothing about which rows are the same. Newer files say so
+/// with `NUMBERED`. Channels with `FROM` had none when that was added, and every export makes up others.
+fn Lane.new_ids(l: Lane, parts: Vec<Part>) -> bool {
+    let s: view Schema = l.source(parts)
+    s.ids && (s.note(NUMBERED).is_some() || s.origin().is_some())
+}
+
+/// What its rows are compared as. If a clock is left out of the copy, that's how they were before.
+fn Lane.kind(l: Lane, parts: Vec<Part>, listed: bool) -> Vec<u8> {
+    let s: Schema = l.to.clone()
+    if l.loses_clock(parts) { s = l.source(parts).to_owned(); s.recording = l.to.recording }
+    if !listed || s.role != READINGS { return s.bare_bytes(true) }
+    // `.rrd` adds row IDs, puts every value in a list, and has a note of its own.
+    let made_up: bool = l.new_ids(parts)
+    let clocks: u64 = s.clocks.to_u64()
+    s.ids = s.ids && !made_up
+    s.fields = [if i < clocks { s.fields[i].clone() } else { slab.rrd.listed(s.fields[i]) } for i in 0..s.fields.len() if !made_up || i < clocks || i > clocks + 1]
+    s.notes.retain { n => n.0 != slab.rrd.SORBET }
+    s.bare_bytes(true)
+}
+
+/// Which file each one is a copy of, if it is. One can have more than the other, if it was still being written.
+fn copied(parts: Vec<Part>) -> Vec<Option<u64>> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let ids: Map<u64, u64> = Map.new()
+    for p in parts { ids.insert(p.o.id, (ids.lookup(p.o.id) ?? 0) + 1) }
+    let some: Vec<u64> = [i for i in 0..parts.len() if !parts[i].o.blocks.is_empty() && ids.lookup(parts[i].o.id) != .Some(1)]
+    let sums: Vec<u64> = sums_of(parts, [(i, 0) for i in some])?
+    let known: Map<(u64, u64), u64> = Map.new()
+    let out: Vec<Option<u64>> = Vec.filled(parts.len(), Option<u64>.None)
+    for n in 0..some.len() {
+        let key: (u64, u64) = (parts[some[n]].o.id, sums[n])
+        if !known.contains(key) { known.insert(key, some[n]) }
+        out[some[n]] = known.lookup(key)
+    }
+    out
+}
+
+/// Which files count as one. If copies don't become one, a file that was never cut and is given twice counts as one that
+/// has everything twice, also beside its pieces.
+fn holders_of(parts: Vec<Part>, copies: bool) -> Vec<u64> {
+    let first: Map<u64, u64> = Map.new()
+    let out: Vec<u64> = []
+    for i in 0..parts.len() {
+        let who: u64 = i
+        if !copies && !parts[i].o.schemas.any({ s => s.notes.any({ n => n.0 == FROM || n.0 == BEFORE }) }) {
+            if first.lookup(parts[i].o.id) is .Some(n) { who = n } else { first.insert(parts[i].o.id, i) }
+        }
+        out.push(who)
+    }
+    out
+}
+
+/// The order in which files get to keep a row that several have. Rows of one path at one moment should all come from one
+/// file, because the last of them counts and only a file that has them all knows which that is. So among files that are
+/// `related` it's the one with the most rows, and one where the order is in doubt comes after the others. Otherwise the
+/// last file goes first, since the last one written wins.
+fn seats_of(parts: Vec<Part>, lanes: Vec<Lane>, all: Vec<Take>, holders: Vec<u64>, related: Vec<u64>) -> Vec<u64> {
+    let (rows, last, doubted): (Vec<u64>, Vec<u64>, Vec<bool>) = (Vec.filled(parts.len(), 0u64), Vec.filled(parts.len(), 0u64), Vec.filled(parts.len(), false))
+    let own: Vec<u64> = Vec.filled(parts.len(), 0u64)
+    for t in all { if !t.before && lanes[t.lane].source(parts).note(BEFORE).is_none() && t.part < parts.len() { own[t.part] += t.size(parts) } }
+    for p in 0..parts.len() {
+        rows[holders[p]] = std.num.max(rows[holders[p]], own[p])
+        last[related[p]] = std.num.max(last[related[p]], p)
+        if parts[p].blurred { doubted[holders[p]] = true }
+    }
+    // `last` is another number for files that aren't related.
+    let order: Vec<(u64, bool, u64, u64)> = [(std.u64.MAX - last[related[p]], doubted[holders[p]], std.u64.MAX - rows[holders[p]], std.u64.MAX - p) for p in 0..parts.len()]
+    order.sort()
+    let out: Vec<u64> = Vec.filled(parts.len(), 0u64)
+    for n in 0..order.len() { out[std.u64.MAX - order[n].3] = n }
+    out
+}

@@ -1,0 +1,250 @@
+namespace slab
+
+const ROS_TEXT: str = "# A comment\nstd_msgs/Header header\nuint8 KIND_A=1\nstring LABEL=\"a # b\"\nbool ok\nint8 a\nuint8[] raw\nint16 b\nfloat64 x 1.5\nstring[] names\nfloat32[3] v\nPoint[] points\nPoint[2] ends\nuint64 big\nbool[] flags\nduration wait\n================================================================================\nMSG: std_msgs/Header\nTIME stamp\nstring frame_id\n================================================================================\nMSG: test/Point\nfloat64 x\nint8 k\nstring name\n"
+
+fn ros_text(cdr: bool) -> Vec<u8> {
+    let s: str = ROS_TEXT.replace("TIME", if cdr { "builtin_interfaces/Time" } else { "time" })
+    if cdr { s = s.replace("duration wait", "builtin_interfaces/Duration wait\nstring<=9 short\nuint16[<=4] few\nwstring wide\n").replace("wstring wide\n", "") }
+    std.bytes.of_str(s)
+}
+
+/// The pieces of a Protobuf message.
+fn pv(tag: u64, v: u64) -> Vec<u8> { let b: Vec<u8> = []; push_varint(mut b, tag << 3); push_varint(mut b, v); b }
+fn pb(tag: u64, x: [u8]) -> Vec<u8> { let b: Vec<u8> = []; push_varint(mut b, (tag << 3) | 2); push_varint(mut b, x.len); b.push_bytes(x); b }
+fn ps(tag: u64, x: str) -> Vec<u8> { pb(tag, std.bytes.of_str(x)) }
+fn glued(xs: Vec<Vec<u8>>) -> Vec<u8> { let b: Vec<u8> = []; for x in xs { b.push_bytes(x) }; b }
+/// A field: name, number, 1 for one or 3 for many, type, and the name of its type if it's a message or an enum.
+fn pf(name: str, n: u64, many: bool, kind: u64, of: str, maybe: bool) -> Vec<u8> {
+    let b: Vec<u8> = glued([ps(1, name), pv(3, n), pv(4, if many { 3 } else { 1 }), pv(5, kind)])
+    if of != "" { b.push_bytes(ps(6, of)) }
+    if maybe { b.push_bytes(pv(17, 1)) }
+    pb(2, b)
+}
+
+fn far(v: u32) -> Vec<u8> { let b: Vec<u8> = []; push_varint(mut b, 200 << 3 | 5); b.push_u32_le(v); b }
+
+fn proto_file() -> Vec<u8> {
+    let point: Vec<u8> = pb(4, glued([ps(1, "Point"), pf("x", 1, false, 1, "", false), pf("name", 2, false, 9, "", false), pf("k", 3, false, 17, "", false)]))
+    let tree: Vec<u8> = pb(4, glued([ps(1, "Tree"), pf("v", 1, false, 5, "", false), pf("kids", 2, true, 11, ".t.Tree", false)]))
+    let top: Vec<u8> = pb(4, glued([ps(1, "Top"),
+        pf("flag", 1, false, 8, "", false), pf("i", 2, false, 5, "", false), pf("big", 3, false, 4, "", true), pf("z", 4, false, 18, "", false),
+        pf("f", 5, false, 2, "", false), pf("fixed", 6, false, 6, "", false), pf("text", 7, false, 9, "", true), pf("data", 8, false, 12, "", false),
+        pf("nums", 9, true, 1, "", false), pf("ids", 10, true, 13, "", false), pf("words", 11, true, 9, "", false), pf("p", 12, false, 11, ".t.Point", false),
+        pf("ps", 13, true, 11, ".t.Point", false), pf("kind", 14, false, 14, ".t.Kind", false), pf("tree", 15, false, 11, ".t.Tree", false), pf("far", 200, false, 15, "", false)]))
+    let kind: Vec<u8> = pb(5, glued([ps(1, "Kind"), pb(2, glued([ps(1, "NONE"), pv(2, 0)]))]))
+    pb(1, glued([ps(1, "t.proto"), ps(2, "t"), point, tree, top, kind, ps(12, "proto3")]))
+}
+
+/// A message that's right, the way common libraries write it.
+fn good_proto(mut seed: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pv(1, 1)) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pv(2, if next_rand(mut seed) % 2 == 0 { std.u64.MAX - next_rand(mut seed) % 1000 } else { 1 + next_rand(mut seed) % 99999 })) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pv(3, next_rand(mut seed) % 3)) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pv(4, 1 + next_rand(mut seed) % 500)) }
+    if next_rand(mut seed) % 2 == 0 { push_varint(mut b, 5 << 3 | 5); b.push_u32_le(0x3F80_0000) }
+    if next_rand(mut seed) % 2 == 0 { push_varint(mut b, 6 << 3 | 1); b.push_u64_le(next_rand(mut seed) | 1) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(ps(7, one_of(["", "héllo", "x"], mut seed))) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pb(8, [1, 2, 0])) }
+    if next_rand(mut seed) % 2 == 0 { let x: Vec<u8> = []; for i in 0..next_rand(mut seed) % 5 + 1 { x.push_u64_le(i) }; b.push_bytes(pb(9, x)) }
+    if next_rand(mut seed) % 2 == 0 { let x: Vec<u8> = []; for i in 0..next_rand(mut seed) % 5 + 1 { push_varint(mut x, i * 100) }; b.push_bytes(pb(10, x)) }
+    for _ in 0..next_rand(mut seed) % 3 { b.push_bytes(ps(11, one_of(["", "abc"], mut seed))) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pb(12, glued([ps(2, "p"), pv(3, 5)]))) }
+    for _ in 0..next_rand(mut seed) % 3 { let x: Vec<u8> = if next_rand(mut seed) % 2 == 0 { Vec.new<u8>() } else { pv(3, 4) }; b.push_bytes(pb(13, x)) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pv(14, 7)) }
+    if next_rand(mut seed) % 2 == 0 { b.push_bytes(pb(15, glued([pv(1, 4), pb(2, pv(1, 5))]))) }
+    if next_rand(mut seed) % 2 == 0 { push_varint(mut b, 200 << 3 | 5); b.push_u32_le(9) }
+    b
+}
+
+/// Lines a number up the way each ROS does.
+fn put_num(mut b: Vec<u8>, cdr: bool, v: u64, w: u64, mut seed: u64) {
+    if cdr { while (b.len() - 4) % w != 0 { b.push(if next_rand(mut seed) % 400 == 0 { 7 } else { 0 }) } }
+    push_low(mut b, v, w)
+}
+fn put_text(mut b: Vec<u8>, cdr: bool, s: str, mut seed: u64) {
+    put_num(mut b, cdr, s.len() + (if cdr { 1 } else { 0 }), 4, mut seed)
+    b.push_bytes(std.bytes.of_str(s))
+    if cdr { b.push(0) }
+}
+
+fn good_ros(cdr: bool, mut seed: u64) -> Vec<u8> {
+    let b: Vec<u8> = if cdr { [0, 1, 0, 0] } else { [] }
+    put_num(mut b, cdr, next_rand(mut seed) % 4_000_000_000, 4, mut seed)
+    put_num(mut b, cdr, next_rand(mut seed) % 1_000_000_000, 4, mut seed)
+    put_text(mut b, cdr, one_of(["map", "", "base_link"], mut seed), mut seed)
+    b.push((next_rand(mut seed) % 2).to_u8()); b.push(200)
+    let n: u64 = next_rand(mut seed) % 9
+    put_num(mut b, cdr, n, 4, mut seed)
+    for i in 0..n { b.push(i.to_u8()) }
+    put_num(mut b, cdr, 65000, 2, mut seed)
+    put_num(mut b, cdr, next_rand(mut seed), 8, mut seed)
+    n = next_rand(mut seed) % 3
+    put_num(mut b, cdr, n, 4, mut seed)
+    for _ in 0..n { put_text(mut b, cdr, one_of(["left", "", "right arm"], mut seed), mut seed) }
+    for _ in 0..3 { put_num(mut b, cdr, next_rand(mut seed) & 0xFFFF_FFFF, 4, mut seed) }
+    n = next_rand(mut seed) % 4
+    put_num(mut b, cdr, n, 4, mut seed)
+    for _ in 0..n + 2 { put_num(mut b, cdr, next_rand(mut seed), 8, mut seed); b.push(3); put_text(mut b, cdr, one_of(["p", "", "point"], mut seed), mut seed) }
+    put_num(mut b, cdr, next_rand(mut seed), 8, mut seed)
+    n = next_rand(mut seed) % 4
+    put_num(mut b, cdr, n, 4, mut seed)
+    for i in 0..n { b.push((i % 2).to_u8()) }
+    put_num(mut b, cdr, 5, 4, mut seed)
+    put_num(mut b, cdr, 6, 4, mut seed)
+    if cdr {
+        put_text(mut b, cdr, "short", mut seed)
+        n = next_rand(mut seed) % 5
+        put_num(mut b, cdr, n, 4, mut seed)
+        for i in 0..n { put_num(mut b, cdr, i, 2, mut seed) }
+    }
+    b
+}
+
+fn mangle(mut b: Vec<u8>, mut seed: u64) {
+    for _ in 0..1 + next_rand(mut seed) % 3 {
+        let n: u64 = b.len()
+        match next_rand(mut seed) % 7 {
+            0 => { b.resize_u8(next_rand(mut seed) % (n + 1), 0) },
+            1 => { for _ in 0..next_rand(mut seed) % 6 { b.push((next_rand(mut seed) % 256).to_u8()) } },
+            2 => { b.resize_u8(n + next_rand(mut seed) % 5, 0) },
+            3 => { if n > 0 { b[next_rand(mut seed) % n] = 255 } },
+            4 => { let c: Vec<u8> = b.clone(); b.push_bytes(c) },
+            5 => { if n > 8 { let k: u64 = next_rand(mut seed) % (n - 4); let c: Vec<u8> = b[k..n].to_vec(); c.push_bytes(b[0..k]); b = move c } },
+            _ => { if n > 0 { let k: u64 = next_rand(mut seed) % n; b[k] = b[k] ^ (1u8 << (next_rand(mut seed) % 8).to_u8()) } },
+        }
+    }
+}
+
+/// Writes messages and reads them back, in a file with its definition or two files sharing it.
+fn there_and_back(encoding: str, d: Definition, all: Vec<Vec<u8>>, mut kept: u64, mut fixes: u64) needs { std.tasks.Tasks, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let w: Writer = Writer.new(3, 4)
+    let rec: u32 = w.record(Recording { app: "a", name: "r", is_layout: false, notes: [] }, .None)?
+    let _ = w.define(d)?
+    let m: Messages = Messages.new("/m", rec, encoding, .Some(d.clone()), [("topic", "/m")])
+    for i in 0..all.len() { m.push(i.to_i64(), -5, i.to_u32(), all[i]); if i % 700 == 699 { m.flush(mut w)? } }
+    m.flush(mut w)?
+    w.close()?
+    kept += m.kept
+    fixes += m.fixes
+    let b: Vec<u8> = w.take()
+    assert check(b)?.perfect()
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    parts.push(Part.new(move b)?)
+    let kit: Kit = Kit.new()
+    let n: u64 = 0
+    for s in parts[0].o.schemas {
+        if s.role != READINGS { continue }
+        assert s.notes == [("topic", "/m")]
+        let c: Option<Codec> = codec_for(parts, s, mut kit)?
+        assert c.is_some()
+        for k in parts[0].by_channel[s.channel.to_u64()] {
+            for x in parts[0].originals(parts[0].o.blocks[k], c, mut kit)? { assert x.data == all[n] && x.logged == n.to_i64() && x.published == -5 && x.sequence == n.to_u32(); n += 1 }
+        }
+    }
+    assert n == all.len()
+}
+
+test "any bytes at all come back as they were, however mangled" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 808
+        let defs: Vec<(str, Definition)> = [("cdr", Definition { name: "test/msg/All", encoding: "ros2msg", data: ros_text(true) }), ("ros1", Definition { name: "test/All", encoding: "ros1msg", data: ros_text(false) }), ("protobuf", Definition { name: "t.Top", encoding: "protobuf", data: proto_file() })]
+        for x in defs {
+            let good: Vec<Vec<u8>> = []
+            for _ in 0..1500 { good.push(if x.0 == "protobuf" { good_proto(mut seed) } else { good_ros(x.0 == "cdr", mut seed) }) }
+            let (kept, fixes): (u64, u64) = (0u64, 0u64)
+            there_and_back(x.0, x.1, good, mut kept, mut fixes)?
+            // Right ones are all unpacked, and need no fixing unless there was junk between their values.
+            assert kept == 0 && fixes < (if x.0 == "cdr" { 300 } else { 1 })
+            for g in mut good { mangle(mut g, mut seed) }
+            good.push([]); good.push([0]); good.push(Vec.filled(40, 255u8))
+            there_and_back(x.0, x.1, good, mut kept, mut fixes)?
+            assert kept > 0
+        }
+    }
+}
+
+test "unpacked messages have the right values" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let w: Writer = Writer.new(3, 4)
+        let d: Definition = Definition { name: "t.Top", encoding: "protobuf", data: proto_file() }
+        let _ = w.define(d)?
+        let m: Messages = Messages.new("/m", 0, "protobuf", .Some(d), [])
+        m.push(10, 11, 0, glued([pv(2, std.u64.MAX), pv(3, 0), ps(11, "a"), ps(11, "b"), pb(12, pv(3, 5))]))
+        m.push(20, 21, 1, glued([pv(4, 3)]))
+        m.push(30, 31, 2, [255, 255])
+        // Out of order, with a number the definition doesn't have, one sent twice, and lists packed the
+        // other way. Protobuf's own libraries read all of these.
+        m.push(40, 41, 3, glued([pv(77, 1), ps(11, "a"), pv(3, 9), pv(2, 4), ps(100, "new"), pv(2, 5), pv(10, 6), pb(10, [7, 8]), pb(12, glued([pv(3, 5), ps(9, "?"), pv(3, 7)])), far(9)]))
+        // Any number but 0 is true, and a small number's extra bits are dropped before it's read.
+        m.push(45, 46, 5, glued([pv(1, 2), pb(12, pv(3, (1u64 << 32) + 5))]))
+        // Nothing says where merging two of the same message would leave the first one's bytes.
+        m.push(50, 51, 4, glued([pb(12, pv(3, 5)), pb(12, ps(2, "p"))]))
+        m.flush(mut w)?
+        w.close()?
+        let parts: Vec<Part> = []
+        defer close_all(move parts)
+        parts.push(Part.new(w.take())?)
+        let ask: Ask = Ask { app: "", recording: "", is_layout: false, clock: LOGGED, fields: [("/m", "i"), ("/m", "big"), ("/m", "z"), ("/m", "words"), ("/m", "p"), ("/m", "ids"), ("/m", "far"), ("/m", "flag")], others: [], from: std.i64.MIN, to: std.i64.MAX, at: .None, fill: false, keep: .All, from_above: true }
+        let t: Table = table(parts, ask)?
+        let c: Vec<Column> = []
+        for f in t.fields { c.push(f.spread()) }
+        assert t.times == [10, 20, 40, 45]
+        assert m.kept == 2 && m.fixes == 2
+        assert c[0].bits(2) == 5 && c[1].bits(2) == 9 && c[2].bits(2) == 0 && c[3].len() == 4
+        assert c[6].bits(1) == 0 && c[6].bits(2) == 9
+        assert c[7].bits(0) == 0 && c[7].bits(3) == 1 && c[4].kids[2].bits(3).to_u32() == (-3i64).to_u64().to_u32()
+        let (a, z) = c[5].span(2)
+        assert z - a == 3 && c[5].kids[0].bits(a) == 6 && c[5].kids[0].bits(a + 1) == 7 && c[5].kids[0].bits(z - 1) == 8
+        assert c[4].kids[2].bits(2).to_u32() == (-4i64).to_u64().to_u32()
+        assert c[0].bits(0) == 0xFFFF_FFFF && c[0].bits(1) == 0
+        // 0 that was sent isn't the same as nothing sent, where Protobuf can tell.
+        assert !c[1].is_null(0) && c[1].bits(0) == 0 && c[1].is_null(1)
+        // Zigzag: 3 on the wire is -2.
+        assert c[2].bits(1).to_i64() == -2
+        assert c[3].kids[0].blob(1) == std.bytes.of_str("b")
+        assert c[4].kids[2].bits(0) == 0xFFFF_FFFD || c[4].kids[2].bits(0) == (-3i64).to_u64()
+    }
+}
+
+test "definitions this doesn't know, or that are wrong, keep messages whole" {
+    let junk: Vec<Definition> = [
+        Definition { name: "x", encoding: "jsonschema", data: [] }, Definition { name: "x", encoding: "ros2msg", data: std.bytes.of_str("Missing thing\n") },
+        Definition { name: "x", encoding: "ros2msg", data: std.bytes.of_str("float64[ x\n") }, Definition { name: "x", encoding: "ros2msg", data: [255, 254, 10] },
+        Definition { name: "nope", encoding: "protobuf", data: proto_file() }, Definition { name: "t.Top", encoding: "protobuf", data: [10, 200, 1] }]
+    for d in junk { for e in ["cdr", "ros1", "protobuf", "json"] { assert Codec.of(e, d).is_none() } }
+    // Mangled definitions mustn't crash it either.
+    let seed: u64 = 12
+    for i in 0..3000 {
+        let b: Vec<u8> = if i % 3 == 0 { ros_text(true) } else { proto_file() }
+        mangle(mut b, mut seed)
+        let _ = Codec.of("cdr", Definition { name: "x", encoding: "ros2msg", data: b.clone() })
+        let _ = Codec.of("protobuf", Definition { name: "t.Top", encoding: "protobuf", data: move b })
+    }
+}
+
+test "nearby changes share a run" {
+    let made: Vec<u8> = Vec.filled(100, 5u8)
+    let real: Vec<u8> = made.clone()
+    real[10] = 1; real[13] = 1; real[90] = 1
+    assert fix_for(made, real) == [100, 10, 4, 1, 5, 5, 1, 76, 1, 1]
+}
+
+test "a damaged fix is noticed" {
+    let seed: u64 = 4
+    for _ in 0..3000 {
+        let made: Vec<u8> = []
+        for _ in 0..next_rand(mut seed) % 60 { made.push((next_rand(mut seed) % 256).to_u8()) }
+        let real: Vec<u8> = made.clone()
+        mangle(mut real, mut seed)
+        let f: Vec<u8> = fix_for(made, real)
+        assert fixed(made.clone(), f)? == real
+        assert f.len() <= real.len() + 12
+        // Whatever a broken one says, it ends, and never takes more memory than it could need.
+        mangle(mut f, mut seed)
+        let _ = try fixed(move made, f)
+    }
+}
+
+fn one_of(xs: [str], mut seed: u64) -> str { xs[next_rand(mut seed) % xs.len].clone() }

@@ -1,0 +1,444 @@
+/// Compressed video, one frame per row. Most frames only say what changed since the one before, so a
+/// player has to start from a keyframe: one that stands on its own.
+namespace slab
+
+/// Rerun's names for a frame, the codec, and the mark on a keyframe.
+pub const FRAME: str = "VideoStream:sample"
+pub const CODEC: str = "VideoStream:codec"
+pub const KEYFRAME: str = "VideoStream:is_keyframe"
+
+priv const AV1: u64 = 0x61763031
+priv const H264: u64 = 0x61766331
+priv const H265: u64 = 0x68657631
+priv const VP8: u64 = 0x76703038
+priv const VP9: u64 = 0x76703039
+
+/// Whether a player can start from this frame, knowing nothing else. That takes a keyframe that
+/// comes with the settings needed to decode it. It doesn't check that the settings make sense.
+/// False for codecs it doesn't know.
+pub fn is_keyframe(codec: u64, b: [u8]) -> bool {
+    if codec == H264 || codec == H265 { return units_start(b, codec == H265) }
+    if codec == AV1 { return av1_starts(b) }
+    if codec == VP9 { return vp9_starts(b) }
+    if codec != VP8 || b.len < 10 || b[0] & 1 != 0 { return false }
+    // Its start code, then a width and a height.
+    b[3] == 0x9D && b[4] == 1 && b[5] == 0x2A && std.bytes.load_u16_le(b, 6) & 0x3FFF != 0 && std.bytes.load_u16_le(b, 8) & 0x3FFF != 0
+}
+
+fn knows(codec: u64) -> bool { codec == H264 || codec == H265 || codec == AV1 || codec == VP8 || codec == VP9 }
+
+@inline fn nal_hit(h: u8, hevc: bool, mut settings: bool, mut key: bool) -> bool {
+    if h & 0x80 == 0 {
+        let kind: u8 = if hevc { (h >> 1) & 63 } else { h & 31 }
+        if kind == (if hevc { 33 } else { 7 }) { settings = true }
+        if if hevc { kind >= 16 && kind <= 23 } else { kind == 5 } { key = true }
+    }
+    settings && key
+}
+
+/// H.264 and H.265 frames are made of units, each after the bytes 0 0 1.
+fn units_start(b: [u8], hevc: bool) -> bool {
+    let (settings, key) = (false, false)
+    let i: u64 = 2
+    let ones: simd<u8, 32> = std.simd.u8x32.splat(1)
+    while i + 32 < b.len {
+        let m: u32 = (std.simd.u8x32.load(b, i) == ones).bitmask()
+        while m != 0 {
+            let p: u64 = i + m.trailing_zeros().to_u64()
+            m &= m - 1
+            if b[p - 1] == 0 && b[p - 2] == 0 && nal_hit(b[p + 1], hevc, mut settings, mut key) { return true }
+        }
+        i += 32
+    }
+    while i + 1 < b.len {
+        // Skip as far as the byte allows: a start code can't end here unless it's a 1.
+        if b[i] > 1 { i += 3; continue }
+        if b[i] == 0 || b[i - 1] != 0 || b[i - 2] != 0 { i += 1; continue }
+        if nal_hit(b[i + 1], hevc, mut settings, mut key) { return true }
+        i += 3
+    }
+    false
+}
+
+fn av1_starts(b: [u8]) -> bool {
+    let (settings, key) = (false, false)
+    let at: u64 = 0
+    while at < b.len {
+        let h: u8 = b[at]
+        let kind: u8 = (h >> 3) & 15
+        if h & 0x80 != 0 { break }
+        at += if h & 4 != 0 { 2 } else { 1 }
+        let size: u64 = 0
+        if h & 2 != 0 {
+            let shift: u64 = 0
+            loop {
+                if at >= b.len || shift > 49 { return settings && key }
+                size |= (b[at] & 127).to_u64() << shift
+                shift += 7
+                at += 1
+                if b[at - 1] < 128 { break }
+            }
+        }
+        if kind == 1 { settings = true }
+        // Not a repeat of an earlier frame, and of the kind that stands alone.
+        if (kind == 3 || kind == 6) && at < b.len && b[at] & 0xE0 == 0 { key = true }
+        // Without a size there's no telling where the next one starts.
+        if h & 2 == 0 || size > b.len - at { break }
+        at += size
+    }
+    settings && key
+}
+
+/// `n` bits starting `at` bits in, or 0 if the frame is too short to have them.
+fn some_bits(b: [u8], at: u64, n: u64) -> u64 {
+    if at + n > b.len * 8 { return 0 }
+    let v: u64 = 0
+    for i in at..at + n { v = (v << 1) | ((b[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64() }
+    v
+}
+
+fn vp9_starts(b: [u8]) -> bool {
+    if b.len < 2 || b[0] >> 6 != 2 { return false }
+    let (low, high) = (some_bits(b, 2, 1), some_bits(b, 3, 1))
+    // Profile 3 has a spare bit, which moves everything after it along by one.
+    let at: u64 = if low + high == 2 { 5 } else { 4 }
+    // Two bits that must be 0: a repeat, and a frame that builds on others. Two more, then the start code.
+    if some_bits(b, at, 2) != 0 || some_bits(b, at + 4, 24) != 0x49_8342 { return false }
+    // How deep the colors are, what they mean, and then the width and height.
+    at += 28 + high
+    let rgb: bool = some_bits(b, at, 3) == 7
+    at += 3 + (if rgb { low } else { 1 + 3 * low })
+    at + 32 <= b.len * 8 && some_bits(b, at, 16) != 0xFFFF && some_bits(b, at + 16, 16) != 0xFFFF
+}
+
+/// The bytes in row `i`, through however many lists they're wrapped in.
+fn Column.packed_at(c: Column, i: u64) -> Option<[u8]> from { c } {
+    if c.is_null(i) { return .None }
+    if c.kind.is_blob() { let (a, b) = c.span(i); return .Some(c.data[a..b]) }
+    if !(c.kind is .List) { return .None }
+    let (a, b) = c.span(i)
+    if c.kids[0].kind is .U8 { return .Some(c.kids[0].data[a..b]) }
+    if a == b { .None } else { c.kids[0].packed_at(a) }
+}
+
+/// Which rows are keyframes.
+fn keyframes(codec: u64, frames: Column) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..frames.len() { out.push(if frames.packed_at(i) is .Some(b) { is_keyframe(codec, b) } else { false }) }
+    out
+}
+
+/// The first number in row `i`.
+fn Column.number_at(c: Column, i: u64) -> Option<u64> {
+    if c.is_null(i) { return .None }
+    if c.kind is .List { let (a, b) = c.span(i); return if a == b { .None } else { c.kids[0].number_at(a) } }
+    if c.kind.width() == 0 { .None } else { .Some(c.bits(i)) }
+}
+
+/// What a player needs to show one moment: the frames from the last keyframe up to that moment.
+/// Column 0 of `rows` is the clock and column 1 the frames.
+pub struct Clip { pub codec: u64, pub rows: Rows }
+
+/// The clip that ends with the frame on show at time `t`. Nothing if there is no frame, it was
+/// cleared, or no keyframe comes before it.
+///
+/// `n` is the path of the video. Its field is ignored. If keyframes are marked, only the marks and
+/// the clip itself are read. A mark that turns out to be wrong is ignored.
+pub fn clip(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool) -> Option<Clip> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    clip_in(parts, n, clock, t, from_above, mut kit)?
+}
+
+/// The same, reusing `kit` and reading only the pieces needed.
+pub fn clip_in(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> Option<Clip> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let frame: Name = n.at(FRAME)
+    let .Some(last) = last_seen(parts, mut kit, frame, clock, t, from_above)? else { return .None }
+    let codec: u64 = 0
+    if last_row(parts, mut kit, n.at(CODEC), clock, t, .Any)? is .Some(h) { codec = h.number(parts, mut kit)? ?? 0 }
+    if last.from.still { return .Some(Clip { codec, rows: Rows { n: 1, cols: [last.value(parts, mut kit)?], still: true } }) }
+    let end: i64 = last.rank.t
+    if last_row(parts, mut kit, n.at(KEYFRAME), clock, end, .ClockedYes)? is .Some(k) {
+        if cut_clip_in(parts, mut kit, frame, clock, codec, k.rank.t, end)? is .Some(r) { return .Some(Clip { codec, rows: move r }) }
+    }
+    let .Some(from) = find_keyframe(parts, mut kit, places(parts, frame, clock), codec, end)? else { return .None }
+    let .Some(rows) = cut_clip_in(parts, mut kit, frame, clock, codec, from, end)? else { return .None }
+    .Some(Clip { codec, rows })
+}
+
+/// Scans backwards from `end` in batches of 16 frames to find the latest real keyframe timestamp.
+fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, end: i64) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let order: Vec<Key> = []
+    for i in 0..all.len() { if !all[i].still && all[i].lo <= end { order.push(Key { t: std.num.min(all[i].hi, end), i }) } }
+    order.sort_by { a, b => b.t.cmp(a.t) }
+    let best: Option<i64> = .None
+    for c in order {
+        if best is .Some(b) { if c.t <= b { break } }
+        let x: Place = all[c.i]
+        let p: view Part = parts[x.part]
+        let k: Block = p.o.blocks[x.block]
+        let rows: u64 = k.rows.to_u64()
+        let g: Page = kit.open(parts, x.part, x.block)?
+        let has: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+        let tl: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+        if kit.sorted(g, x.clock) {
+            let hi_r: u64 = if end == std.i64.MAX { rows } else { kit.lower_bit(tl, 0, end + 1) }
+            let lo_r: u64 = if best is .Some(b) { if b == std.i64.MAX { rows } else { kit.lower_bit(tl, 0, b + 1) } } else { 0 }
+            let cur: u64 = hi_r
+            while cur > lo_r {
+                let start: u64 = if cur - lo_r > 16 { cur - 16 } else { lo_r }
+                let fl: Loaded = p.pull(mut g, [x.column], [(start, cur)], false, mut kit)?
+                let found: Option<i64> = .None
+                let r: u64 = cur
+                while r > start {
+                    r -= 1
+                    if has.len() > 0 && has[r] == 0 { continue }
+                    if kit.packed(fl, fl.tops[0], r) is .Some(b) { if is_keyframe(codec, b) { found = .Some(kit.bit_u64(tl, 0, r).to_i64()); break } }
+                }
+                kit.free(fl)
+                if found is .Some(t_k) { best = .Some(t_k); break }
+                cur = start
+            }
+        } else {
+            let floor: i64 = best ?? std.i64.MIN
+            let cands: Vec<Key> = []
+            for i in 0..rows {
+                if has.len() > 0 && has[i] == 0 { continue }
+                let at: i64 = kit.bit_u64(tl, 0, i).to_i64()
+                if at <= end && (best.is_none() || at > floor) { cands.push(Key { t: at, i }) }
+            }
+            cands.sort_by { a, b => b.t.cmp(a.t) }
+            let idx: u64 = 0
+            while idx < cands.len() {
+                let stop: u64 = std.num.min(idx + 16, cands.len())
+                let rows_batch: Vec<u64> = []
+                for j in idx..stop { rows_batch.push(cands[j].i) }
+                rows_batch.sort()
+                let runs: Vec<(u64, u64)> = []
+                for r in rows_batch {
+                    if runs.len() > 0 && runs[runs.len() - 1].1 == r { runs[runs.len() - 1].1 = r + 1 }
+                    else { runs.push((r, r + 1)) }
+                }
+                let fl: Loaded = p.pull(mut g, [x.column], runs, false, mut kit)?
+                let found: Option<i64> = .None
+                for j in idx..stop {
+                    if kit.packed(fl, fl.tops[0], cands[j].i) is .Some(b) { if is_keyframe(codec, b) { found = .Some(cands[j].t); break } }
+                }
+                kit.free(fl)
+                if found is .Some(t_k) { best = .Some(t_k); break }
+                idx = stop
+            }
+        }
+        kit.close(move g, move tl)
+    }
+    best
+}
+
+/// Frames from `from` to `end`, starting at the last keyframe of that first moment. Nothing if it
+/// doesn't have one. For an unknown codec, the mark has to be taken at its word.
+fn cut_clip_in(parts: Vec<Part>, mut kit: Kit, frame: Name, clock: str, codec: u64, from: i64, end: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    first_keyframe(between_in(parts, mut kit, frame, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from)
+}
+
+/// Those rows, from the last keyframe at moment `from` on.
+fn first_keyframe(move all: Option<Rows>, codec: u64, from: i64) -> Option<Rows> {
+    let .Some(r) = all else { return .None }
+    let known: bool = knows(codec)
+    let start: Option<u64> = .None
+    for i in 0..r.n {
+        if r.time(i) != from { break }
+        if r.cols[1].packed_at(i) is .Some(b) { if !known || is_keyframe(codec, b) { start = .Some(i) } }
+    }
+    let .Some(s) = start else { return .None }
+    if s == 0 { return .Some(move r) }
+    let out: Rows = r.like()
+    out.append(r, s, r.n)
+    .Some(out)
+}
+
+/// The codec of the video on a path: the first one given for it.
+fn codec_of(o: Opened, path: str, recording: u32, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 fails { std.os.Errno, Damaged, Refused } {
+    for k in o.blocks {
+        let s: view Schema = o.schemas[k.channel.to_u64()]
+        if s.path != path || s.recording != recording { continue }
+        let .Some(c) = s.find(CODEC) else { continue }
+        if o.all_null(k, c) { continue }
+        let got: Vec<Column> = get(k, c, c + 1).out()?
+        for i in 0..got[0].len() { if got[0].number_at(i) is .Some(v) { return v } }
+    }
+    0
+}
+
+/// How many keyframe marks in the file are wrong: missing, on the wrong frame, or saying "no",
+/// which Rerun's tools don't accept. Video with no marks at all is fine.
+/// `get` reads some of a block's columns.
+fn wrong_marks_by(o: Opened, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 fails { std.os.Errno, Damaged, Refused } {
+    let wrong: u64 = 0
+    for i in 0..o.schemas.len() {
+        let s: view Schema = o.schemas[i]
+        if s.clocks == 0 || s.find(FRAME).is_none() { continue }
+        let done: bool = false
+        for j in 0..i { if o.schemas[j].clocks > 0 && o.schemas[j].path == s.path && o.schemas[j].recording == s.recording && o.schemas[j].find(FRAME).is_some() { done = true } }
+        if done || !marked(o, s.path, s.recording) { continue }
+        let codec: u64 = codec_of(o, s.path, s.recording, get)?
+        // Moments with a keyframe, and moments marked as having one.
+        let (real, said) = (std.Vec.new<i64>(), std.Vec.new<i64>())
+        for k in o.blocks {
+            let x: view Schema = o.schemas[k.channel.to_u64()]
+            if k.still || x.path != s.path || x.recording != s.recording { continue }
+            let .Some(clock) = x.find_clock(s.fields[0].name) else { continue }
+            if x.find(FRAME).is_none() && x.find(KEYFRAME).is_none() { continue }
+            let times: Vec<Column> = get(k, clock, clock + 1).out()?
+            if x.find(FRAME) is .Some(c) {
+                let marks: Vec<bool> = keyframes(codec, get(k, c, c + 1).out()?[0])
+                for r in 0..marks.len() { if marks[r] { real.push(times[0].bits(r).to_i64()) } }
+            }
+            if x.find(KEYFRAME) is .Some(c) {
+                let v: Vec<Column> = get(k, c, c + 1).out()?
+                for r in 0..v[0].len() { if v[0].number_at(r) is .Some(yes) { if yes == 1 { said.push(times[0].bits(r).to_i64()) } else { wrong += 1 } } }
+            }
+        }
+        wrong += diff_marks(mut real, mut said)
+    }
+    wrong
+}
+
+/// How many keyframe marks in `p` are wrong, scanning raw video payloads in place via a reusable `Kit`.
+fn wrong_marks_in_part(p: Part) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let (shelf, kit) = (Shelf.new(), Kit.new())
+    let wrong: u64 = 0
+    for i in 0..p.o.schemas.len() {
+        let s: view Schema = p.o.schemas[i]
+        if s.clocks == 0 || s.find(FRAME).is_none() { continue }
+        let done: bool = false
+        for j in 0..i { if p.o.schemas[j].clocks > 0 && p.o.schemas[j].path == s.path && p.o.schemas[j].recording == s.recording && p.o.schemas[j].find(FRAME).is_some() { done = true } }
+        if done || !marked(p.o, s.path, s.recording) { continue }
+        let codec: u64 = codec_of(p.o, s.path, s.recording) { k, a, b => p.got(k, a, b, mut shelf) }?
+        let (real, said) = (std.Vec.new<i64>(), std.Vec.new<i64>())
+        for k in p.o.blocks {
+            let x: view Schema = p.o.schemas[k.channel.to_u64()]
+            if k.still || x.path != s.path || x.recording != s.recording { continue }
+            let .Some(clock) = x.find_clock(s.fields[0].name) else { continue }
+            let frame_c: Option<u64> = x.find(FRAME)
+            let key_c: Option<u64> = x.find(KEYFRAME)
+            if frame_c.is_none() && key_c.is_none() { continue }
+            if frame_c is .Some(c) {
+                let g: Page = p.page(k, false, mut kit)?
+                let has: Vec<u8> = p.reals(mut g, c, mut kit)?
+                let l: Loaded = p.pull(mut g, [clock, c], [], false, mut kit)?
+                for r in 0..k.rows.to_u64() {
+                    if has.len() > 0 && has[r] == 0 { continue }
+                    if kit.packed(l, l.tops[1], r) is .Some(b) { if is_keyframe(codec, b) { real.push(kit.bit_u64(l, 0, r).to_i64()) } }
+                }
+                kit.done(move g, move l)
+            }
+            if key_c is .Some(c) {
+                let times: Vec<Column> = p.got(k, clock, clock + 1, mut shelf).out()?
+                let v: Vec<Column> = p.got(k, c, c + 1, mut shelf).out()?
+                for r in 0..v[0].len() { if v[0].number_at(r) is .Some(yes) { if yes == 1 { said.push(times[0].bits(r).to_i64()) } else { wrong += 1 } } }
+            }
+        }
+        wrong += diff_marks(mut real, mut said)
+    }
+    kit.shut()
+    wrong
+}
+
+fn diff_marks(mut real: Vec<i64>, mut said: Vec<i64>) -> u64 {
+    real.sort(); said.sort(); real.dedup(); said.dedup()
+    let (a, b, wrong) = (0u64, 0u64, 0u64)
+    while a < real.len() || b < said.len() {
+        if a < real.len() && b < said.len() && real[a] == said[b] { a += 1; b += 1; continue }
+        wrong += 1
+        if b == said.len() || (a < real.len() && real[a] < said[b]) { a += 1 } else { b += 1 }
+    }
+    wrong
+}
+
+/// Whether anything on this path has keyframe marks.
+fn marked(o: Opened, path: str, recording: u32) -> bool {
+    for k in o.blocks {
+        let s: view Schema = o.schemas[k.channel.to_u64()]
+        if s.path == path && s.recording == recording && !k.still { if s.find(KEYFRAME) is .Some(c) { if !o.all_null(k, c) { return true } } }
+    }
+    false
+}
+
+/// A channel for the marks alone, with the same clocks and row IDs as the video. Reading it costs
+/// next to nothing.
+fn marks_for(s: Schema) -> Schema {
+    let m: Schema = Schema.new(s.path)
+    m.recording = s.recording
+    m.clocks = s.clocks
+    m.ids = s.ids
+    for i in 0..s.first_value() { m.fields.push(s.fields[i].clone()) }
+    let f: Field = Field.new(KEYFRAME, "", .List)
+    f.kids.push(Field.new("item", "", .Bool))
+    f.notes = [("rerun:archetype", "rerun.archetypes.VideoStream"), ("rerun:component_type", "rerun.components.IsKeyframe")]
+    m.fields.push(move f)
+    m
+}
+
+/// A clip whose frames are still in the buffers they were read into. Rows before `start` of the first
+/// stretch come before the keyframe.
+pub struct Film { pub codec: u64, pub frames: Series }
+
+/// Result of a video jump: zero-copy in place, copied (for ties/overlaps/wrong marks), or empty.
+pub enum VideoGot { InPlace(Film), Copied(Clip), Empty }
+
+/// Unified video jump reusing `kit`: takes the zero-copy `Film` path when possible, and falls back
+/// to in-place piece reads + backwards keyframe scanning without re-allocating memory or repeating lookups.
+pub fn video_at(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> VideoGot needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let frame: Name = n.at(FRAME)
+    let .Some(last) = last_seen(parts, mut kit, frame, clock, t, from_above)? else { return .Empty }
+    let codec: u64 = 0
+    if last_row(parts, mut kit, n.at(CODEC), clock, t, .Any)? is .Some(h) { codec = h.number(parts, mut kit)? ?? 0 }
+    if last.from.still { return .Copied(Clip { codec, rows: Rows { n: 1, cols: [last.value(parts, mut kit)?], still: true } }) }
+    let end: i64 = last.rank.t
+    let end_plus: i64 = if end == std.i64.MAX { end } else { end + 1 }
+    if last_row(parts, mut kit, n.at(KEYFRAME), clock, end, .ClockedYes)? is .Some(k) {
+        if series_with(parts, frame, clock, k.rank.t, end_plus, false, mut kit)? is .Some(s) {
+            if s.n > 0 {
+                let first: view Stretch = s.all[0]
+                let r: u64 = first.runs[0].0
+                let ok: bool = kit.bit_u64(first.at, 0, r).to_i64() == k.rank.t
+                if ok && knows(codec) { ok = if kit.packed(first.at, first.at.tops[1], r) is .Some(b) { is_keyframe(codec, b) } else { false } }
+                if ok { return .InPlace(Film { codec, frames: move s }) }
+            }
+            Series.done(move s, mut kit)
+        } else {
+            if cut_clip_in(parts, mut kit, frame, clock, codec, k.rank.t, end)? is .Some(rows) { return .Copied(Clip { codec, rows }) }
+        }
+    }
+    let .Some(from) = find_keyframe(parts, mut kit, places(parts, frame, clock), codec, end)? else { return .Empty }
+    if series_with(parts, frame, clock, from, end_plus, false, mut kit)? is .Some(s) {
+        if s.n > 0 {
+            let first: view Stretch = s.all[0]
+            let r: u64 = first.runs[0].0
+            let ok: bool = kit.bit_u64(first.at, 0, r).to_i64() == from
+            if ok && knows(codec) { ok = if kit.packed(first.at, first.at.tops[1], r) is .Some(b) { is_keyframe(codec, b) } else { false } }
+            if ok { return .InPlace(Film { codec, frames: move s }) }
+        }
+        Series.done(move s, mut kit)
+    }
+    let .Some(rows) = cut_clip_in(parts, mut kit, frame, clock, codec, from, end)? else { return .Empty }
+    .Copied(Clip { codec, rows })
+}
+
+/// The bytes in row `i`, through however many lists they're wrapped in, in place.
+pub fn Kit.packed(k: view Kit, l: Loaded, c: u64, i: u64) -> Option<[u8]> from { k } {
+    let x: Bit = l.bits[c]
+    let a: u64 = 0
+    let b: u64 = 0
+    if x.repr == REPR_UNIFORM { a = i * x.repr_a; b = a + x.repr_a }
+    else {
+        if x.ends.from == 0 { return .None }
+        let e: [u8] = k.at(x.ends)
+        a = if i == 0 { 0 } else { u32_at(e, i - 1).to_u64() }
+        b = u32_at(e, i).to_u64()
+    }
+    if x.kind.is_blob() { return .Some(k.slice(x, a, b)) }
+    if a == b { return .None }
+    let kid: Bit = l.bits[c + 1]
+    if kid.kind is .U8 { return .Some(k.slice(kid, a, b)) }
+    k.packed(l, c + 1, a)
+}

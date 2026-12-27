@@ -1,0 +1,146 @@
+/// Standard input and output, for a recording that comes from another program or goes to one.
+///
+/// A recording is read here and there, not from front to back, and a pipe can't do that. So what comes in goes
+/// into a file first, in the folder that `TMPDIR` names. It has no name, so when the program ends, however that
+/// happens, it's gone. From then on that file is standard input, and all else reads it as `IN`, like any file.
+///
+/// What goes out can be written from front to back, since where everything goes is known before the first byte. If
+/// something goes wrong on the way, the program says so and what came out has no end, which readers notice.
+namespace slab
+
+pub const IN: str = "/dev/stdin"
+
+/// How many bytes a pipe holds, if the system lets us choose. The usual is 65,536, and then both programs spend
+/// their time taking turns.
+priv const ROOM: i32 = 1_048_576
+
+/// F_SETPIPE_SZ, which only Linux has. It's fine if it can't.
+fn more_room(fd: i32) needs { Mem } { if std.os.linux() { let _ = Mem.control(fd, 1031, ROOM) } }
+
+/// Makes sure standard input can be read like any file, with a copy of it in `dir` if need be. True if it was.
+pub fn take_in(dir: str) -> bool needs { std.os.Libc, std.sys.Random, Mem } fails { std.os.Errno, Refused } {
+    if Mem.is_terminal(0) == 1 { fail Refused { why: "Nothing is being sent here. Use `-` with something like `cat FILE | slab ...`, or give the name of a file." } }
+    if is_file() { return false }
+    let fd: std.os.Fd = nameless(dir) catch { std.os.Errno { code } => { fail Refused { why: "What comes in has to be kept in a file for a moment, and that can't be in $dir: ${std.os.Errno { code }.message()}. Set TMPDIR to a folder where it can." } } }
+    defer std.os.close_quiet(move fd)
+    more_room(0)
+    let from: std.os.Fd = std.os.from_raw(0)
+    let done: Option<Refused> = try { pour(from, fd, dir)?; .None } catch {
+        Refused { why } => .Some(Refused { why }),
+        std.os.Errno { code } => .Some(Refused { why: "Standard input can't be read: ${std.os.Errno { code }.message()}." }),
+    }
+    let _ = std.os.into_raw(move from)
+    if done is .Some(r) { fail Refused { why: r.why.clone() } }
+    let _ = fd.lseek(0, std.os.SEEK_SET)?
+    if Mem.stand_in(fd.borrow().raw_fd(), 0) != 0 { fail Refused { why: "What came in can't be read back." } }
+    true
+}
+
+/// Whether standard input is a file already, as with `< FILE`, that we may open and that nobody has read from.
+fn is_file() -> bool needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let at: Option<u64> = (try fd.lseek(0, std.os.SEEK_CUR)).ok()
+    let size: u64 = std.os.regular_file_size(fd)
+    let _ = std.os.into_raw(move fd)
+    if at != .Some(0) || size == 0 { return false }
+    let .Ok(again) = try std.os.open(IN, std.os.O_RDONLY, 0) else { return false }
+    std.os.close_quiet(move again)
+    true
+}
+
+/// A file without a name in `dir`, to write and to read.
+fn nameless(dir: str) -> std.os.Fd needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    // Linux's O_TMPFILE, which goes with O_DIRECTORY. Not every kind of disk can do it.
+    if std.os.linux() { if (try std.os.open(dir, std.os.O_RDWR | std.os.o_directory() | 0x40_0000, 384)) is .Ok(fd) { return fd } }
+    let name: str = part_name(std.path.join(dir, "slab"))?
+    let fd: std.os.Fd = std.os.open(name, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 384)?
+    std.os.unlink(name) catch { std.os.Errno { code } => { std.os.close_quiet(move fd); fail std.os.Errno { code } } }
+    fd
+}
+
+/// Copies all of `from`, a piece at a time.
+fn pour(from: std.os.Fd, to: std.os.Fd, dir: str) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    let some: Vec<u8> = Vec.zeroed_u8(ROOM.to_u64())
+    while true {
+        let n: u64 = from.read(mut some.view_of_mut())?
+        if n == 0 { return }
+        std.os.write_all(to, some[0..n]) catch { std.os.Errno { code } => { fail Refused { why: "What comes in is kept in a file for a moment, and that didn't fit in $dir: ${std.os.Errno { code }.message()}. Set TMPDIR to a folder with more room." } } }
+    }
+}
+
+/// Whether standard input is the copy that `take_in` made.
+fn is_copy() -> bool needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let links: u64 = try { std.sys.stat_nlink(fd.fstat()?) } catch { _ => 1 }
+    let _ = std.os.into_raw(move fd)
+    links == 0
+}
+
+/// Whether all of a recording came in, going by its end. When the program before us in the line fails, all we see
+/// is that there's no more. What isn't a recording at all is for whoever reads it to say.
+pub fn all_came() -> bool needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Refused } {
+    let fd: std.os.Fd = std.os.open(IN, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let size: u64 = std.os.regular_file_size(fd)
+    if size == 0 { fail Refused { why: "Nothing came in. Whatever was going to send a recording probably failed." } }
+    let start: Vec<u8> = read_span(fd, 0, std.num.min(size, FILE_HEADER))?
+    let n: u64 = start.len()
+    if n >= 4 && start[0..4] == std.bytes.of_str("RRF2").view_of() { return rrd_ends(fd, size)? }
+    // An MCAP ends with what it starts with.
+    if n >= 8 && start[1..5] == std.bytes.of_str("MCAP").view_of() { return size >= 16 && read_span(fd, size - 8, 8)? == start[0..8] }
+    if n < 8 || start[0..8] != MAGIC[0..8] { return true }
+    let p: Part = Part.load(IN) catch { Unsupported { .. } => return true, _ => return false }
+    defer Part.close(move p)
+    if !p.o.clean || p.o.lost_blocks > 0 { return false }
+    // The last of a sealed one is only a spare, but if that's missing, something went wrong.
+    !is_front(start) || p.front.stop + (spare_len(read_span(fd, size - SPARE_END, SPARE_END)?) ?? 0) == size
+}
+
+/// Whether an `.rrd` has its last message. It can be several files joined end to end.
+fn rrd_ends(fd: std.os.Fd, size: u64) -> bool needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno } {
+    let (at, over): (u64, bool) = (0, false)
+    while at < size {
+        let b: Vec<u8> = read_span(fd, at, std.num.min(size - at, 32))?
+        if b.len() >= 12 && b[0..4] == std.bytes.of_str("RRF2").view_of() { at += 12; over = false; continue }
+        // After the last message there can be 32 bytes that say where the index is.
+        if over { if b.len() < 32 || b[20..28] != std.bytes.of_str("RRF2FOOT").view_of() { return false }; at += 32; continue }
+        if b.len() < 16 { return false }
+        let n: u64 = std.bytes.load_u64_le(b, 8)
+        if n > size - at - 16 { return false }
+        over = std.bytes.load_u64_le(b, 0) == 0
+        at += 16 + n
+    }
+    over
+}
+
+pub fn is_out(path: str) -> bool { path.ends_with("//-") }
+
+/// Standard output as a path. What has to be put aside while it's made goes next to a file usually, so this is in
+/// `dir`. Nobody types a path like it.
+pub fn out_by(dir: str) -> str needs { Mem } fails { Refused } {
+    if Mem.is_terminal(1) == 1 { fail Refused { why: "A recording isn't something to look at, so it won't go to the screen. Add `> FILE` or `| ANOTHER PROGRAM`." } }
+    // Without this, the program would be gone without a word when the one after it stops reading.
+    let _ = Mem.on_signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    more_room(1)
+    "$dir//-"
+}
+
+/// Standard output, to be written from front to back and closed. That can be done once, and then whoever reads it
+/// knows that was all.
+fn open_out() -> std.os.Fd { std.os.from_raw(1) }
+
+/// A file with only the front and the end of what `s` will be, to see whether those are right. It's next to `path`.
+fn Sealed.with_hole(s: Sealed, path: str, size: u64) -> Part needs { std.os.Libc, std.sys.Random, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let d: Draft = Draft.new(path)?
+    let Draft { fd, back, .. } = move d
+    defer std.os.close_quiet(move fd)
+    try {
+        std.os.write_all(fd, s.front)?
+        let _ = fd.lseek((size - s.spare.len()).to_i64(), std.os.SEEK_SET)?
+        std.os.write_all(fd, s.spare)?
+    } catch { std.os.Errno { code } => { Source.close(move back); fail std.os.Errno { code } } }
+    Part.from(move back)?
+}
+
+/// What to call a file when talking about it.
+pub fn named(path: str) -> str { if path == IN { "standard input" } else if is_out(path) { "standard output" } else { path.clone() } }

@@ -1,0 +1,281 @@
+/// Rows as JSON, for programs that know nothing of this format, and back again without losing anything:
+/// every number comes back with the same bits.
+///
+/// A row is an object with a key for every field that isn't null. Numbers are numbers, except for the floats
+/// JSON has no way to write: those are "NaN", "Infinity" and "-Infinity", and a NaN with something in it has
+/// its bits after a colon. Bytes are base64. Lists and vectors are arrays, structs are objects, and a union is an
+/// object with a single key, which says which kind it is. If two fields have the same name, the second one's
+/// key is `name (2)`.
+namespace slab
+
+/// The keys for some fields, and for what's in each of them.
+pub struct Keys { plain: Vec<str>, quoted: Vec<Vec<u8>>, kids: Vec<Keys> }
+
+pub fn Keys.of(fields: Vec<Field>) -> Keys {
+    let k: Keys = Keys { plain: [], quoted: [], kids: [] }
+    for f in fields {
+        let name: str = f.name.clone()
+        let n: u64 = 2
+        while k.plain.contains(name) { name = "${f.name} ($n)"; n += 1 }
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        std.json.push_str(mut b, name)
+        b.push_byte(':')
+        k.quoted.push(b.view_of().to_vec())
+        k.plain.push(move name)
+        k.kids.push(Keys.of(f.kids))
+    }
+    k
+}
+
+/// The least a row takes in this field, even if it has nothing in it.
+fn Field.least(f: Field) -> u64 {
+    match f.kind {
+        .Fixed => { let n: u64 = f.kids[0].least(); if n > MAX_BLOB_BYTES / f.size.to_u64() { MAX_BLOB_BYTES } else { n * f.size.to_u64() } },
+        .Struct => { let n: u64 = 0; for k in f.kids { n = std.num.max(n, k.least()) }; n },
+        _ => std.num.max(f.kind.width(), 1),
+    }
+}
+
+// ---- Writing ----
+
+/// Row `i` as an object.
+pub fn Keys.put(k: Keys, cols: Vec<Column>, i: u64, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let some: bool = false
+    for j in 0..cols.len() {
+        if cols[j].is_null(i) { continue }
+        if some { out.push_byte(',') }
+        some = true
+        out.push_bytes(k.quoted[j])
+        cols[j].put(i, k.kids[j], mut out)
+    }
+    out.push_byte('}')
+}
+
+fn Column.put(c: Column, i: u64, k: Keys, mut out: std.bytes.Bytes) {
+    if c.is_null(i) { out.push_str("null"); return }
+    match c.kind {
+        .F64 | .F32 | .F16 => { put_float(c.kind, c.bits(i), mut out) },
+        .Bool => { out.push_str(if c.bits(i) != 0 { "true" } else { "false" }) },
+        .Text => { let (a, b) = c.span(i); std.json.push_str_bytes(mut out, c.data[a..b]) },
+        .Bytes => { let (a, b) = c.span(i); put_base64(c.data[a..b], mut out) },
+        .List | .Fixed => {
+            let (a, b) = if c.kind is .List { c.span(i) } else { (i * c.size.to_u64(), (i + 1) * c.size.to_u64()) }
+            out.push_byte('[')
+            for j in a..b { if j > a { out.push_byte(',') }; c.kids[0].put(j, k.kids[0], mut out) }
+            out.push_byte(']')
+        },
+        .Struct => { k.put(c.kids, i, mut out) },
+        .Union => {
+            let which: u64 = c.data[i].to_u64()
+            out.push_byte('{')
+            out.push_bytes(k.quoted[which])
+            c.kids[which].put(u32_at(c.ends, i).to_u64(), k.kids[which], mut out)
+            out.push_byte('}')
+        },
+        _ => { if c.kind.is_signed() { out.push_i64(widen(c.kind, c.bits(i)).to_i64()) } else { out.push_u64(c.bits(i)) } },
+    }
+}
+
+/// The NaN that means nothing more than that.
+fn plain_nan(k: Kind) -> u64 { match k { .F64 => 0x7FF8_0000_0000_0000, .F32 => 0x7FC0_0000, _ => 0x7E00 } }
+/// Infinity, which is also the lowest of the bits that aren't a number.
+fn infinity(k: Kind) -> u64 { match k { .F64 => 0x7FF0_0000_0000_0000, .F32 => 0x7F80_0000, _ => 0x7C00 } }
+
+fn put_float(k: Kind, bits: u64, mut out: std.bytes.Bytes) {
+    let sign: u64 = 1 << (k.width() * 8 - 1)
+    let top: u64 = infinity(k)
+    if bits & (sign - 1) < top {
+        // The fewest digits that still give the same number.
+        out.push_str(if k is .F32 { "${std.f32.from_bits(bits.to_u32())}" } else { "${plot_value(k, bits)}" })
+        return
+    }
+    out.push_byte('"')
+    if bits == top { out.push_str("Infinity") } else if bits == top | sign { out.push_str("-Infinity") } else {
+        out.push_str("NaN")
+        if bits != plain_nan(k) { out.push_byte(':'); out.push_hex(bits, k.width() * 2, .Lower) }
+    }
+    out.push_byte('"')
+}
+
+fn put_base64(b: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    let from: u64 = out.len()
+    out.resize(from + std.enc.base64_encoded_len(b.len, .Standard), 0)
+    let _ = std.enc.base64_encode_into(b, .Standard, mut out.slice_mut(from, out.len()))
+    out.push_byte('"')
+}
+
+// ---- Reading ----
+
+/// It's JSON, but not what we'd have written for a row like this.
+priv const ODD: std.json.Bad = std.json.Bad { at: 0, field: .None, expected: "another kind of value", found: .Other }
+
+/// Adds the row in `b` to the columns. If it isn't one, or says something they have no place for, it's false, and then
+/// they're as they were. The first `clocks` can't be missing.
+pub fn Keys.take(k: Keys, b: [u8], clocks: u64, mut cols: Vec<Column>, mut spare: std.bytes.Bytes) -> bool {
+    let n: u64 = cols[0].len()
+    let good: bool = try {
+        let p: std.json.Pull = std.json.Pull.new(b)
+        k.take_all(mut p, mut cols, mut spare)?
+        let whole: bool = p.at_end()
+        for j in 0..clocks { if cols[j].is_null(n) { whole = false } }
+        whole
+    } catch { std.json.Bad { .. } => false }
+    if !good {
+        for j in 0..cols.len() { cols[j].cut(n) }
+        // The ones that can't be missing never are, but this one's may have been.
+        for j in 0..clocks { cols[j].valid.clear() }
+    }
+    good
+}
+
+fn Keys.take_all(k: Keys, mut p: std.json.Pull, mut cols: Vec<Column>, mut spare: std.bytes.Bytes) fails { std.json.Bad } {
+    p.enter_object()?
+    let done: Vec<bool> = Vec.filled(cols.len(), false)
+    // They're normally in order, with only the nulls left out.
+    let next: u64 = 0
+    loop {
+        let .Some(key) = p.next_field_key_bytes(mut spare)? else { break }
+        let j: u64 = next
+        while j < cols.len() && std.bytes.of_str(k.plain[j]) != key { j += 1 }
+        if j == cols.len() { j = 0; while j < next && std.bytes.of_str(k.plain[j]) != key { j += 1 }; if j == next { fail ODD } }
+        if done[j] { fail ODD }
+        done[j] = true
+        next = j + 1
+        cols[j].take(mut p, k.kids[j], mut spare)?
+    }
+    for j in 0..cols.len() { if !done[j] { cols[j].push_null() } }
+}
+
+fn Column.take(mut c: Column, mut p: std.json.Pull, k: Keys, mut spare: std.bytes.Bytes) fails { std.json.Bad } {
+    let kind: std.json.Kind = p.peek_kind()?
+    if kind is .Null { p.read_null()?; c.push_null(); return }
+    match c.kind {
+        .F64 | .F32 | .F16 => { let v: u64 = take_float(c.kind, kind, mut p, mut spare)?; c.push_bits(v) },
+        .Bool => { let v: bool = p.read_bool()?; c.push_bits(if v { 1 } else { 0 }) },
+        .Text => { let v: [u8] = p.read_str_bytes(mut spare)?; c.push_blob(v) },
+        .Bytes => {
+            let s: [u8] = p.read_str_bytes(mut spare)?
+            let v: Vec<u8> = std.enc.base64_decode_vec(s, .Standard) catch { std.Malformed { .. } => { fail ODD } }
+            c.push_blob(v)
+        },
+        .List | .Fixed => {
+            p.enter_array()?
+            let n: u64 = 0
+            while p.next_elem_kind()?.is_some() { c.kids[0].take(mut p, k.kids[0], mut spare)?; n += 1 }
+            if c.kind is .Fixed { if n != c.size.to_u64() { fail ODD } } else { c.ends.push_u32_le(c.kids[0].len().to_u32()) }
+            if c.valid.len() > 0 { c.valid.push(1) }
+        },
+        .Struct => {
+            k.take_all(mut p, mut c.kids, mut spare)?
+            if c.valid.len() > 0 { c.valid.push(1) }
+        },
+        .Union => {
+            p.enter_object()?
+            let .Some(key) = p.next_field_key_bytes(mut spare)? else { fail ODD }
+            let which: u64 = 0
+            while which < c.kids.len() && std.bytes.of_str(k.plain[which]) != key { which += 1 }
+            if which == c.kids.len() { fail ODD }
+            c.ends.push_u32_le(c.kids[which].len().to_u32())
+            c.data.push(which.to_u8())
+            c.kids[which].take(mut p, k.kids[which], mut spare)?
+            if p.next_field_key_bytes(mut spare)?.is_some() { fail ODD }
+            if c.valid.len() > 0 { c.valid.push(1) }
+        },
+        _ => {
+            let w: u64 = c.kind.width() * 8
+            if c.kind.is_signed() {
+                let v: i64 = p.read_i64()?
+                if w < 64 && widen(c.kind, v.to_u64() & ((1 << w) - 1)) != v.to_u64() { fail ODD }
+                c.push_bits(v.to_u64())
+            } else {
+                let v: u64 = p.read_u64()?
+                if w < 64 && v >> w != 0 { fail ODD }
+                c.push_bits(v)
+            }
+        },
+    }
+}
+
+/// The bits of a float.
+fn take_float(k: Kind, found: std.json.Kind, mut p: std.json.Pull, mut spare: std.bytes.Bytes) -> u64 fails { std.json.Bad } {
+    let sign: u64 = 1 << (k.width() * 8 - 1)
+    if found is .Str {
+        let t: [u8] = p.read_str_bytes(mut spare)?
+        let s: str = std.text.from_utf8_slice(t) catch { std.Malformed { .. } => { fail ODD } }
+        match s { "NaN" => { return plain_nan(k) }, "Infinity" => { return infinity(k) }, "-Infinity" => { return infinity(k) | sign }, _ => {} }
+        if s.len() != 4 + k.width() * 2 || !s.starts_with("NaN:") { fail ODD }
+        let bits: u64 = std.num.parse_u64_radix(s[4..s.len()], 16) catch { _ => { fail ODD } }
+        if bits & (sign - 1) <= infinity(k) { fail ODD }
+        return bits
+    }
+    let raw: [u8] = p.read_raw()?
+    if !(found is .Number) { fail ODD }
+    // Reading it as a bigger float first would round it twice.
+    let bits: u64 = if k is .F32 { (std.num.parse_f32_bytes(raw) catch { std.Malformed { .. } => { fail ODD } }).to_bits().to_u64() } else {
+        let v: u64 = (std.num.parse_f64_bytes(raw) catch { std.Malformed { .. } => { fail ODD } }).to_bits()
+        if k is .F16 { half_of(v) ?? infinity(k) } else { v }
+    }
+    if bits & (sign - 1) >= infinity(k) { fail ODD }
+    bits
+}
+
+/// A number as a 16-bit float, if it is one exactly.
+fn half_of(bits: u64) -> Option<u64> {
+    let sign: u64 = (bits >> 63) << 15
+    let e: u64 = (bits >> 52) & 0x7FF
+    let m: u64 = bits & 0xF_FFFF_FFFF_FFFF
+    let h: u64 = 0
+    if e >= 1009 && e <= 1038 { h = (e - 1008) << 10 | m >> 42 }
+    else if e >= 999 && e < 1009 { h = (m | 1 << 52) >> (1051 - e) }
+    if plot_value(.F16, h | sign).to_bits() == bits { .Some(h | sign) } else { .None }
+}
+
+// ---- What the rows look like ----
+
+/// A JSON Schema for rows with these fields. Each is given just one type, because some programs that show MCAP
+/// files stop at anything else.
+pub fn Keys.schema(k: Keys, title: str, about: str, fields: Vec<Field>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"title\":")
+    std.json.push_str(mut b, title)
+    b.push_str(",\"description\":")
+    std.json.push_str(mut b, about)
+    b.push_byte(',')
+    k.properties(fields, mut b)
+    b.push_byte('}')
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn Keys.properties(k: Keys, fields: Vec<Field>, mut b: std.bytes.Bytes) {
+    b.push_str("\"type\":\"object\",\"properties\":{")
+    for i in 0..fields.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_bytes(k.quoted[i])
+        fields[i].looks(k.kids[i], false, mut b)
+    }
+    b.push_byte('}')
+}
+
+fn Field.looks(f: Field, k: Keys, listed: bool, mut b: std.bytes.Bytes) {
+    b.push_byte('{')
+    match f.kind {
+        .F64 | .F32 | .F16 => { b.push_str("\"type\":\"number\"") },
+        .Bool => { b.push_str("\"type\":\"boolean\"") },
+        .Text => { b.push_str("\"type\":\"string\"") },
+        .Bytes => { b.push_str("\"type\":\"string\""); if !listed { b.push_str(",\"contentEncoding\":\"base64\"") } },
+        .List | .Fixed => {
+            b.push_str("\"type\":\"array\",\"items\":")
+            f.kids[0].looks(k.kids[0], true, mut b)
+            if f.kind is .Fixed { b.push_str(",\"minItems\":${f.size},\"maxItems\":${f.size}") }
+        },
+        .Struct => { k.properties(f.kids, mut b) },
+        .Union => { k.properties(f.kids, mut b); b.push_str(",\"minProperties\":1,\"maxProperties\":1") },
+        _ => { b.push_str(if f.kind.is_signed() { "\"type\":\"integer\"" } else { "\"type\":\"integer\",\"minimum\":0" }) },
+    }
+    // In a list, the usual way of saying that something is base64 also makes some programs stop.
+    let said: str = if f.kind is .Bytes && listed { "base64" } else { f.unit.clone() }
+    if !said.is_empty() { b.push_str(",\"description\":"); std.json.push_str(mut b, said) }
+    b.push_byte('}')
+}

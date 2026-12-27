@@ -1,0 +1,8 @@
+/// Slab, a recording format for robots. See README.md. The program is in `tool/`.
+Package {
+    name: "slab"
+    version: "0.0.1"
+    src: "src"
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    ffi: .Some { value: Ffi { symbols: ["madvise", "memset", "posix_fadvise", "mallopt", "dup2", "isatty", "signal", "fcntl", "renameat2"] } }
+}

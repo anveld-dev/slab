@@ -1,0 +1,63 @@
+/// Rows of imports that share a moment, for anyone who shows a value instead of checking it.
+///
+/// The last thing that was recorded about a moment is what it was. Rows of an import don't take each other back, and which
+/// of two imports comes last only says in which order someone combined them. So all of them are shown, in an order that
+/// goes by what they say. `rules_crowd.blood` is what a check makes of them.
+namespace slab
+
+/// What to say next to several values.
+pub const SHARED: str = "Several imported rows are from the same moment, and nothing says which of them counts."
+/// More values than this aren't listed one by one.
+const MOST_NAMED: u64 = 4
+
+/// What these rows of one moment say, lowest first, if that isn't just one value.
+pub fn Together.several(t: Together, all: Vec<str>, unit: str) -> Option<str> {
+    if t is .Last || all.len() < 2 { return .None }
+    let some: Vec<str> = []
+    for x in all { if !some.contains(x) { some.push(x.clone()) } }
+    let of: str = if unit == "" { "" } else { " $unit" }
+    if some.len() == 1 { return if t is .Counts | .Unlike { .Some("${some[0]}$of in each of ${all.len()} imports") } else { .None } }
+    if some.len() > MOST_NAMED { return .Some("${some.len()} values from ${some[0]}$of to ${some[some.len() - 1]}$of") }
+    .Some(std.text.join(["$x$of" for x in some], " or "))
+}
+
+/// Which of two values comes first. Any order will do, as long as it doesn't depend on where they are.
+fn Column.order(c: Column, i: u64, j: u64) -> std.Ordering {
+    if c.is_null(i) || c.is_null(j) { return (if c.is_null(i) { 0u64 } else { 1 }).cmp(if c.is_null(j) { 0u64 } else { 1 }) }
+    if c.kind.is_blob() { return std.text.from_utf8_lossy(c.blob(i)).cmp(std.text.from_utf8_lossy(c.blob(j))) }
+    if c.kind.width() == 0 {
+        if c.kind is .Struct { for k in c.kids { let o: std.Ordering = k.order(i, j); if !(o is .Equal) { return o } }; return .Equal }
+        if !(c.kind is .List) { return .Equal }
+        let ((a, b), (p, q)) = (c.range_at(i), c.range_at(j))
+        for k in 0..std.num.min(b - a, q - p) { let o: std.Ordering = c.kids[0].order(a + k, p + k); if !(o is .Equal) { return o } }
+        return (b - a).cmp(q - p)
+    }
+    let (x, y): (u64, u64) = (c.bits(i), c.bits(j))
+    if c.kind.is_signed() { return widen(c.kind, x).to_i64().cmp(widen(c.kind, y).to_i64()) }
+    let (u, v): (f64, f64) = (plot_value(c.kind, x), plot_value(c.kind, y))
+    if u < v { .Less } else if u > v { .Greater } else { x.cmp(y) }
+}
+
+/// Puts rows that share a moment in order. Those of different moments stay as they are. The last column has the values.
+fn Rows.settled(move r: Rows) -> Rows {
+    if r.still || r.n < 2 { return move r }
+    let order: Vec<u64> = [i for i in 0..r.n]
+    let (from, moved): (u64, bool) = (0, false)
+    let c: view Column = r.cols[r.cols.len() - 1]
+    for i in 1..=r.n {
+        if i < r.n && r.time(i) == r.time(from) { continue }
+        if i - from > 1 {
+            let some: Vec<u64> = order.slice(from, i)
+            some.sort_by { a, b => let o: std.Ordering = c.order(a, b); if o is .Equal { a.cmp(b) } else { o } }
+            for k in 0..some.len() { moved = moved || some[k] != from + k; order[from + k] = some[k] }
+        }
+        from = i
+    }
+    if !moved { return move r }
+    let cols: Vec<Column> = [x.like() for x in r.cols]
+    for i in order { for k in 0..cols.len() { cols[k].append(r.cols[k], i, i + 1) } }
+    Rows { n: r.n, cols: move cols, still: false, blur: r.blur.clone() }
+}
+
+/// Whether any of the rows of a signal were imported.
+fn is_brought_in(parts: Vec<Part>, all: Vec<Place>) -> bool { all.any({ p => parts[p.part].o.schemas[parts[p.part].o.blocks[p.block].channel.to_u64()].rests_on_import() }) }

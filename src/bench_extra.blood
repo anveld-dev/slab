@@ -1,0 +1,56 @@
+/// Commands for getting messages in, and recordings out to other formats.
+namespace slab.bench.extra
+
+pub fn knows(a: Vec<str>) -> bool { a.len() >= 3 && (a[0] == "mcap-import" || a[0] == "mcap-export" || a[0] == "export" || a[0] == "parquet") }
+
+pub fn command(a: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.Overflow, slab.Damaged, slab.Unsupported, slab.Refused } {
+    if a[0] == "mcap-import" {
+        let t: u64 = std.perf.now_ns()
+        slab.give_back_early()
+        // If the power goes now, the MCAP is still there to import again.
+        let (r, size) = slab.mcap.import_file(a[1], a[2], std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0))?
+        let ns: u64 = std.perf.now_ns() - t
+        std.sys.Stdio.eprintln("${r.messages} messages, ${r.fixes} fixed with ${r.fix_bytes} bytes, ${r.kept} kept whole, $size bytes, ${ns / 1000000} ms\n${r.lines}")
+        if r.rows > 0 { std.sys.Stdio.eprintln("${r.rows} rows of things that aren't messages.") }
+        if r.bad > 0 { std.sys.Stdio.eprintln("${r.bad} damaged pieces were left out.") }
+        if r.doubtful { std.sys.Stdio.eprintln("The file doesn't match its own check value, so something in it is wrong.") }
+        if !r.ended { std.sys.Stdio.eprintln("The file was probably cut short, and the last ${r.cut} bytes couldn't be used. Everything before them is here.") }
+        return true
+    }
+    if a[0] == "export" {
+        slab.give_back_early()
+        let parts: Vec<slab.Part> = []
+        defer slab.close_all(move parts)
+        for i in 1..a.len() - 1 { parts.push(slab.Part.load(a[i])?) }
+        let e: slab.rrd.Exported = slab.rrd.export(parts, a[a.len() - 1])?
+        std.sys.Stdio.eprintln("${e.chunks} chunks, ${e.rows} rows, ${e.left_out} chunks left out, ${e.size} bytes")
+        return true
+    }
+    if a[0] == "parquet" {
+        slab.give_back_early()
+        let parts: Vec<slab.Part> = []
+        defer slab.close_all(move parts)
+        for i in 1..a.len() - 1 { parts.push(slab.Part.load(a[i])?) }
+        let r: slab.parquet.Saved = slab.parquet.save(parts, a[a.len() - 1])?
+        std.sys.Stdio.eprintln("${r.files} files, ${r.bytes} bytes")
+        if r.layouts > 0 { std.sys.Stdio.eprintln("${r.layouts} channels are Rerun's screen layouts, so they were left out.") }
+        if r.definitions > 0 { std.sys.Stdio.eprintln("Message definitions were left out: the fields are columns now.") }
+        if r.unknown > 0 { std.sys.Stdio.eprintln("${r.unknown} channels are of a kind this version doesn't know, so they were left out.") }
+        return true
+    }
+    if a[0] == "mcap-export" {
+        slab.give_back_early()
+        let parts: Vec<slab.Part> = []
+        defer slab.close_all(move parts)
+        for i in 1..a.len() - 1 { parts.push(slab.Part.load(a[i])?) }
+        let r: slab.mcap.Saved = slab.mcap.save(parts, a[a.len() - 1])?
+        std.sys.Stdio.eprintln("${r.messages} messages, ${r.bytes} bytes")
+        if r.told > 0 { std.sys.Stdio.eprintln("${r.rows} rows of ${r.told} channels that never were messages are in there as JSON. mcap-import turns them back.") }
+        if r.repeats > 0 { std.sys.Stdio.eprintln("${r.repeats} messages or rows were in more than one of the files, and went in once.") }
+        if r.unused > 0 { std.sys.Stdio.eprintln("${r.unused} message definitions that nothing uses were left out.") }
+        if r.mixed > 1 { std.sys.Stdio.eprintln("The messages are from ${r.mixed} recordings, and the MCAP doesn't say which are whose.") }
+        for i in 0..parts.len() { if !parts[i].o.clean { std.sys.Stdio.eprintln("${a[i + 1]} was never finished, so this is what there is of it.") } }
+        return true
+    }
+    false
+}

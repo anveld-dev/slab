@@ -1,0 +1,337 @@
+/// The live store: rows arrive, become chunks, reach the disk, and leave memory once saved.
+///
+/// A row is in exactly one place at any moment: a builder, a held chunk, or the file. Rows at the
+/// same moment on one channel always come back in the order they arrived, wherever they are.
+namespace slab.store
+
+/// A sealed chunk still in memory. `block` is where it went in the file, once written.
+struct Held { id: u64, rows: slab.Rows, born: u64, block: Option<slab.Block> }
+
+/// Smallest and largest values over the whole recording, in at most `STEPS` steps however long it
+/// runs. When it fills up, every two steps become one.
+struct Pyramid { shift: i64, first: i64, last: i64, fields: Vec<Vec<slab.Bin>> }
+
+struct Lane {
+    fields: Vec<slab.Field>
+    still: bool
+    open: slab.Rows
+    open_born: u64
+    /// Rows older than something already sealed. They get chunks of their own.
+    late: slab.Rows
+    late_born: u64
+    sealed_to: i64
+    held: Vec<Held>
+    /// Chunks only in the file, in the order they were written. About 64 bytes each.
+    gone: Vec<slab.Block>
+    all: Pyramid
+}
+
+const STEPS: u64 = 2048
+const FULL_ROWS: u64 = 4096
+const FULL_BYTES: u64 = 4_000_000
+
+pub struct Store {
+    lanes: Vec<Lane>
+    next_id: u64
+    /// Bytes of rows in memory: builders as well as sealed chunks.
+    pub bytes: u64
+    /// `push` turns rows away above this.
+    pub limit: u64
+    /// Every byte of the file before this has been synced.
+    pub saved: u64
+    pub saved_rows: u64
+    pub rows: u64
+    pub late_rows: u64
+    pub done: bool
+    /// The disk failed with this error. Nothing more is taken.
+    pub broken: Option<i32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Taken {
+    Yes
+    /// Too much is waiting for the disk. Try again shortly.
+    Full
+    /// The disk failed, so taking more would only lose it.
+    Stopped
+}
+
+pub fn Store.new(channels: Vec<slab.Schema>, limit: u64) -> Store {
+    let lanes: Vec<Lane> = []
+    for k in channels {
+        let bins: Vec<Vec<slab.Bin>> = []
+        let every: Vec<u64> = []
+        for i in 0..k.fields.len() { bins.push([]); every.push(i) }
+        let none: slab.Rows = slab.Rows.blank(k.fields, every, k.clocks == 0)
+        lanes.push(Lane { fields: k.fields.clone(), still: k.clocks == 0, open: none.clone(), open_born: 0, late: move none, late_born: 0, sealed_to: std.i64.MIN, held: [], gone: [], all: Pyramid { shift: 0, first: 0, last: -1, fields: move bins } })
+    }
+    Store { lanes: move lanes, next_id: 0, bytes: 0, limit, saved: 0, saved_rows: 0, rows: 0, late_rows: 0, done: false, broken: .None }
+}
+
+/// Takes rows in the order they arrived. Their times can be in any order.
+pub fn Store.push(mut s: Store, channel: u64, r: slab.Rows, now: u64) -> Taken {
+    if s.broken.is_some() { return .Stopped }
+    if r.n == 0 { return .Yes }
+    let size: u64 = r.bytes()
+    // One batch bigger than the limit is still taken if nothing else is waiting.
+    if s.bytes > 0 && s.bytes + size > s.limit {
+        // Rows already safe on disk make way. The rest only once they are.
+        s.evict(if size < s.limit { s.limit - size } else { 0 })
+        if s.bytes > 0 && s.bytes + size > s.limit { return .Full }
+    }
+    let (late, grew) = s.lanes[channel].take(r, now)
+    s.late_rows += late
+    s.bytes += grew
+    s.rows += r.n
+    .Yes
+}
+
+/// Files rows under open or late. Returns how many were late, and how many bytes were added.
+fn Lane.take(mut l: Lane, r: slab.Rows, now: u64) -> (u64, u64) {
+    let had: u64 = l.open.bytes() + l.late.bytes()
+    let late: u64 = 0
+    let i: u64 = 0
+    while i < r.n {
+        let a: u64 = i
+        let is_late: bool = r.time(i) < l.sealed_to
+        while i < r.n && (r.time(i) < l.sealed_to) == is_late { i += 1 }
+        if is_late {
+            if l.late.n == 0 { l.late_born = now }
+            l.late.append(r, a, i)
+            late += i - a
+        } else {
+            if l.open.n == 0 { l.open_born = now }
+            l.open.append(r, a, i)
+        }
+    }
+    if !l.still { l.all.add(r) }
+    (late, l.open.bytes() + l.late.bytes() - had)
+}
+
+@overflow(wrap) fn span(first: i64, last: i64) -> u64 { last.to_u64() - first.to_u64() }
+
+fn Pyramid.add(mut p: Pyramid, r: slab.Rows) {
+    let lo: i64 = r.time(0)
+    let hi: i64 = lo
+    for i in 1..r.n { lo = std.num.min(lo, r.time(i)); hi = std.num.max(hi, r.time(i)) }
+    p.fit(r, lo, hi)
+    for k in 1..r.cols.len() {
+        if r.cols[k].plots().width() == 0 { continue }
+        for i in 0..r.n {
+            let b: slab.Bin = slab.Bin.empty()
+            slab.numbers(r.cols[k], i, i + 1, mut b)
+            if b.lo <= b.hi { p.fields[k][span(p.first, r.time(i) >> p.shift)].take(b.lo, b.hi) }
+        }
+    }
+}
+
+/// Makes room for times `lo..=hi`, merging steps if it has to.
+fn Pyramid.fit(mut p: Pyramid, r: slab.Rows, lo: i64, hi: i64) {
+    let first: i64 = lo >> p.shift
+    let last: i64 = hi >> p.shift
+    let empty: bool = p.last < p.first
+    if !empty { first = std.num.min(first, p.first); last = std.num.max(last, p.last) }
+    if !empty && first == p.first && last == p.last { return }
+    let up: i64 = 0
+    while span(first >> up, last >> up) >= STEPS { up += 1 }
+    first = first >> up
+    last = last >> up
+    let size: u64 = span(first, last) + 1
+    for k in 1..r.cols.len() {
+        if r.cols[k].plots().width() == 0 { continue }
+        if up == 0 && (empty || first == p.first) {
+            while p.fields[k].len() < size { p.fields[k].push(slab.Bin.empty()) }
+            continue
+        }
+        let out: Vec<slab.Bin> = Vec.filled(size, slab.Bin.empty())
+        for i in 0..p.fields[k].len() {
+            let b: slab.Bin = p.fields[k][i]
+            out[span(first, (p.first + i.to_i64()) >> up)].take(b.lo, b.hi)
+        }
+        p.fields[k] = move out
+    }
+    p.shift += up
+    p.first = first
+    p.last = last
+}
+
+pub struct Sealed { pub id: u64, pub columns: Vec<slab.Column> }
+
+/// Seals a channel's builder when it is full or old enough. The rows stay visible in memory; the
+/// copy returned is for encoding without holding the lock.
+pub fn Store.seal(mut s: Store, channel: u64, which_late: bool, now: u64, max_age: u64, force: bool) -> Option<Sealed> {
+    let id: u64 = s.next_id
+    let .Some(columns) = s.lanes[channel].seal(id, which_late, now, max_age, force) else { return .None }
+    s.next_id += 1
+    .Some(Sealed { id, columns })
+}
+
+fn Lane.seal(mut l: Lane, id: u64, which_late: bool, now: u64, max_age: u64, force: bool) -> Option<Vec<slab.Column>> {
+    let n: u64 = if which_late { l.late.n } else { l.open.n }
+    if n == 0 { return .None }
+    let born: u64 = if which_late { l.late_born } else { l.open_born }
+    let size: u64 = if which_late { l.late.bytes() } else { l.open.bytes() }
+    if !(force || n >= FULL_ROWS || size >= FULL_BYTES || now >= born + max_age) { return .None }
+    let fresh: slab.Rows = l.open.like()
+    let rows: slab.Rows = if which_late { std.mem.replace(mut l.late, move fresh) } else { std.mem.replace(mut l.open, move fresh) }
+    rows.sort()
+    l.sealed_to = std.num.max(l.sealed_to, rows.time(n - 1))
+    // Buffers that grew row by row have up to twice the space they need. Keep the copy, which
+    // doesn't, and give away the original.
+    l.held.push(Held { id, rows: rows.clone(), born, block: .None })
+    .Some(rows.cols)
+}
+
+/// The chunk is in the file, though perhaps not on the disk yet.
+pub fn Store.wrote(mut s: Store, channel: u64, id: u64, b: slab.Block) {
+    for h in mut s.lanes[channel].held { if h.id == id { h.block = .Some(b) } }
+}
+
+/// Everything before `to` has been synced. Returns the age of the oldest row that just became safe.
+pub fn Store.synced(mut s: Store, to: u64, now: u64) -> u64 {
+    let worst: u64 = 0
+    for l in s.lanes {
+        for h in l.held {
+            if h.block is .Some(b) {
+                if b.end() <= to && b.end() > s.saved {
+                    worst = std.num.max(worst, now - h.born)
+                    s.saved_rows += h.rows.n
+                }
+            }
+        }
+    }
+    s.saved = to
+    worst
+}
+
+/// Drops saved chunks, oldest first in each channel, until under `budget` bytes. Never drops
+/// anything unsaved. Chunks leave in order, so `gone` stays in the order they were written.
+pub fn Store.evict(mut s: Store, budget: u64) {
+    let moved: bool = true
+    while s.bytes > budget && moved {
+        moved = false
+        for c in 0..s.lanes.len() {
+            if s.bytes <= budget { break }
+            if s.lanes[c].held.len() == 0 { continue }
+            let .Some(b) = s.lanes[c].held[0].block else { continue }
+            if b.end() > s.saved { continue }
+            let h: Held = s.lanes[c].held.remove(0) catch { std.NotFound { .. } => { continue } }
+            s.bytes -= h.rows.bytes()
+            s.lanes[c].gone.push(b)
+            moved = true
+        }
+    }
+}
+
+pub fn Store.fail_with(mut s: Store, code: i32) { s.broken = .Some(code) }
+
+/// One part of an answer, in arrival order.
+pub enum Piece { Memory(slab.Rows), Disk(slab.Block) }
+
+/// The part of a query that needs the lock: copies what is in memory, and lists the blocks to read
+/// from the file. See `slab.query` for what the arguments mean. A channel with no clock gives all
+/// its rows, whatever the times asked for.
+pub fn Store.look(s: Store, channel: u64, clock: u64, fields: [u64], from: i64, to: i64) -> Vec<Piece> {
+    let want: Vec<u64> = slab.asked(clock, fields)
+    let l: view Lane = s.lanes[channel]
+    let out: Vec<Piece> = []
+    if l.still {
+        for b in l.gone { out.push(.Disk(b)) }
+        for h in l.held { copy_all(h.rows, fields, mut out) }
+        copy_all(l.open, fields, mut out)
+        return out
+    }
+    // Without a range for the other clocks in memory, those queries have to look in every block.
+    for b in l.gone { if clock > 0 || (b.last_time >= from && slab.before(b.first_time, to)) { out.push(.Disk(b)) } }
+    for h in l.held { if clock > 0 || (h.rows.time(h.rows.n - 1) >= from && slab.before(h.rows.time(0), to)) { copy_hits(h.rows, clock, clock == 0, want, from, to, mut out) } }
+    // These two never hold the same moment, so which comes first doesn't matter.
+    copy_hits(l.open, clock, false, want, from, to, mut out)
+    copy_hits(l.late, clock, false, want, from, to, mut out)
+    out
+}
+
+fn copy_all(src: slab.Rows, want: [u64], mut out: Vec<Piece>) {
+    if src.n == 0 { return }
+    let r: slab.Rows = src.pick(want)
+    for j in 0..want.len { r.cols[j].append(src.cols[want[j]], 0, src.n) }
+    r.n = src.n
+    out.push(.Memory(move r))
+}
+
+fn copy_hits(src: slab.Rows, clock: u64, sorted: bool, want: [u64], from: i64, to: i64, mut out: Vec<Piece>) {
+    if src.n == 0 { return }
+    let runs: Vec<(u64, u64)> = slab.hits(src.cols[clock], sorted, from, to)
+    if runs.len() == 0 { return }
+    let r: slab.Rows = src.pick(slab.picked(clock, want))
+    for q in runs {
+        r.cols[0].append(src.cols[clock], q.0, q.1)
+        for j in 0..want.len { r.cols[j + 1].append(src.cols[want[j]], q.0, q.1) }
+        r.n += q.1 - q.0
+    }
+    out.push(.Memory(move r))
+}
+
+/// The part of a query that runs without the lock: reads the listed blocks and puts everything in
+/// order. Returns the rows and how many bytes it read.
+pub fn finish(p: slab.Part, s: slab.Schema, clock: u64, fields: [u64], from: i64, to: i64, move pieces: Vec<Piece>, mut kit: slab.Kit) -> (slab.Rows, u64) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+    let still: bool = s.clocks == 0
+    let want: Vec<u64> = if still { fields.to_vec() } else { slab.asked(clock, fields) }
+    let out: slab.Rows = slab.Rows.blank(s.fields, if still { fields.to_vec() } else { slab.picked(clock, want) }, still)
+    let before: u64 = kit.read
+    // Camera frames run to tens of megabytes, so make room for them once, and let go of each piece
+    // as soon as it's copied.
+    for k in 0..out.cols.len() {
+        let size: u64 = 0
+        for x in pieces { if x is .Memory(r) { size += r.cols[k].data.len() } }
+        out.cols[k].data = Vec.with_capacity<u8>(size)
+    }
+    pieces.reverse()
+    loop {
+        let .Ok(x) = try pieces.pop() else { break }
+        match x {
+            .Memory(r) => { out.append(r, 0, r.n) },
+            .Disk(b) => {
+                // Read the start of the block, then only what the answer needs of the rest.
+                let g: slab.Page = p.page(b, false, mut kit)?
+                if clock >= s.fields.len() { fail slab.Damaged { at: b.at } }
+                let runs: Vec<(u64, u64)> = []
+                if !still {
+                    let t: slab.Loaded = p.pull(mut g, [clock], [], false, mut kit)?
+                    runs = kit.times_in(g, t, clock, from, to)
+                    for q in runs { out.cols[0].append(t.rows_of(kit, t.tops[0], q.0, q.1), 0, q.1 - q.0); out.n += q.1 - q.0 }
+                    kit.free(t)
+                    if runs.len() == 0 { kit.shut_page(g); continue }
+                } else { runs.push((0, b.rows.to_u64())); out.n += b.rows.to_u64() }
+                let l: slab.Loaded = p.pull(mut g, want, runs, false, mut kit)?
+                let skip: u64 = if still { 0 } else { 1 }
+                for j in 0..want.len() { for q in runs { out.cols[j + skip].append(l.rows_of(kit, l.tops[j], q.0, q.1), 0, q.1 - q.0) } }
+                kit.free(l)
+                kit.shut_page(g)
+            },
+        }
+    }
+    if !still { out.settle(clock) }
+    (move out, kit.read - before)
+}
+
+/// Smallest and largest value per step, without touching the disk. Nothing when the view is too
+/// zoomed in for the summary kept in memory: read the rows with `look` and use `put_all` instead.
+pub fn Store.overview(s: Store, channel: u64, column: u64, from: i64, to: i64, most: u64) -> Option<slab.Overview> {
+    let v: slab.Overview = slab.Overview.blank(from, to, most)
+    let p: view Pyramid = s.lanes[channel].all
+    if v.bins.len() == 0 || p.last < p.first { return .Some(v) }
+    if v.shift < p.shift { return .None }
+    for i in 0..p.fields[column].len() {
+        let b: slab.Bin = p.fields[column][i]
+        if b.lo <= b.hi { v.put((p.first + i.to_i64()) << p.shift, b.lo, b.hi) }
+    }
+    .Some(v)
+}
+
+/// The same answer as `slab.overview`, however far in it is zoomed: `rows` holds the clock and
+/// the column, for the times `Overview.range` gives.
+pub fn from_rows(from: i64, to: i64, most: u64, rows: slab.Rows) -> slab.Overview {
+    let v: slab.Overview = slab.Overview.blank(from, to, most)
+    v.put_all(rows.cols[0], rows.cols[1])
+    v
+}

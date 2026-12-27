@@ -1,0 +1,631 @@
+/// Many fields side by side, lined up by time.
+///
+/// The rules are Rerun's. A field shows the last value given at each moment, going by row ID.
+/// Values with no clock show on every row but don't add any. A clear at a moment gets a row too,
+/// and leaves its fields empty there.
+namespace slab
+
+/// Which moments get a row.
+pub enum Keep {
+    All
+    /// Only moments when this field was given a value. A value with no clock was given at none, but
+    /// it shows through clears, so those moments count.
+    Given(u64)
+    /// Only moments when this field shows a value, carried forward or not.
+    Shown(u64)
+}
+
+/// What to put in a table.
+pub struct Ask {
+    pub app: str
+    pub recording: str
+    /// Whether to look in saved screen layouts instead of recordings.
+    pub is_layout: bool
+    pub clock: str
+    /// Paths and fields, in the order wanted.
+    pub fields: Vec<(str, str)>
+    /// More clocks to show: for each row, the latest time on them of anything that row shows.
+    pub others: Vec<str>
+    /// Rows for `from <= clock < to`, or to the very end if `to` is as high as it goes, unless `at` lists the exact moments wanted.
+    pub from: i64
+    pub to: i64
+    pub at: Option<Vec<i64>>
+    /// Fill gaps with the last value given.
+    pub fill: bool
+    pub keep: Keep
+    /// Whether clears on paths above count, when they say they reach down.
+    pub from_above: bool
+}
+
+/// One field of a table. Each value is stored once, however many rows it shows on.
+pub struct Shown {
+    pub values: Column
+    /// For each row, where its value is in `values`, or `EMPTY`.
+    pub rows: Vec<u32>
+    /// The field has values of another kind too, such as text where there used to be numbers. They
+    /// were left out: only the first kind is here.
+    pub mixed: bool
+}
+
+pub const EMPTY: u32 = 0xFFFF_FFFF
+
+pub struct Table {
+    pub times: Vec<i64>
+    pub others: Vec<Column>
+    pub fields: Vec<Shown>
+}
+
+/// The field with one value per row, repeats and all.
+pub fn Shown.spread(s: Shown) -> Column {
+    let out: Column = s.values.like()
+    let i: u64 = 0
+    while i < s.rows.len() {
+        let a: u32 = s.rows[i]
+        if a == EMPTY { out.push_null(); i += 1; continue }
+        let n: u32 = 1
+        while i + n.to_u64() < s.rows.len() && s.rows[i + n.to_u64()] == a + n { n += 1 }
+        out.append(s.values, a.to_u64(), (a + n).to_u64())
+        i += n.to_u64()
+    }
+    out
+}
+
+fn Desks.new(parts: Vec<Part>, a: Ask, move kit: Kit) -> Desks {
+    let d: Desks = Desks { kit: move kit, clock: a.clock.clone(), others: a.others.clone(), known: [], all: [] }
+    for i in 0..parts.len() { d.known.push(Vec.filled(parts[i].o.blocks.len(), 0u32)) }
+    d
+}
+
+/// What's needed of a block to know which of its rows go where. Read once, however many fields
+/// the block has.
+struct Desk { part: u64, block: u64, page: Page, times: Column, his: Column, los: Column, others: Vec<Column> }
+
+/// Every row is gone over, so times and IDs get written out.
+fn Desk.new(part: u64, block: u64, move page: Page, move times: Column, move his: Column, move los: Column, move others: Vec<Column>) -> Desk {
+    times.materialize(); his.materialize(); los.materialize()
+    Desk { part, block, page: move page, times: move times, his: move his, los: move los, others: move others }
+}
+
+struct Desks { kit: Kit, clock: str, others: Vec<str>, known: Vec<Vec<u32>>, all: Vec<Desk> }
+
+fn Desks.find(mut d: Desks, parts: Vec<Part>, x: Place) -> u32 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let had: u32 = d.known[x.part][x.block]
+    if had > 0 { return had - 1 }
+    let p: view Part = parts[x.part]
+    let k: Block = p.o.blocks[x.block]
+    let s: view Schema = p.o.schemas[k.channel.to_u64()]
+    let c: u64 = s.clocks.to_u64()
+    let rows: u64 = k.rows.to_u64()
+    let g: Page = d.kit.open(parts, x.part, x.block)?
+    let want: Vec<u64> = []
+    if !x.still { want.push(x.clock) }
+    if s.ids { want.push(c); want.push(c + 1) }
+    let first_id: u64 = if x.still { 0 } else { 1 }
+    let from: Vec<u64> = []
+    for n in d.others { from.push(0); for i in 0..c { if s.fields[i].name == n { want.push(i); from[from.len() - 1] = want.len() } } }
+    let l: Loaded = p.pull(mut g, want, [], false, mut d.kit)?
+    let times: Column = if x.still { Column.new(.I64) } else { l.rows_of(d.kit, l.tops[0], 0, rows) }
+    let (his, los) = if s.ids { (l.rows_of(d.kit, l.tops[first_id], 0, rows), l.rows_of(d.kit, l.tops[first_id + 1], 0, rows)) } else { (Column.new(.U64), Column.new(.U64)) }
+    let others: Vec<Column> = []
+    for f in from { others.push(if f == 0 { Column.new(.I64) } else { l.rows_of(d.kit, l.tops[f - 1], 0, rows) }) }
+    d.kit.free(l)
+    d.all.push(Desk.new(x.part, x.block, move g, move times, move his, move los, move others))
+    d.known[x.part][x.block] = d.all.len().to_u32()
+    d.all.len().to_u32() - 1
+}
+
+/// A row that has something to say about a field: a value for it, or a clear.
+@derive(Copy)
+struct Fact { rank: Rank, desk: u32, clear: bool }
+
+fn Desk.fact(d: Desk, desk: u32, i: u64, clear: bool) -> Fact {
+    let ids: bool = d.his.data.len() > 0
+    Fact { rank: Rank { t: if d.times.data.len() > 0 { u64_at(d.times.data, i).to_i64() } else { 0 }, hi: if ids { u64_at(d.his.data, i) } else { 0 }, lo: if ids { u64_at(d.los.data, i) } else { 0 }, place: (d.part << 32) + d.block, row: i }, desk, clear }
+}
+
+/// All there is to know about a field, or several with exactly the same rows.
+struct Track {
+    path: str
+    /// The blocks it came from, if other fields could share this: all of those that reach `since`, the
+    /// time of the earliest row it uses.
+    from: Vec<(u64, u64)>
+    since: i64
+    /// The winner at each moment, in order.
+    facts: Vec<Fact>
+    /// A value with no clock, which beats the rest.
+    still: Option<Fact>
+    mixed: bool
+}
+
+/// Adds every fact in `lo..=hi`. With `clears`, 1 means any clear and 2 only those that reach down.
+fn Desks.gather(mut d: Desks, parts: Vec<Part>, all: Vec<Place>, lo: i64, hi: i64, clears: u8, mut out: Vec<Fact>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    for x in all {
+        if x.still || x.hi < lo || x.lo > hi { continue }
+        let at: u32 = d.find(parts, x)?
+        let p: view Part = parts[x.part]
+        let real: Vec<u8> = []
+        if clears == 2 {
+            if d.all[at.to_u64()].page.file.len == 0 { d.all[at.to_u64()].page = d.kit.open(parts, x.part, x.block)? }
+            let l: Loaded = p.pull(mut d.all[at.to_u64()].page, [x.column], [], false, mut d.kit)?
+            let v: Column = l.rows_of(d.kit, l.tops[0], 0, d.all[at.to_u64()].page.k.rows.to_u64())
+            d.kit.free(l)
+            for i in 0..v.len() { real.push(if says_yes(v, i) { 1 } else { 0 }) }
+        } else if d.kit.gaps(d.all[at.to_u64()].page, x.column) {
+            if d.all[at.to_u64()].page.file.len == 0 { d.all[at.to_u64()].page = d.kit.open(parts, x.part, x.block)? }
+            real = p.reals(mut d.all[at.to_u64()].page, x.column, mut d.kit)?
+        }
+        let k: view Desk = d.all[at.to_u64()]
+        for i in 0..k.times.len() {
+            let t: i64 = u64_at(k.times.data, i).to_i64()
+            if t < lo || t > hi || (real.len() > 0 && real[i] == 0) { continue }
+            out.push(k.fact(at, i, clears > 0))
+        }
+    }
+}
+
+/// Puts facts in order and keeps the last word at each moment. A clear beats a value in its own row.
+fn settle_facts(mut all: Vec<Fact>) {
+    let sorted: bool = true
+    for i in 1u64..std.num.max(1u64, all.len()) { if all[i - 1].rank.after(all[i].rank) || all[i - 1].rank.t == all[i].rank.t { sorted = false; break } }
+    if sorted { return }
+    all.sort_by { a, b => if a.rank.after(b.rank) { .Greater } else if b.rank.after(a.rank) { .Less } else { a.clear.cmp(b.clear) } }
+    let n: u64 = 0
+    for i in 0..all.len() {
+        if n > 0 && all[n - 1].rank.t == all[i].rank.t { all[n - 1] = all[i] } else { all[n] = all[i]; n += 1 }
+    }
+    all.truncate(n)
+}
+
+fn Desks.track(mut d: Desks, parts: Vec<Part>, n: Name, lo: i64, hi: i64, a: Ask) -> Track needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: Track = Track { path: n.path.clone(), from: [], since: lo, facts: [], still: .None, mixed: false }
+    let any: bool = false
+    for p in parts { any = any || p.clears }
+    any = any && n.field != CLEAR
+    let clears: Name = n.at(CLEAR)
+    let all: Vec<Place> = places(parts, n, d.clock)
+    if all.len() > 0 { let (some, mixed, _) = of_one_kind(parts, all); all = move some; t.mixed = mixed }
+    let own: Vec<Place> = if any { places(parts, clears, d.clock) } else { [] }
+    let gone: Option<Hit> = .None
+    for x in own { if x.still { gone = last_row(parts, mut d.kit, clears, d.clock, 0, .Any)?; break } }
+    for x in all {
+        if !x.still { continue }
+        let .Some(h) = last_of(parts, mut d.kit, all, 0, .Any)? else { break }
+        if any && a.from_above {
+            loop {
+                let .Some(up) = parent(clears.path) else { break }
+                clears.path = up
+                if last_row(parts, mut d.kit, clears, d.clock, 0, .StillYes)? is .Some(g) { if !h.rank.after(g.rank) { return t } }
+            }
+        }
+        let newer: bool = if gone is .Some(g) { h.rank.after(g.rank) } else { true }
+        if newer { let k: u32 = d.find(parts, h.from)?; t.still = .Some(d.all[k.to_u64()].fact(k, h.rank.row, false)) }
+        // The rest of its values are hidden for good. Only clears still get rows.
+        if gone.is_none() { d.gather(parts, own, lo, hi, 1, mut t.facts)?; settle_facts(mut t.facts) }
+        return t
+    }
+    if gone.is_some() { return t }
+    let before: bool = a.fill && lo > std.i64.MIN
+    if before {
+        // First, because it comes before the rest: then there's nothing to sort.
+        t.since = std.i64.MIN
+        if last_of(parts, mut d.kit, all, lo - 1, .Any)? is .Some(h) { let k: u32 = d.find(parts, h.from)?; t.facts.push(d.all[k.to_u64()].fact(k, h.rank.row, false)); t.since = h.rank.t }
+    }
+    d.gather(parts, all, lo, hi, 0, mut t.facts)?
+    d.gather(parts, own, lo, hi, 1, mut t.facts)?
+    if before {
+        if own.len() > 0 { if last_row(parts, mut d.kit, clears, d.clock, lo - 1, .Any)? is .Some(h) { let k: u32 = d.find(parts, h.from)?; t.facts.push(d.all[k.to_u64()].fact(k, h.rank.row, true)) } }
+    }
+    if any && a.from_above {
+        loop {
+            let .Some(up) = parent(clears.path) else { break }
+            clears.path = up
+            d.gather(parts, places(parts, clears, d.clock), lo, hi, 2, mut t.facts)?
+            if before { if last_row(parts, mut d.kit, clears, d.clock, lo - 1, .ClockedYes)? is .Some(h) { let k: u32 = d.find(parts, h.from)?; t.facts.push(d.all[k.to_u64()].fact(k, h.rank.row, true)) } }
+        }
+    }
+    if own.len() == 0 && !(any && a.from_above) {
+        // With a value in every row of these blocks, the rows alone settle it, whichever field is asked about.
+        for x in all {
+            if x.hi < t.since || x.lo > hi { continue }
+            let k: u32 = d.find(parts, x)?
+            if d.kit.gaps(d.all[k.to_u64()].page, x.column) { t.from.clear(); break }
+            t.from.push((x.part, x.block))
+        }
+    }
+    settle_facts(mut t.facts)
+    t
+}
+
+/// What a field shows on each row: the number of a fact plus 1, or 0 for nothing.
+fn Track.shows(t: Track, times: Vec<i64>, fill: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(times.len())
+    let i: u64 = 0
+    for at in times {
+        while i < t.facts.len() && t.facts[i].rank.t <= at { i += 1 }
+        out.push(if i > 0 && (fill || t.facts[i - 1].rank.t == at) { i.to_u32() } else { 0 })
+    }
+    out
+}
+
+/// The values of one field of a table, left where they were read.
+struct Spread { like: Column, rows: Vec<u32>, mixed: bool, spans: Vec<Span>, loads: Vec<Loaded> }
+
+/// `n` values in a row: from row `row` of a loaded block on.
+@derive(Copy)
+struct Span { load: u64, row: u64, n: u32 }
+
+/// A table whose values haven't been copied. Pictures stay where they were read.
+pub struct Laid { pub times: Vec<i64>, pub others: Vec<Column>, fields: Vec<Spread>, d: Desks }
+
+/// Where row `row` of field `i` is: which loaded block, and which row of it. Nothing if it's empty.
+pub fn Laid.cell(t: Laid, i: u64, row: u64) -> Option<(u64, u64)> {
+    let v: u32 = t.fields[i].rows[row]
+    if v == EMPTY { return .None }
+    let (lo, left) = (0u64, v)
+    while left >= t.fields[i].spans[lo].n { left -= t.fields[i].spans[lo].n; lo += 1 }
+    .Some((t.fields[i].spans[lo].load, t.fields[i].spans[lo].row + left.to_u64()))
+}
+
+/// Run `i` of a flat copy.
+pub fn Laid.run(t: view Laid, f: view Flat, i: u64) -> [u8] from { t, f } { f.run(t.d.kit, i) }
+
+/// Whether the runs from `slot` on hold what `c` does.
+pub fn Laid.holds(t: Laid, f: Flat, slot: u64, c: Column) -> bool { f.holds(t.d.kit, slot, c, true) }
+
+/// Memory it holds on to.
+pub fn Laid.bytes(t: Laid) -> u64 { t.d.kit.held() }
+
+/// Every field's values in one piece each. Those that are already stay where they are, which for a
+/// recording in memory is most of them. Also gives where each field's runs start.
+pub fn Laid.flat(t: Laid) -> (Flat, Vec<u64>) needs { Mem } {
+    let out: Flat = Flat.new()
+    let slots: Vec<u64> = []
+    let odd: Vec<Option<Column>> = []
+    for go in [false, true] {
+        for i in 0..t.fields.len() {
+            let f: view Spread = t.fields[i]
+            if !go { slots.push(out.used.len()); odd.push(if in_step(f.loads, f.like) { .None } else { .Some(gather(t.d.kit, f.like, f.spans, f.loads)) }) }
+            if odd[i] is .Some(c) { out.lay(slots[i], c); continue }
+            for x in f.spans { f.loads[x.load].pour(t.d.kit, f.loads[x.load].tops[0], x.row, x.row + x.n.to_u64(), slots[i], mut out) }
+        }
+        if !go { out.ready() }
+    }
+    (move out, move slots)
+}
+
+/// The same with every field's values copied together.
+pub fn Laid.copied(t: Laid) -> Table {
+    let out: Table = Table { times: t.times.clone(), others: t.others.clone(), fields: [] }
+    for f in t.fields {
+        out.fields.push(Shown { values: gather(t.d.kit, f.like, f.spans, f.loads), rows: f.rows.clone(), mixed: f.mixed })
+    }
+    out
+}
+
+/// A field's values copied together.
+fn gather(kit: Kit, like: Column, spans: [Span], loads: [Loaded]) -> Column {
+    let out: Column = like.clone()
+    for x in spans { let c: Column = loads[x.load].rows_of(kit, loads[x.load].tops[0], x.row, x.row + x.n.to_u64()).refit(like); out.append(c, 0, c.len()) }
+    out.valid.clear()
+    out
+}
+
+/// A table streamed directly from the file into one contiguous `Flat` per run, without keeping
+/// intermediate unpacked buffers.
+pub struct FlatTable { pub times: Vec<i64>, pub others: Vec<Column>, pub rows: Vec<Vec<u32>>, pub mixed: Vec<bool>, pub flat: Flat, pub slots: Vec<u64> }
+
+/// Which rows of which blocks some fields show, before any value is read: the desks, which rows of each, in
+/// what order they go in the table, and what each row of the table shows. `col` is where a field is in each
+/// block. `direct` is for fields that take up whole blocks, which can go straight from the file to a copy.
+struct Plan { desks: Vec<u64>, runs: Vec<Vec<(u64, u64)>>, spans: Vec<Span>, rows: Vec<u32>, col: Vec<u64>, direct: bool }
+
+/// The same for every field that shares a track, so it's only worked out once.
+fn Track.plan(t: Track, parts: Vec<Part>, shows: Vec<u32>, d: Desks) -> Plan {
+    let out: Plan = Plan { desks: [], runs: [], spans: [], rows: Vec.with_capacity<u32>(shows.len()), col: [], direct: true }
+    if t.still is .Some(f) {
+        if shows.len() == 0 { return out }
+        let k: u64 = f.desk.to_u64()
+        out.desks.push(k); out.runs.push([(f.rank.row, f.rank.row + 1)])
+        out.spans.push(Span { load: 0, row: f.rank.row, n: 1 })
+        out.direct = f.rank.row == 0 && parts[d.all[k].part].o.blocks[d.all[k].block].rows == 1
+        for _ in shows { out.rows.push(0) }
+        return out
+    }
+    let base: u32 = 0
+    let i: u64 = 0
+    let slot: Vec<u32> = Vec.filled(d.all.len(), 0u32)
+    while i < shows.len() {
+        let s: u32 = shows[i]
+        if s == 0 || t.facts[s.to_u64() - 1].clear { out.rows.push(EMPTY); i += 1; continue }
+        let f: Fact = t.facts[s.to_u64() - 1]
+        // As long a run as possible: the next fact each time, from the next row of the same block.
+        let run: u32 = 1
+        out.rows.push(base)
+        i += 1
+        while i < shows.len() {
+            if shows[i] == 0 || t.facts[shows[i].to_u64() - 1].clear { out.rows.push(EMPTY); i += 1; continue }
+            if shows[i] == s + run - 1 { out.rows.push(base + run - 1); i += 1; continue }
+            if shows[i] != s + run { break }
+            let g: Fact = t.facts[(s + run).to_u64() - 1]
+            if g.clear || g.desk != f.desk || g.rank.row != f.rank.row + run.to_u64() { break }
+            out.rows.push(base + run)
+            run += 1
+            i += 1
+        }
+        let k: u64 = f.desk.to_u64()
+        if slot[k] == 0 { out.desks.push(k); out.runs.push([]); slot[k] = out.desks.len().to_u32() }
+        let at: u64 = slot[k].to_u64() - 1
+        out.spans.push(Span { load: at, row: f.rank.row, n: run })
+        out.runs[at].push((f.rank.row, f.rank.row + run.to_u64()))
+        if f.rank.row != 0 || run != parts[d.all[k].part].o.blocks[d.all[k].block].rows { out.direct = false }
+        base += run
+    }
+    for k in 0..out.desks.len() {
+        let sorted: bool = true
+        for x in 1u64..std.num.max(1u64, out.runs[k].len()) { if out.runs[k][x].0 < out.runs[k][x - 1].1 { sorted = false; break } }
+        if !sorted { out.runs[k].sort_by { a, b => a.0.cmp(b.0) } }
+    }
+    out
+}
+
+/// The plan for one of those fields.
+fn Plan.of(p: Plan, parts: Vec<Part>, n: Name, d: Desks) -> Plan fails { Damaged } {
+    let out: Plan = p.clone()
+    for k in out.desks {
+        let o: view Opened = parts[d.all[k].part].o
+        let b: Block = o.blocks[d.all[k].block]
+        let .Some(c) = o.schemas[b.channel.to_u64()].find(n.field) else { fail Damaged { at: b.at } }
+        out.col.push(c)
+        out.direct = out.direct && !hollow(o.schemas[b.channel.to_u64()].fields[c]) && !d.all[k].page.cols[c].has_union() && d.all[k].page.cols[c].in_step(d.all[out.desks[0]].page.cols[out.col[0]])
+    }
+    out
+}
+
+/// Builds a flat table directly from the file, streaming whole-block columns straight into `Flat`.
+pub fn lay_flat(parts: Vec<Part>, a: Ask) -> FlatTable needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let times: Vec<i64> = []
+    if a.at is .Some(v) { for x in v { times.push(x) } }
+    times.sort()
+    times.dedup()
+    let (lo, hi) = (a.from, if a.to == std.i64.MIN || a.to == std.i64.MAX { a.to } else { a.to - 1 })
+    if a.at.is_some() { lo = if times.len() > 0 { times[0] } else { std.i64.MAX }; hi = if times.len() > 0 { times[times.len() - 1] } else { std.i64.MIN } }
+    let empty: bool = lo > hi || (a.at.is_none() && !before(a.from, a.to))
+    let d: Desks = Desks { kit: Kit.new(), clock: a.clock.clone(), others: a.others.clone(), known: [], all: [] }
+    for i in 0..parts.len() { d.known.push(Vec.filled(parts[i].o.blocks.len(), 0u32)) }
+    let tracks: Vec<Track> = []
+    let which: Vec<u64> = []
+    for f in a.fields {
+        let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: f.0.clone(), field: f.1.clone(), is_layout: a.is_layout }
+        if empty { which.push(0); continue }
+        let same: Option<u64> = .None
+        if tracks.len() > 0 { if d.shares(parts, n, hi, tracks[tracks.len() - 1])? { same = .Some(tracks.len() - 1) } }
+        if same.is_none() { tracks.push(d.track(parts, n, lo, hi, a)?) }
+        which.push(tracks.len() - 1)
+    }
+    if empty { tracks.push(Track { path: "", from: [], since: lo, facts: [], still: .None, mixed: false }) }
+    if a.at.is_none() {
+        if a.keep is .Given(k) { for x in tracks[which[k]].facts { if x.rank.t >= lo && (!x.clear || tracks[which[k]].still.is_some()) { times.push(x.rank.t) } } }
+        else { for t in tracks { for x in t.facts { if x.rank.t >= lo { times.push(x.rank.t) } } } }
+        let sorted: bool = true
+        for i in 1u64..std.num.max(1u64, times.len()) { if times[i - 1] >= times[i] { sorted = false; break } }
+        if !sorted { times.sort(); times.dedup() }
+    } else if a.keep is .Given(k) {
+        let shows: Vec<u32> = tracks[which[k]].shows(times, false)
+        times = kept(times, tracks[which[k]], shows, false)
+    }
+    if a.keep is .Shown(k) { let shows: Vec<u32> = tracks[which[k]].shows(times, a.fill); times = kept(times, tracks[which[k]], shows, true) }
+    let late: Vec<Vec<Option<i64>>> = []
+    for _ in a.others { late.push(Vec.filled(times.len(), .None)) }
+    let plans: Vec<Plan> = []
+    let mixed: Vec<bool> = []
+    let order_fields: Vec<u64> = []
+    for i in 0..tracks.len() {
+        let shows: Vec<u32> = tracks[i].shows(times, a.fill)
+        if tracks[i].still.is_none() { latest_others(tracks[i], shows, d.all, mut late) }
+        let plan: Plan = tracks[i].plan(parts, shows, d)
+        for j in 0..a.fields.len() {
+            if which[j] != i { continue }
+            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: a.fields[j].0.clone(), field: a.fields[j].1.clone(), is_layout: a.is_layout }
+            plans.push(plan.of(parts, n, d)?)
+            mixed.push(tracks[i].mixed)
+            order_fields.push(j)
+        }
+    }
+    let others: Vec<Column> = []
+    for l in late {
+        let c: Column = Column.new(.I64)
+        for v in l { match v { .Some(t) => { c.push_bits(t.to_u64()) }, .None => { c.push_null() } } }
+        others.push(move c)
+    }
+    // Pass 1: size every field (direct whole-block fields read 0 big bytes; partial fields load once).
+    let flat: Flat = Flat.apart()
+    let slots: Vec<u64> = []
+    let partial: Vec<Vec<Loaded>> = []
+    let odd: Vec<Option<Column>> = Vec.filled(plans.len(), .None)
+    for i in 0..plans.len() {
+        let slot: u64 = flat.used.len()
+        slots.push(slot)
+        let loads: Vec<Loaded> = []
+        if plans[i].direct {
+            for x in plans[i].spans {
+                let k: u64 = plans[i].desks[x.load]
+                let col: u64 = plans[i].col[x.load]
+                d.all[k].page.cols[col].size_flat(slot, mut flat)
+            }
+        } else {
+            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: a.fields[order_fields[i]].0.clone(), field: a.fields[order_fields[i]].1.clone(), is_layout: a.is_layout }
+            for k in 0..plans[i].desks.len() { loads.push(desk_rows(parts, n, mut d, plans[i].desks[k], plans[i].runs[k])?) }
+            let like: Column = field_like(parts, n, d.clock)
+            if !in_step(loads, like) { let c: Column = gather(d.kit, like, plans[i].spans, loads); flat.lay(slot, c); odd[i] = .Some(move c) }
+            else { for x in plans[i].spans { loads[x.load].pour(d.kit, loads[x.load].tops[0], x.row, x.row + x.n.to_u64(), slot, mut flat) } }
+        }
+        partial.push(move loads)
+    }
+    flat.ready()
+    // Pass 2: pour directly from file into Flat (or from cached Loaded for partial fields).
+    let rows_out: Vec<Vec<u32>> = []
+    for i in 0..plans.len() {
+        let slot: u64 = slots[i]
+        if plans[i].direct {
+            for x in plans[i].spans {
+                let k: u64 = plans[i].desks[x.load]
+                let col: u64 = plans[i].col[x.load]
+                let part_i: u64 = d.all[k].part
+                let info: ColumnInfo = d.all[k].page.cols[col].clone()
+                parts[part_i].pour_direct(mut d.all[k].page, info, slot, mut d.kit, mut flat)?
+            }
+        } else {
+            if odd[i] is .Some(c) { flat.lay(slot, c) } else { for x in plans[i].spans { partial[i][x.load].pour(d.kit, partial[i][x.load].tops[0], x.row, x.row + x.n.to_u64(), slot, mut flat) } }
+            for l in partial[i] { d.kit.free(l) }
+        }
+        rows_out.push(plans[i].rows.clone())
+    }
+    FlatTable { times: move times, others: move others, rows: move rows_out, mixed: move mixed, flat: move flat, slots: move slots }
+}
+
+pub fn table(parts: Vec<Part>, a: Ask) -> Table needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } { lay(parts, a)?.copied() }
+
+pub fn lay(parts: Vec<Part>, a: Ask) -> Laid needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } { lay_with(parts, a, Kit.new())? }
+
+/// Using what `kit` has read already.
+pub fn lay_with(parts: Vec<Part>, a: Ask, move kit: Kit) -> Laid needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let d: Desks = Desks.new(parts, a, move kit)
+    let out: Laid = lay_on(parts, a, mut d)?
+    out.d = move d
+    out
+}
+
+/// Hands back the memory a table was in, for the next one.
+pub fn Laid.done(move t: Laid) -> Kit {
+    let Laid { fields, d, .. } = move t
+    let Desks { kit, all, .. } = move d
+    for f in fields { for l in f.loads { kit.free(l) } }
+    for k in all { kit.shut_page(k.page) }
+    kit.shut()
+    kit
+}
+
+/// The table, without `d`, which the caller still has.
+fn lay_on(parts: Vec<Part>, a: Ask, mut d: Desks) -> Laid needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let times: Vec<i64> = []
+    if a.at is .Some(v) { for x in v { times.push(x) } }
+    times.sort()
+    times.dedup()
+    let (lo, hi) = (a.from, if a.to == std.i64.MIN || a.to == std.i64.MAX { a.to } else { a.to - 1 })
+    if a.at.is_some() { lo = if times.len() > 0 { times[0] } else { std.i64.MAX }; hi = if times.len() > 0 { times[times.len() - 1] } else { std.i64.MIN } }
+    let empty: bool = lo > hi || (a.at.is_none() && !before(a.from, a.to))
+    // Fields logged together share their rows, so work those out once.
+    let tracks: Vec<Track> = []
+    let which: Vec<u64> = []
+    for f in a.fields {
+        let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: f.0.clone(), field: f.1.clone(), is_layout: a.is_layout }
+        if empty { which.push(0); continue }
+        let same: Option<u64> = .None
+        if tracks.len() > 0 { if d.shares(parts, n, hi, tracks[tracks.len() - 1])? { same = .Some(tracks.len() - 1) } }
+        if same.is_none() { tracks.push(d.track(parts, n, lo, hi, a)?) }
+        which.push(tracks.len() - 1)
+    }
+    if empty { tracks.push(Track { path: "", from: [], since: lo, facts: [], still: .None, mixed: false }) }
+    // The moments.
+    if a.at.is_none() {
+        if a.keep is .Given(k) { for x in tracks[which[k]].facts { if x.rank.t >= lo && (!x.clear || tracks[which[k]].still.is_some()) { times.push(x.rank.t) } } }
+        else { for t in tracks { for x in t.facts { if x.rank.t >= lo { times.push(x.rank.t) } } } }
+        let sorted: bool = true
+        for i in 1u64..std.num.max(1u64, times.len()) { if times[i - 1] >= times[i] { sorted = false; break } }
+        if !sorted { times.sort(); times.dedup() }
+    } else if a.keep is .Given(k) {
+        let shows: Vec<u32> = tracks[which[k]].shows(times, false)
+        times = kept(times, tracks[which[k]], shows, false)
+    }
+    if a.keep is .Shown(k) { let shows: Vec<u32> = tracks[which[k]].shows(times, a.fill); times = kept(times, tracks[which[k]], shows, true) }
+    let out: Laid = Laid { times: [], others: [], fields: [], d: Desks { kit: Kit.new(), clock: "", others: [], known: [], all: [] } }
+    let late: Vec<Vec<Option<i64>>> = []
+    for _ in a.others { late.push(Vec.filled(times.len(), .None)) }
+    for i in 0..tracks.len() {
+        let shows: Vec<u32> = tracks[i].shows(times, a.fill)
+        if tracks[i].still.is_none() { latest_others(tracks[i], shows, d.all, mut late) }
+        let plan: Plan = tracks[i].plan(parts, shows, d)
+        for j in 0..a.fields.len() {
+            if which[j] != i { continue }
+            let n: Name = Name { app: a.app.clone(), recording: a.recording.clone(), path: a.fields[j].0.clone(), field: a.fields[j].1.clone(), is_layout: a.is_layout }
+            out.fields.push(fill_in(parts, n, plan, tracks[i].mixed, mut d)?)
+        }
+    }
+    for l in late {
+        let c: Column = Column.new(.I64)
+        for v in l { match v { .Some(t) => { c.push_bits(t.to_u64()) }, .None => { c.push_null() } } }
+        out.others.push(move c)
+    }
+    out.times = move times
+    out
+}
+
+/// The moments when a field shows something. A value with no clock always does, but unless `stills`
+/// is set it only counts at clears, the only facts such a field has.
+fn kept(times: Vec<i64>, t: Track, shows: Vec<u32>, stills: bool) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..times.len() {
+        let real: bool = if t.still.is_some() { stills || shows[i] > 0 } else { shows[i] > 0 && !t.facts[shows[i].to_u64() - 1].clear }
+        if real { out.push(times[i]) }
+    }
+    out
+}
+
+fn latest_others(t: Track, shows: Vec<u32>, desks: Vec<Desk>, mut late: Vec<Vec<Option<i64>>>) {
+    for i in 0..shows.len() {
+        if shows[i] == 0 { continue }
+        let f: Fact = t.facts[shows[i].to_u64() - 1]
+        for c in 0..late.len() {
+            let from: view Column = desks[f.desk.to_u64()].others[c]
+            if from.len() == 0 { continue }
+            let v: i64 = from.bits(f.rank.row).to_i64()
+            if late[c][i] is .Some(had) { if had >= v { continue } }
+            late[c][i] = .Some(v)
+        }
+    }
+}
+
+/// Whether a field has exactly the same rows as the last one looked at.
+fn Desks.shares(mut d: Desks, parts: Vec<Part>, n: Name, hi: i64, t: Track) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if t.from.len() == 0 || n.path != t.path || n.field == CLEAR { return false }
+    let i: u64 = 0
+    for x in places(parts, n, d.clock) {
+        if x.still { return false }
+        if x.hi < t.since || x.lo > hi { continue }
+        if i == t.from.len() || t.from[i].0 != x.part || t.from[i].1 != x.block { return false }
+        let k: u32 = d.find(parts, x)?
+        if d.kit.gaps(d.all[k.to_u64()].page, x.column) { return false }
+        i += 1
+    }
+    i == t.from.len()
+}
+
+/// Reads the rows of a field that a plan says it shows.
+fn fill_in(parts: Vec<Part>, n: Name, p: Plan, mixed: bool, mut d: Desks) -> Spread needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Spread = Spread { like: field_like(parts, n, d.clock), rows: p.rows.clone(), mixed, spans: p.spans.clone(), loads: [] }
+    for k in 0..p.desks.len() { out.loads.push(desk_rows(parts, n, mut d, p.desks[k], p.runs[k])?) }
+    out
+}
+
+fn desk_rows(parts: Vec<Part>, n: Name, mut d: Desks, k: u64, runs: [(u64, u64)]) -> Loaded needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[d.all[k].part]
+    let b: Block = p.o.blocks[d.all[k].block]
+    let .Some(c) = p.o.schemas[b.channel.to_u64()].find(n.field) else { fail Damaged { at: b.at } }
+    let whole: bool = runs.len == 1 && runs[0].0 == 0 && runs[0].1 == b.rows.to_u64()
+    p.pull(mut d.all[k].page, [c], if whole { runs[0..0] } else { runs }, false, mut d.kit)?
+}
+
+/// An empty column for a field, or a plain one if nobody has heard of it.
+fn field_like(parts: Vec<Part>, n: Name, clock: str) -> Column {
+    let all: Vec<Place> = places(parts, n, clock)
+    if all.len() > 0 { let (_, _, like) = of_one_kind(parts, all); return like }
+    for i in 0..parts.len() {
+        let p: view Part = parts[i]
+        for s in p.o.schemas {
+            let r: view Recording = p.o.recordings[s.recording.to_u64()]
+            if s.path != n.path || s.role != READINGS || r.name != n.recording || r.app != n.app || r.is_layout != n.is_layout { continue }
+            if s.find(n.field) is .Some(c) { return Column.blank(s.fields[c]) }
+        }
+    }
+    Column.new(.Bool)
+}

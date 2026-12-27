@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>relay 5</title>
+<style>
+html, body { margin: 0; height: 100%; background: #0b0809 }
+#here { display: grid; place-items: center; height: 100% }
+p { color: #a5a29c; font: 14px ui-monospace, monospace }
+</style>
+<div id="here"></div>
+<script type="module">
+import { show } from './show.js'
+// ?machine=2&seed=501 for one course. The others are for check/chrome.mjs.
+const q = new URLSearchParams(location.search), about = { card: !q.has('cpu'), timed: q.has('time'), held: q.has('held') }
+for (const k of ['machine', 'seed']) if (q.has(k)) about[k] = +q.get(k)
+const here = document.getElementById('here')
+show(here, about).then(it => { window.arcade = it }, x => { window.failed = String(x?.stack ?? x); here.innerHTML = '<p>it did not start.</p>'; console.error(x) })
+</script>
+</html>

@@ -1,0 +1,125 @@
+/// What's put together again next to everything else that reads or keeps a recording: rules, film, attachments, proofs of
+/// delivery, and separate recordings that only look related.
+namespace slab
+
+/// Every order of the first `n` numbers.
+fn orders(n: u64) -> Vec<Vec<u64>> {
+    if n == 0 { return [[]] }
+    let out: Vec<Vec<u64>> = []
+    for o in orders(n - 1) { for at in 0..n { let x: Vec<u64> = o.slice(0, at); x.push(n - 1); for y in o.slice(at, o.len()) { x.push(y) }; out.push(move x) } }
+    out
+}
+
+test "together: film from three pieces has each frame once and starts at a keyframe, whichever are there" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("together")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        let seed: u64 = 8
+        std.sys.Fs.write(whole, a_rig(mut seed)?)?
+        // Keyframes are at 1000, 1130, 1260 and so on. One cut is right before one, one right at it, and one far from any.
+        for cuts in [[1129i64, 1390], [1130, 1385], [1205, 1450]] {
+            let p: Vec<str> = cut_up(whole, d.join("p")?, LOGGED, parts_at([cuts[0], cuts[1]]))?
+            for o in orders(3) {
+                join_as_told([p[i].clone() for i in o], to, .None)?
+                assert rows_said_at(to, "/film")? == 60 && !lines_at(to)?.any({ l => l.early })
+                assert posted_at(to)? == posted_at(whole)?
+            }
+            for o in orders(2) {
+                // Without the middle, the frames up to the last piece from its keyframe are marked.
+                let some: Vec<str> = [p[i * 2].clone() for i in o]
+                join_as_told(some, to, .None)?
+                let film: Vec<i64> = []
+                for l in lines_at(to)? { if l.place.ends_with("/film") { film.push(l.clocks[0].1) } }
+                film.sort()
+                let key: i64 = 1000 + (cuts[1] - 1000) / 130 * 130
+                assert film == [t for t in 1000..1600i64 if t % 10 == 0 && (t < cuts[0] || t >= key)]
+                assert [w.data for w in wired(wire(some, to)?.0).0 if w.topic == "/film"].len() == film.len()
+            }
+        }
+    }
+}
+
+test "together: a capture is only proven with all of its pieces, and what it lost stays said" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("together")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        std.sys.Fs.write(whole, captured(7, "proven", upto(12))?)?
+        // They overlap, so together they have more rows than were sent.
+        let p: Vec<str> = cut_up(whole, d.join("p")?, "t", [(std.i64.MIN, 6), (4, 9), (8, std.i64.MAX)])?
+        for o in orders(3) {
+            join_as_told([p[i].clone() for i in o], to, .None)?
+            assert said_by(to)?.sure() && said_by(to)?.times == upto(12)
+            join_as_told([p[i].clone() for i in o if i != 1], to, .None)?
+            assert said_by(to)?.doubtful() && said_by(to)?.times.len() == 11
+        }
+        let seed: u64 = 3
+        std.sys.Fs.write(whole, a_rig(mut seed)?)?
+        let q: Vec<str> = cut_up(whole, d.join("q")?, LOGGED, [(std.i64.MIN, 1200), (1100, 1400), (1390, std.i64.MAX)])?
+        for o in orders(3) { join_as_told([q[i].clone() for i in o], to, .None)?; assert said_by(to)?.delivery == "incomplete" && said_by(to)?.loss.contains("went missing") }
+    }
+}
+
+test "together: attachments and metadata stay what they are, once each" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("together")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        let (a, m): (Schema, Schema) = (slab.mcap.attached_schema(), slab.mcap.metadata_schema())
+        let c: Vec<Column> = [Column.blank(f) for f in a.fields]
+        // Two of them are the same to the byte, and both are real.
+        for i in 0..5u64 { c[0].push_bits(1 + i / 2 * 2); c[1].push_bits(0); c[2].push_text("a${i / 2}"); c[3].push_text("x"); c[4].push_blob([1, 2]) }
+        let n: Vec<Column> = [col(.Text, [0]), Column.blank(m.fields[1]), Column.blank(m.fields[2])]
+        for i in 1..3u64 { n[i].ends.push_u32_le(1); n[i].kids[0].push_text("k$i") }
+        std.sys.Fs.write(whole, run_with(3, [(a, c), (m, n), (value_on("/a", [LOGGED]), [col(.I64, [1, 2, 3, 4, 5]), col(.U64, [1, 2, 3, 4, 5])])])?)?
+        let p: Vec<str> = cut_up(whole, d.join("p")?, LOGGED, [(std.i64.MIN, 3), (2, 4), (4, std.i64.MAX)])?
+        for o in orders(3) {
+            let files: Vec<str> = [p[i].clone() for i in o]
+            join_as_told(files, to, .None)?
+            for f in [wire([to.clone()], "$to.mcap")?.0, wire(files, "$to.mcap")?.0] { assert records_of(f, 9) == 5 && records_of(f, 12) == 1 }
+            let _ = slab.mcap.import_file("$to.mcap", "$to.back", 4)?
+            assert rows_said_at("$to.back", slab.mcap.ATTACHED)? == 5 && rows_said_at("$to.back", slab.mcap.METADATA)? == 1
+        }
+    }
+}
+
+test "together: how much was left out is counted in rows, also of blocks that partly stay" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("together")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let whole: str = d.join("whole")?
+        std.sys.Fs.write(whole, run_with(1, [(value_on("/a", ["t"]), [col(.I64, upto(9).map({ x => x.to_u64() })), col(.U64, [5, 5, 5, 5, 5, 5, 5, 5, 5])])])?)?
+        let p: Vec<str> = cut_up(whole, d.join("p")?, "t", [(std.i64.MIN, 6), (4, std.i64.MAX)])?
+        let parts: Vec<Part> = [Part.load(p[0])?, Part.load(p[1])?]
+        defer close_all(move parts)
+        let (names, lanes) = everything_in(parts)
+        let had: u64 = lines_at(p[0])?.len() + lines_at(p[1])?.len()
+        let done: Outcome = make_files(mut parts, lanes, "", [Make { path: d.join("to")?, names: move names, spans: [] }], false, false)?
+        assert done.files[0].rows == 9 && done.repeats == had - 9 && done.repeats >= 3
+    }
+}
+
+test "together: separate recordings of one name keep every row, also next to pieces of either version" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("together")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (one, two, to): (str, str, str) = (d.join("one")?, d.join("two")?, d.join("to")?)
+        // The same to the byte, but recorded twice.
+        for x in [(one.clone(), 1u64), (two.clone(), 2u64)] { std.sys.Fs.write(x.0, run_with(x.1, [(value_on("/a", ["t", "u"]), [col(.I64, upto(8).map({ x => x.to_u64() })), col(.I64, [1, 2, 3, 4, 5, 6, 7, 8]), col(.U64, [5, 5, 5, 5, 6, 6, 6, 6])])])?)? }
+        let p: Vec<str> = cut_up(one, d.join("p")?, "t", parts_at([4, 7]))?
+        let q: Vec<str> = cut_up(two, d.join("q")?, "u", parts_at([5]))?
+        let old: Vec<str> = []
+        for i in 0..q.len() { let x: str = d.join("old$i")?; as_older(q[i], x, 70 + i)?; old.push(move x) }
+        for o in orders(3) {
+            for others in [q.clone(), old.clone(), [two.clone()]] {
+                let files: Vec<str> = [p[i].clone() for i in o]
+                for x in others { files.push(x.clone()) }
+                join_as_told(files, to, .None)?
+                assert [l.chan for l in lines_at(to)? if !l.early].len() == 16
+                join_as_told([files[files.len() - 1 - i].clone() for i in 0..files.len()], to, .None)?
+                assert [l.chan for l in lines_at(to)? if !l.early].len() == 16
+            }
+        }
+    }
+}

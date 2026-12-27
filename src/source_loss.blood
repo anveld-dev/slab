@@ -1,0 +1,223 @@
+/// A sound container can hold incomplete evidence. Mark loss on the recording
+/// itself so that every reader can distinguish the two. Never print arbitrary
+/// strings from notes as part of terminal diagnostics.
+namespace slab
+
+pub const LOSS_NOTE: str = "autopsy:source_loss"
+const INCOMPLETE_PARENT: str = "slab:incomplete"
+
+/// A new seal can vouch for a copy's bytes but cannot restore a missing
+/// source seal or blocks left behind. Stamp copies only. A reader of a live
+/// file must still be able to see it finish without a permanent warning.
+pub fn Opened.incomplete(o: Opened) -> bool { o.lost_more_than(0) }
+
+/// Whether anything is wrong with a file besides `known` blocks it has lost.
+fn Opened.lost_more_than(o: Opened, known: u64) -> bool { !o.clean || o.is_hurt(known) }
+
+/// The same, but being unfinished isn't wrong: everything that was written so far can still be there.
+fn Opened.is_hurt(o: Opened, known: u64) -> bool { o.lost > 0 || !o.good_header || o.lost_blocks > known }
+
+/// Whether a file has lost something and there's no telling what, so that it counts against every recording in it.
+/// What `leave_bad` took out of a whole file is known, and is already noted on the recordings it's from.
+fn Part.broken(p: Part) -> bool needs { std.os.Libc, Mem } { p.o.lost_more_than(p.known_lost) || !p.intact_end() }
+
+fn Recording.recovered(mut r: Recording) {
+    let note = (LOSS_NOTE.clone(), INCOMPLETE_PARENT.clone())
+    if !r.is_layout && !r.notes.contains(note) { r.notes.push(move note) }
+}
+
+fn Recording.is_recovered(r: Recording) -> bool { r.notes.any({ n => n.0 == LOSS_NOTE && n.1 == INCOMPLETE_PARENT }) }
+
+/// Notes that a block is gone on whatever it was about. Only the index can still say what that was, so it has to be
+/// a whole one.
+fn Opened.blame(mut o: Opened, k: Block) {
+    let s: view Schema = o.schemas[k.channel.to_u64()]
+    let whose: Vec<u64> = []
+    if s.role != DEFINITIONS { whose.push(s.recording.to_u64()) } else {
+        // Definitions belong to the file. Losing some matters to the messages that follow them.
+        let keys = o.range(k, 0)
+        for x in o.schemas {
+            let .Some(m) = x.message else { continue }
+            let there: bool = if keys is .Some(r) { m.definition >= r.1 && m.definition <= r.2 } else { true }
+            if there { whose.push(x.recording.to_u64()) }
+        }
+    }
+    for i in whose {
+        // One recording can have several numbers.
+        let hurt: Recording = o.recordings[i].clone()
+        for r in mut o.recordings { if r.same_run(hurt) { r.recovered() } }
+    }
+}
+
+/// The recordings that a copy of some files can't call complete. It takes only one incomplete file of a recording,
+/// even one with nothing of it but its name. With `any`, one of the files never said which it was about, so it
+/// could have been any of them.
+struct Doubts { some: Vec<Recording>, any: bool }
+
+fn doubts_in(parts: Vec<Part>) -> Doubts needs { std.os.Libc, Mem } {
+    let d: Doubts = Doubts { some: [], any: false }
+    for p in parts {
+        let broken: bool = p.broken()
+        // One that was repaired and has nothing at all in it still doesn't say.
+        let unsaid: bool = broken || !p.o.schemas.any({ s => s.role != DEFINITIONS })
+        for i in 0..p.o.recordings.len() {
+            let r: view Recording = p.o.recordings[i]
+            if r.is_layout || !(broken || r.is_recovered()) { continue }
+            if r.app == "" && r.name == "" && unsaid { d.any = true }
+            d.some.push(p.o.recordings[i].clone())
+        }
+    }
+    d
+}
+
+/// Whether a recording has any channels here.
+fn Opened.has_any(o: Opened, recording: u64) -> bool { o.schemas.any({ s => s.role != DEFINITIONS && s.recording.to_u64() == recording }) }
+
+fn Doubts.about(d: Doubts, r: Recording) -> bool { !r.is_layout && (d.any || d.some.any({ x => x.same_run(r) })) }
+
+/// Notes them on the recordings of a copy. By name, because leaving out channels can leave nothing of the file that
+/// was incomplete, and by channel, because a copy can have another name.
+fn Doubts.note_on(d: Doubts, parts: Vec<Part>, lanes: Vec<Lane>, mut names: Vec<Recording>) {
+    if d.some.is_empty() { return }
+    for r in mut names { if d.about(r) { r.recovered() } }
+    for l in lanes {
+        if l.to.role == DEFINITIONS { continue }
+        let o: view Opened = parts[l.part].o
+        if d.about(o.recordings[o.schemas[l.channel].recording.to_u64()]) { names[l.to.recording.to_u64()].recovered() }
+    }
+}
+
+/// Recording metadata suitable for another container, including exports
+/// that carry no capture receipts at all.
+pub fn Recording.for_copy(r: Recording, incomplete: bool) -> Recording {
+    let x = r.clone()
+    if incomplete { x.recovered() }
+    x
+}
+
+/// These warnings survive any further splitting or joining.
+fn original_loss(value: str) -> str {
+    if value == INCOMPLETE_PARENT { return "The source Slab recording was incomplete or damaged. This copy covers only what could be recovered." }
+    match value {
+        "csv" => "The CSV source is marked incomplete. Some readings are missing or ambiguous. See /csv/report.",
+        "otel" => "The OpenTelemetry source is marked incomplete. Some spans, events or attributes are missing. See /otel/report.",
+        "dropout" => "The logger reported a dropout. See /ulog/dropouts.",
+        "recovered" => "Some messages could not be recovered. See /ulog/report.",
+        "capture:lost" => "The source recording is marked incomplete: messages went missing while it was captured.",
+        "capture:unproven" => "The source recording is marked incomplete: nothing shows whether every message was captured.",
+        "capture:unfinished" => "The source recording is marked incomplete. Capture may still be running or may have stopped early.",
+        _ => "",
+    }
+}
+
+pub fn Recording.loss(r: Recording) -> str {
+    // What went wrong at the source comes before what was done with the file since.
+    let after: str = ""
+    for (key, value) in r.notes {
+        if key != LOSS_NOTE { continue }
+        if value == "capture:lost" && r.notes.any({ n => n.0 == "unreadable" && n.1 != "" && n.1 != "0" }) {
+            return "The source recording is incomplete. Some captured messages couldn't be read. Others may be missing."
+        }
+        let source = original_loss(value)
+        if source != "" { return source }
+        let why = if value == PARTIAL { r.how_partial() }
+            else if value == JOINED { "This recording was put together from separate captures. Nothing shows what was sent between them." }
+            else if value == ALTERED { "This recording isn't what was captured: rows were added or left out since, so messages may be missing." }
+            else if value == UNVERIFIED { "Message delivery was noted as checked, but not for which rows, so messages may be missing." }
+            else { return "The source recording is marked incomplete." }
+        if after == "" { after = move why }
+    }
+    if after != "" { return after }
+    // Delivery and loss are separate recording properties on interchange.
+    // Losing one of them should not let the other produce a clean pass.
+    if r.delivery() is "incomplete" | "unproven" { return "Complete message delivery could not be verified for this recording." }
+    ""
+}
+
+/// How much of a capture there is. A file with some rows twice can't say.
+fn Recording.how_partial(r: Recording) -> str {
+    if r.receipt() is .Some(x) {
+        if x.rows < x.of { return "Only part of a capture is here: ${x.rows} of its ${x.of} messages." }
+        // Everything that was captured is here, and that's worth knowing.
+        for y in receipts_in(r.notes, MADE_NOTE) ?? [] { if x.whole() && !y.whole() { return if y.level == BROUGHT { "All ${x.of} captured messages are here, but only part of what was imported next to them: ${y.rows} of its ${y.of} rows." } else { "Only part of what was calculated from this capture is here." } } }
+    } else {
+        for y in receipts_in(r.notes, MADE_NOTE) ?? [] { if !y.whole() { return "Only part of an import is here: ${y.rows} of its ${y.of} rows." } }
+    }
+    "Only part of a capture is here, so messages may have been left out."
+}
+
+/// How the recorder decided it received the published messages. This is separate
+/// from the Slab checksum and from any gaps found by a particular rule.
+/// On its own this note proves nothing. See `delivery.blood`.
+pub const DELIVERY_NOTE: str = "autopsy:capture_delivery"
+pub const ASSUMPTION: str = "The recorder assumed delivery. Missing messages could have gone undetected."
+
+/// What a proof of delivery never covers. It's no reason to doubt a check on imported rows, but nobody should take it for
+/// more than it is.
+pub const IMPORTED: str = "Nothing shows whether the program that sent the imported rows left any out."
+
+/// What to say about how the readings behind a check were delivered, or nothing. A check on imported rows has its own
+/// answer, "imported", whatever was proven about the capture next to them.
+pub fn delivery_caution(delivery: str) -> str { match delivery { "assumed" => ASSUMPTION, "imported" => IMPORTED, _ => "" } }
+
+pub fn Recording.delivery(r: Recording) -> str {
+    // Combining files can leave several notes on the same app and run.
+    // The order of the inputs must never turn an assumption into proof.
+    let answer: str = if r.claims() { r.claimed() } else { "" }
+    for n in r.notes {
+        if n.0 == DELIVERY_NOTE && n.1 == "incomplete" { return "incomplete" }
+        if (n.0 == DELIVERY_NOTE && !is_claim(n)) || is_partial(n) || is_refuted(n) { answer = "unproven" }
+    }
+    answer
+}
+
+pub fn Recording.caution(r: Recording) -> str {
+    let loss = r.loss()
+    if loss != "" { return loss }
+    if r.delivery() == "assumed" { ASSUMPTION } else { "" }
+}
+
+/// Nulls and empty lists can arrive before the producer reveals a type.
+/// This note is only for fields that have never held a non-null value.
+/// Older experimental capture:guess columns could contain actual numbers.
+pub const UNTYPED: str = "autopsy:untyped"
+pub fn Field.untyped(f: Field) -> bool { f.kind is .F64 && f.note(UNTYPED).is_some() }
+
+/// A fast selection can detect a damaged end, but it cannot certify
+/// columns it didn't read. Keep full-file checks on the verdict path.
+pub fn file_gap(parts: Vec<Part>) -> Option<str> needs { std.os.Libc, Mem } {
+    for p in parts {
+        if !p.o.clean { return .Some("A file was never finished. This covers only the data written so far.") }
+        if p.o.lost > 0 || !p.o.good_header || p.o.lost_blocks > 0 {
+            return .Some("Some of the recording could not be read. Check the recording with slab check.")
+        }
+        if !p.intact_end() { return .Some("The end of the file doesn't match its index. Check the recording with slab check.") }
+    }
+    .None
+}
+
+/// Why something of a recording is known to be missing from these files, or nothing. The receipts of a capture that was
+/// split are added up first. A file that isn't finished has nothing missing just for that.
+pub fn known_loss(parts: Vec<Part>, n: Name) -> str needs { std.os.Libc, Mem } {
+    // What was left out of a whole file is noted on the recordings it's from. Of anything else there's no telling.
+    for p in parts { if p.o.is_hurt(p.known_lost) || !p.intact_end() { return "Some of a file is damaged or lost. Check it with slab check." } }
+    for r in everything_in(parts).0 { if r.is_layout == n.is_layout && r.app == n.app && r.name == n.recording && r.loss() != "" { return r.loss() } }
+    ""
+}
+
+/// Report whether these files account for a whole recording. A split capture
+/// can prove delivery only after its partial receipts have been combined by
+/// everything_in. An unreadable portion still counts even if receipts match.
+pub fn coverage_of(parts: Vec<Part>, names: Vec<Recording>, app: str, recording: str, mut notes: Vec<str>) -> bool needs { std.os.Libc, Mem } {
+    let gap = file_gap(parts)
+    let complete = gap.is_none()
+    // open_inputs already names any unfinished file.
+    if gap is .Some(why) { if notes.is_empty() || !parts.any({ p => !p.o.clean }) { notes.push(why.clone()) } }
+    for r in names {
+        if r.is_layout || r.app != app || r.name != recording { continue }
+        if r.loss() != "" { complete = false }
+        let note = r.caution()
+        if note != "" && !notes.contains(note) { notes.push(move note) }
+    }
+    complete
+}

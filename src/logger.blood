@@ -1,0 +1,136 @@
+/// Single-thread recorder. The owner calls tick even when idle and stops on
+/// any error. Only a successful flush acknowledges durability.
+namespace slab
+
+/// How long a row may wait before it's safely on disk.
+priv const SAVE_EVERY: u64 = 100_000_000
+
+pub struct Logger {
+    pub w: Writer
+    pub pending: Vec<Rows>
+    pub saved: u64
+    pub rows: u64
+    dir: str
+    began: u64
+    pub visible_ns: u64
+    pub safe_ns: u64
+}
+
+pub fn Logger.start(fd: std.os.Fd, path: str, id: u64, channels: Vec<Schema>, depth: u64) -> Logger needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    let w: Writer = Writer.new(id, 64)
+    w.depth = depth
+    let pending: Vec<Rows> = []
+    for s in channels {
+        for f in s.fields { if f.kind.width() == 0 { fail Refused { why: "use Store for variable-width rows" } } }
+        let _ = w.describe(s)?
+        pending.push(Rows.new(s.kinds()))
+    }
+    std.os.write_all(fd, w.take())?
+    Logger { w, pending, dir: std.path.parent(path) catch { std.NotFound { .. } => "." }, saved: 0, rows: 0, began: 0, visible_ns: 0, safe_ns: 0 }
+}
+
+fn Logger.emit(mut l: Logger, fd: std.os.Fd, c: u64) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    if l.pending[c].n == 0 { return }
+    let _ = l.w.add(c.to_u32(), l.pending[c].cols)?
+    std.os.write_all(fd, l.w.take())?
+    l.pending[c].n = 0
+    for k in mut l.pending[c].cols { k.data.clear() }
+}
+
+/// Writes all outstanding bytes without reporting any row as saved.
+pub fn Logger.drain(mut l: Logger, fd: std.os.Fd, finish: bool) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    for i in 0..l.pending.len() { l.emit(fd, i)? }
+    if finish { l.w.close()?; std.os.write_all(fd, l.w.take())? }
+    if l.began != 0 { l.visible_ns = std.num.max(l.visible_ns, std.perf.now_ns() - l.began) }
+}
+
+pub fn Logger.flush(mut l: Logger, fd: std.os.Fd, finish: bool) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    l.drain(fd, finish)?
+    std.os.sync(fd)?
+    if l.saved == 0 { std.os.sync_dir(l.dir)? }
+    if l.began != 0 { l.safe_ns = std.num.max(l.safe_ns, std.perf.now_ns() - l.began) }
+    l.saved = l.rows
+    l.began = 0
+}
+
+pub fn Logger.tick(mut l: Logger, fd: std.os.Fd, now: u64) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    if l.began != 0 && now >= l.began + SAVE_EVERY { l.flush(fd, false)? }
+}
+
+/// One raw bit pattern per field in schema order, including clocks.
+pub fn Logger.row(mut l: Logger, fd: std.os.Fd, c: u64, values: [u64]) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    if c >= l.pending.len() || values.len != l.pending[c].cols.len() { fail Refused { why: "wrong channel or width" } }
+    if l.began == 0 { l.began = std.perf.now_ns() }
+    for i in 0..values.len { l.pending[c].cols[i].push_bits(values[i]) }
+    l.pending[c].n += 1
+    l.rows += 1
+    if l.pending[c].n == 4096 { l.emit(fd, c)? }
+}
+
+/// Already columnar. Preserve arrival order if the caller mixes both APIs.
+pub fn Logger.columns(mut l: Logger, fd: std.os.Fd, c: u32, columns: Vec<Column>) needs { std.os.Libc } fails { std.os.Errno, Refused } {
+    if c.to_u64() >= l.pending.len() { fail Refused { why: "unknown channel" } }
+    if l.began == 0 { l.began = std.perf.now_ns() }
+    l.emit(fd, c.to_u64())?
+    let b: Block = l.w.add(c, columns)?
+    std.os.write_all(fd, l.w.take())?
+    l.rows += b.rows.to_u64()
+}
+
+/// Hands whole batches to a thread that does the rest, so the caller only waits when more than
+/// `limit` bytes are on their way. Closing wakes both sides. Joining the writer gives its error.
+pub struct Batch { c: u32, cols: Vec<Column>, at: u64, size: u64 }
+pub struct Batches { q: std.sync.Channel<Batch>, waiting: std.sync.Atomic<u64>, limit: u64 }
+/// Enough to never wait at 10 million rows/s for a tenth of a second.
+pub const WAITING: u64 = 67_108_864
+pub fn Batches.new(limit: u64) -> Batches { Batches { q: std.sync.Channel.unbounded<Batch>(), waiting: std.sync.Atomic.new(0u64), limit } }
+pub fn Batches.close(b: Batches) { b.q.close() }
+pub fn Batches.release(move b: Batches) { let Batches { q, .. } = move b; std.sync.Channel.release(move q) }
+
+/// False once the writer has stopped.
+pub fn Batches.columns(b: Batches, c: u32, move cols: Vec<Column>) -> bool needs { std.sys.Clock } {
+    let size: u64 = 64
+    for x in cols { size += x.bytes() }
+    // One batch always fits, however large.
+    while b.waiting.load(.Acquire) > 0 && b.waiting.load(.Acquire) + size > b.limit {
+        if b.q.is_closed() { return false }
+        std.time.sleep(std.time.nanos(10_000))
+    }
+    let _ = b.waiting.fetch_add(size, .AcqRel)
+    b.q.send(Batch { c, cols: move cols, at: std.perf.now_ns(), size }).is_ok()
+}
+
+fn Batches.write(b: Batches, fd: std.os.Fd, mut l: Logger, buffered: bool) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno, Refused } {
+    loop {
+        // Wake up in time to save what's waiting, even when nothing more comes.
+        let now: u64 = std.perf.now_ns()
+        let patience: u64 = if l.began == 0 || buffered { 1_000_000_000 } else { std.num.max(l.began + SAVE_EVERY, now + 1) - now }
+        match b.q.recv_timeout(patience) {
+            .Ok(x) => {
+                if l.began == 0 { l.began = x.at }
+                l.columns(fd, x.c, x.cols)?
+                let _ = b.waiting.fetch_sub(x.size, .AcqRel)
+            },
+            .Err(e) => { if e is .Closed { break } },
+        }
+        if !buffered { l.tick(fd, std.perf.now_ns())? }
+    }
+    if buffered { l.drain(fd, true)? } else { l.flush(fd, true)? }
+}
+
+pub struct Written { pub saved: u64, pub rows: u64, pub bytes: u64, pub visible_ns: u64, pub safe_ns: u64, pub error: i32, pub why: str }
+pub fn Logger.stats(l: Logger) -> Written {
+    Written { saved: l.saved, rows: l.rows, bytes: l.w.written, visible_ns: l.visible_ns, safe_ns: l.safe_ns, error: 0, why: "" }
+}
+pub fn Batches.run(b: Batches, fd: std.os.Fd, path: str, id: u64, channels: Vec<Schema>, depth: u64, buffered: bool) -> Written needs { std.os.Libc, std.sys.Clock } {
+    defer b.close()
+    let l = try { Logger.start(fd, path, id, channels, depth)? } catch {
+        std.os.Errno { code } => { return Written { saved: 0, rows: 0, bytes: 0, visible_ns: 0, safe_ns: 0, error: code, why: "" } },
+        Refused { why } => { return Written { saved: 0, rows: 0, bytes: 0, visible_ns: 0, safe_ns: 0, error: 0, why } },
+    }
+    try { b.write(fd, mut l, buffered)? } catch {
+        std.os.Errno { code } => { let r = l.stats(); r.error = code; return r },
+        Refused { why } => { let r = l.stats(); r.why = why; return r },
+    }
+    l.stats()
+}

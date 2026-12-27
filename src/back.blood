@@ -1,0 +1,377 @@
+/// Two ways of packing that a finished recording can use, see `encode_values`. Both unpack several values at once.
+///
+/// `BACK` is for 4-byte values that are like the ones a fixed number of places before them, such as the points of a
+/// lidar, which go beam by beam, or the X, Y and Z of something that moves. A body has how far back to look, then
+/// a byte for every group of 8 differences, with how many bits each has and what they're different from, then all the bits.
+///
+/// `CLOCK` is for 8-byte numbers that nearly keep a steady pace. A body has groups of 128, each a line and how
+/// far every value is above it, so any one value can be read without the ones before it.
+namespace slab
+
+pub const BACK: u8 = 7
+pub const CLOCK: u8 = 8
+
+/// The most places to look back.
+priv const FAR_BACK: u64 = 1024
+/// Zeros after the last group, so that 8 bytes can always be loaded.
+priv const SLACK: u64 = 8
+/// How much is loaded at once where there's that much left.
+priv const LOAD: u64 = 32
+
+/// Which bytes the first four and the last four values of a group are in, for every width. A value and the bits below
+/// it have to fit in four bytes, so widths 27 and 29 to 31 aren't used.
+priv const PLACES: [u8; 1056] = [255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 255, 255, 255, 1, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 1, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 1, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 255, 255, 255, 1, 2, 255, 255, 0, 1, 255, 255, 1, 255, 255, 255, 1, 2, 255, 255, 2, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 255, 255, 255, 0, 255, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 3, 255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3, 255, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 3, 4, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 3, 4, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 3, 4, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 255, 255, 3, 4, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 2, 3, 4, 255, 4, 5, 255, 255, 0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 255, 255, 4, 5, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 3, 4, 255, 255, 4, 5, 255, 255, 0, 1, 255, 255, 1, 2, 255, 255, 3, 4, 255, 255, 4, 5, 255, 255, 0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 255, 255, 4, 5, 6, 255, 0, 1, 2, 255, 2, 3, 255, 255, 3, 4, 5, 255, 5, 6, 255, 255, 0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 5, 255, 5, 6, 255, 255, 0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 5, 255, 5, 6, 255, 255, 0, 1, 255, 255, 1, 2, 3, 255, 3, 4, 5, 255, 5, 6, 7, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 255, 6, 7, 255, 255, 0, 1, 255, 255, 2, 3, 255, 255, 4, 5, 255, 255, 6, 7, 255, 255, 0, 1, 255, 255, 2, 3, 255, 255, 4, 5, 255, 255, 6, 7, 255, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 255, 6, 7, 8, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 255, 6, 7, 8, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 255, 6, 7, 8, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 255, 6, 7, 8, 255, 0, 1, 2, 255, 2, 3, 4, 255, 4, 5, 6, 7, 7, 8, 9, 255, 0, 1, 2, 255, 2, 3, 4, 5, 5, 6, 7, 255, 7, 8, 9, 255, 0, 1, 2, 255, 2, 3, 4, 255, 5, 6, 7, 255, 7, 8, 9, 255, 0, 1, 2, 255, 2, 3, 4, 255, 5, 6, 7, 255, 7, 8, 9, 255, 0, 1, 2, 255, 2, 3, 4, 5, 5, 6, 7, 255, 7, 8, 9, 10, 0, 1, 2, 3, 3, 4, 5, 255, 5, 6, 7, 8, 8, 9, 10, 255, 0, 1, 2, 255, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 255, 0, 1, 2, 255, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 255, 0, 1, 2, 255, 2, 3, 4, 5, 5, 6, 7, 8, 8, 9, 10, 11, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 255, 0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255, 0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255, 9, 10, 11, 255, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 0, 1, 2, 3, 3, 4, 5, 6, 6, 7, 8, 9, 9, 10, 11, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 0, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+/// How many bits are below each of the eight, for every width.
+priv const BELOW: [u32; 264] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 0, 2, 4, 6, 0, 3, 6, 1, 4, 7, 2, 5, 0, 4, 0, 4, 0, 4, 0, 4, 0, 5, 2, 7, 4, 1, 6, 3, 0, 6, 4, 2, 0, 6, 4, 2, 0, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 0, 2, 4, 6, 0, 3, 6, 1, 4, 7, 2, 5, 0, 4, 0, 4, 0, 4, 0, 4, 0, 5, 2, 7, 4, 1, 6, 3, 0, 6, 4, 2, 0, 6, 4, 2, 0, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 0, 2, 4, 6, 0, 3, 6, 1, 4, 7, 2, 5, 0, 4, 0, 4, 0, 4, 0, 4, 0, 5, 2, 7, 4, 1, 6, 3, 0, 6, 4, 2, 0, 6, 4, 2, 0, 7, 6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 2, 4, 6, 0, 2, 4, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+
+@inline fn valid_width(w: u64) -> bool { w <= 26 || w == 28 || w == 32 }
+
+/// The width that a group with these bits set gets.
+@inline fn back_width(any: u32) -> u64 { let w: u64 = 32 - any.leading_zeros().to_u64(); if w == 27 { 28 } else if w > 28 { 32 } else { w } }
+
+@inline @overflow(wrap) fn zigzag32(d: u32) -> u32 { (d << 1) ^ (0 - (d >> 31)) }
+
+@inline(always) @overflow(wrap)
+fn zig4(d: simd<u32, 4>) -> simd<u32, 4> { (d << std.simd.u32x4.splat(1)) ^ (std.simd.u32x4.splat(0) - (d >> std.simd.u32x4.splat(31))) }
+
+@inline(always) @overflow(wrap)
+fn or4(v: simd<u32, 4>) -> u32 { let a: [u32; 4] = std.simd.u32x4.to_array(v); a[0] | a[1] | a[2] | a[3] }
+
+@inline(always) @overflow(wrap)
+fn group_width(xs: [u8], i: u64, far_bytes: u64) -> u64 {
+    let a0: simd<u32, 4> = std.simd.u32x4.load(xs, i) - std.simd.u32x4.load(xs, i - far_bytes)
+    let a1: simd<u32, 4> = std.simd.u32x4.load(xs, i + 16) - std.simd.u32x4.load(xs, i + 16 - far_bytes)
+    back_width(or4(zig4(a0) | zig4(a1)))
+}
+
+/// What value `i` is likely to be: the one `far` places back, or with `line`, as far from that as that was from the one before.
+/// The first ones have nothing to go by.
+@inline @overflow(wrap) fn guess(xs: [u8], i: u64, far: u64, line: bool) -> u32 {
+    if i < far { return 0 }
+    let a: u32 = std.bytes.load_u32_le(xs, (i - far) * 4)
+    if line && i >= 2 * far { a + a - std.bytes.load_u32_le(xs, (i - 2 * far) * 4) } else { a }
+}
+
+/// How wide the group at `i` gets, both ways.
+@overflow(wrap)
+fn back_widths(xs: [u8], i: u64, end: u64, far: u64) -> (u64, u64) {
+    let (a, b) = (0u32, 0u32)
+    for j in i..end {
+        let v: u32 = std.bytes.load_u32_le(xs, j * 4)
+        a |= zigzag32(v - guess(xs, j, far, false))
+        b |= zigzag32(v - guess(xs, j, far, true))
+    }
+    (back_width(a), back_width(b))
+}
+
+/// How far back to look, going by some groups spread over the column. Nothing if none would do any good.
+@overflow(wrap)
+fn how_far(xs: [u8], n: u64) -> Option<u64> {
+    let most: u64 = std.num.min(FAR_BACK, n / 4)
+    if most == 0 { return .None }
+    let looks: u64 = std.num.min(48, (n - most) / 8)
+    let every: u64 = (n - most) / 8 / looks * 8
+    let offs: Vec<u64> = Vec.with_capacity<u64>(looks)
+    for g in 0..looks { offs.push((most + g * every) * 4) }
+    let (best, low) = (0u64, looks * 30)
+    if looks > 12 && most > 32 {
+        // Coarse 8-group pass rejects unrelated strides before scoring all 48 groups.
+        let c_offs: [u64; 8] = [0; 8]
+        for k in 0..8 { c_offs[k] = offs[k * looks / 8] }
+        let scores: Vec<u16> = Vec.with_capacity<u16>(most)
+        let c_low: u64 = 8 * 32
+        for far in 1..most + 1 {
+            let fb: u64 = far * 4
+            let s: u64 = 0
+            for k in 0..8 { s += group_width(xs, c_offs[k], fb) }
+            if s < c_low { c_low = s }
+            scores.push(s.to_u16())
+        }
+        let cut: u64 = std.num.min(8 * 30, c_low + 40)
+        for far in 1..most + 1 {
+            if scores[far - 1].to_u64() > cut { continue }
+            let fb: u64 = far * 4
+            let sum: u64 = 0
+            for i in offs { sum += group_width(xs, i, fb); if sum >= low { break } }
+            if sum < low { low = sum; best = far }
+        }
+    } else {
+        for far in 1..most + 1 {
+            let fb: u64 = far * 4
+            let sum: u64 = 0
+            for i in offs { sum += group_width(xs, i, fb); if sum >= low { break } }
+            if sum < low { low = sum; best = far }
+        }
+    }
+    if best == 0 { .None } else { .Some(best) }
+}
+
+@inline(always) @overflow(wrap)
+fn push_eight(mut out: Vec<u8>, u0: [u32; 4], u1: [u32; 4], w: u64) {
+    if w == 0 { return }
+    let (acc, have) = (0u64, 0u64)
+    for j in 0..4 {
+        acc |= u0[j].to_u64() << have; have += w
+        if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+    }
+    for j in 0..4 {
+        acc |= u1[j].to_u64() << have; have += w
+        if have >= 32 { out.push_u32_le((acc & 0xFFFF_FFFF).to_u32()); acc = acc >> 32; have -= 32 }
+    }
+    while have >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; have -= 8 }
+}
+
+@overflow(wrap)
+fn back_pack_slow(xs: [u8], n: u64, g: u64, far: u64, mut out: Vec<u8>) {
+    let i: u64 = g * 8
+    let end: u64 = std.num.min(i + 8, n)
+    let (a, b) = back_widths(xs, i, end, far)
+    let line: bool = b < a
+    let w: u64 = if line { b } else { a }
+    out[2 + g] = (w + (if line { 64 } else { 0 })).to_u8()
+    let (acc, have) = (0u64, 0u64)
+    for j in i..i + 8 {
+        let z: u32 = if j < end { zigzag32(std.bytes.load_u32_le(xs, j * 4) - guess(xs, j, far, line)) } else { 0 }
+        acc |= z.to_u64() << have
+        have += w
+        while have >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; have -= 8 }
+    }
+}
+
+@overflow(wrap)
+fn back_pack(xs: [u8], n: u64, far: u64) -> Vec<u8> {
+    let groups: u64 = (n + 7) / 8
+    let out: Vec<u8> = Vec.with_capacity<u8>(groups * 33 + 64)
+    out.push_u16_le(far.to_u16())
+    out.resize_u8(2 + groups, 0)
+    let slow: u64 = std.num.min(groups, (2 * far + 7) / 8)
+    for g in 0..slow { back_pack_slow(xs, n, g, far, mut out) }
+    let full: u64 = n / 8
+    let back: u64 = far * 4
+    let back2: u64 = far * 8
+    for g in slow..full {
+        let base: u64 = g * 32
+        let (v0, v1) = (std.simd.u32x4.load(xs, base), std.simd.u32x4.load(xs, base + 16))
+        let (q0, q1) = (std.simd.u32x4.load(xs, base - back), std.simd.u32x4.load(xs, base + 16 - back))
+        let (p0, p1) = (std.simd.u32x4.load(xs, base - back2), std.simd.u32x4.load(xs, base + 16 - back2))
+        let (za0, za1) = (zig4(v0 - q0), zig4(v1 - q1))
+        let (zb0, zb1) = (zig4(v0 - (q0 + q0 - p0)), zig4(v1 - (q1 + q1 - p1)))
+        let (a, b) = (back_width(or4(za0 | za1)), back_width(or4(zb0 | zb1)))
+        let line: bool = b < a
+        let w: u64 = if line { b } else { a }
+        out[2 + g] = (w + (if line { 64 } else { 0 })).to_u8()
+        if line { push_eight(mut out, std.simd.u32x4.to_array(zb0), std.simd.u32x4.to_array(zb1), w) }
+        else { push_eight(mut out, std.simd.u32x4.to_array(za0), std.simd.u32x4.to_array(za1), w) }
+    }
+    let g: u64 = std.num.max(slow, full)
+    while g < groups { back_pack_slow(xs, n, g, far, mut out); g += 1 }
+    out.resize_u8(out.len() + SLACK, 0)
+    out
+}
+
+/// Undoes `back_pack`.
+@overflow(wrap)
+fn back_unpack(b: [u8], n: u64, mut to: [u8]) fails { Damaged } {
+    let groups: u64 = (n + 7) / 8
+    if to.len != n * 4 || b.len < 2 + groups + SLACK { fail Damaged { at: 0 } }
+    let far: u64 = std.bytes.load_u16_le(b, 0).to_u64()
+    let how: [u8] = b[2..2 + groups]
+    let bits: [u8] = b[2 + groups..b.len]
+    if far == 0 || how_wide(how) != .Some(bits.len - SLACK) { fail Damaged { at: 0 } }
+    // The first ones have too little to look back at.
+    let slow: u64 = std.num.min(groups, (2 * far + 7) / 8)
+    let at: u64 = 0
+    for g in 0..slow { back_slow(how[g], bits, at, g * 8, std.num.min(8, n - g * 8), far, mut to); at += (how[g] & 63).to_u64() }
+    let went: (u64, u64) = if far < 8 { back_near(how, bits, at, slow, n / 8, far, mut to) } else { back_fast(how, bits, at, slow, n / 8, far, mut to) }
+    at = went.0
+    let g: u64 = went.1
+    while g < groups { back_slow(how[g], bits, at, g * 8, std.num.min(8, n - g * 8), far, mut to); at += (how[g] & 63).to_u64(); g += 1 }
+}
+
+/// How many bytes the bits of these groups take, or nothing if one of them can't be.
+fn how_wide(how: [u8]) -> Option<u64> {
+    let (sum, bad) = (0u64, false)
+    for h in how { let w: u64 = (h & 63).to_u64(); sum += w; bad = bad || h & 128 != 0 || !valid_width(w) }
+    if bad { .None } else { .Some(sum) }
+}
+
+/// One group of `m` values from place `i` on.
+@overflow(wrap)
+fn back_slow(h: u8, bits: [u8], at: u64, i: u64, m: u64, far: u64, mut to: [u8]) {
+    let w: u64 = (h & 63).to_u64()
+    let mask: u64 = (1u64 << w) - 1
+    for j in 0..m {
+        let bit: u64 = j * w
+        let z: u32 = ((std.bytes.load_u64_le(bits, at + (bit >> 3)) >> (bit & 7)) & mask).to_u32()
+        std.bytes.store_u32_le_slice(mut to, (i + j) * 4, ((z >> 1) ^ (0 - (z & 1))) + guess(to, i + j, far, h >= 64))
+    }
+}
+
+/// Groups up to `z`, which are whole, 8 values at once, for as long as there's enough to load. Four at a time is all that a
+/// register of bytes has room for.
+@overflow(wrap)
+fn back_fast(how: [u8], bits: [u8], from: u64, first: u64, z: u64, far: u64, mut to: [u8]) -> (u64, u64) {
+    let (at, g) = (from, first)
+    let (back, wide): (u64, u64) = (far * 4, far * 8 + 32)
+    while g < z && at + LOAD <= bits.len {
+        let w: u64 = (how[g] & 63).to_u64()
+        let mask: simd<u32, 4> = std.simd.u32x4.splat(((1u64 << w) - 1).to_u32())
+        let line: simd<u32, 4> = std.simd.u32x4.splat(0 - (how[g] >> 6).to_u32())
+        let here: u64 = g * 32
+        let near: [u8] = to[here - 2 * back..here - 2 * back + wide]
+        let (p0, p1) = (std.simd.u32x4.load(near, 0), std.simd.u32x4.load(near, 16))
+        let (q0, q1) = (std.simd.u32x4.load(near, back), std.simd.u32x4.load(near, back + 16))
+        let some: [u8] = bits[at..at + LOAD]
+        let (a, b) = (unzig4(four(some, 0, w * 2, mask, mut to, here)), unzig4(four(some, w >> 1, w * 2 + 1, mask, mut to, here + 16)))
+        std.simd.u32x4.store(a + q0 + ((q0 - p0) & line), mut to, here)
+        std.simd.u32x4.store(b + q1 + ((q1 - p1) & line), mut to, here + 16)
+        at += w
+        g += 1
+    }
+    (at, g)
+}
+
+/// The same when it's fewer than 8 places back, so a group looks back at itself. With `far` spelled out, each gets a loop of its
+/// own that keeps those in registers.
+fn back_near(how: [u8], bits: [u8], from: u64, first: u64, z: u64, far: u64, mut to: [u8]) -> (u64, u64) {
+    match far {
+        1 => pace_by(how, bits, from, first, z, 1, mut to),
+        2 => pace_by(how, bits, from, first, z, 2, mut to),
+        3 => pace_by(how, bits, from, first, z, 3, mut to),
+        4 => pace_by(how, bits, from, first, z, 4, mut to),
+        5 => pace_by(how, bits, from, first, z, 5, mut to),
+        6 => pace_by(how, bits, from, first, z, 6, mut to),
+        _ => pace_by(how, bits, from, first, z, 7, mut to),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn pace_by(how: [u8], bits: [u8], from: u64, first: u64, z: u64, far: u64, mut to: [u8]) -> (u64, u64) {
+    let (at, g) = (from, first)
+    while g < z && at + LOAD <= bits.len {
+        let w: u64 = (how[g] & 63).to_u64()
+        let mask: simd<u32, 4> = std.simd.u32x4.splat(((1u64 << w) - 1).to_u32())
+        let line: u32 = 0 - (how[g] >> 6).to_u32()
+        let some: [u8] = bits[at..at + LOAD]
+        let start: u64 = g * 32 - far * 8
+        pace(some, w, mask, line, far, mut to[start..start + far * 8 + 32])
+        at += w
+        g += 1
+    }
+    (at, g)
+}
+
+/// One group, given it and the `2 * far` values before it.
+@inline(always) @overflow(wrap)
+fn pace(some: [u8], w: u64, mask: simd<u32, 4>, line: u32, far: u64, mut all: [u8]) {
+    let k: u64 = far * 8
+    std.simd.u32x4.store(unzig4(four(some, 0, w * 2, mask, mut all, k)), mut all, k)
+    std.simd.u32x4.store(unzig4(four(some, w >> 1, w * 2 + 1, mask, mut all, k + 16)), mut all, k + 16)
+    for j in 0..8 {
+        let x: u64 = k + j * 4
+        let near: u32 = std.bytes.load_u32_le(all, x - far * 4)
+        std.bytes.store_u32_le_slice(mut all, x, std.bytes.load_u32_le(all, x) + near + ((near - std.bytes.load_u32_le(all, x - far * 8)) & line))
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn unzig4(z: simd<u32, 4>) -> simd<u32, 4> { (z >> std.simd.u32x4.splat(1)) ^ (std.simd.u32x4.splat(0) - (z & std.simd.u32x4.splat(1))) }
+
+/// Four numbers of the width that `row / 2` stands for. `to[k..k + 16]` is only used to turn bytes into numbers.
+@inline(always) @overflow(wrap)
+fn four(b: [u8], at: u64, row: u64, mask: simd<u32, 4>, mut to: [u8], k: u64) -> simd<u32, 4> {
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(b, at), std.simd.u8x16.load(PLACES, row * 16)), mut to, k)
+    (std.simd.u32x4.load(to, k) >> std.simd.u32x4.load_slice(BELOW, row * 4)) & mask
+}
+
+/// How many values share a line, and how many bytes it takes to say what the line is.
+priv const ALONG: u64 = 128
+priv const LINE_SIZE: u64 = 21
+
+/// Nothing if some values are too far from a line.
+@overflow(wrap)
+fn clock_pack(xs: [u8], n: u64) -> Option<Vec<u8>> {
+    let groups: u64 = (n + ALONG - 1) / ALONG
+    let out: Vec<u8> = Vec.with_capacity<u8>(groups * LINE_SIZE + n * 2 + SLACK)
+    out.resize_u8(groups * LINE_SIZE, 0)
+    for g in 0..groups {
+        let from: u64 = g * ALONG
+        let m: u64 = std.num.min(ALONG, n - from)
+        let first: u64 = u64_at(xs, from)
+        // The biggest step that all of them are whole steps apart.
+        let scale: u64 = 0
+        for j in 1..m {
+            let d: i64 = (u64_at(xs, from + j) - first).to_i64()
+            if d > FAR_APART || d < 0 - FAR_APART { return .None }
+            if scale != 1 { scale = gcd(scale, if d < 0 { (0 - d).to_u64() } else { d.to_u64() }) }
+        }
+        if scale == 0 || scale > std.u32.MAX.to_u64() { scale = 1 }
+        let by: i64 = scale.to_i64()
+        let step: i64 = if m > 1 { (u64_at(xs, from + m - 1) - first).to_i64() / by / (m - 1).to_i64() * by } else { 0 }
+        let (low, high): (i64, i64) = (0, 0)
+        for j in 0..m {
+            let d: i64 = (u64_at(xs, from + j) - first).to_i64() - j.to_i64() * step
+            low = std.num.min(low, d); high = std.num.max(high, d)
+        }
+        let most: u64 = (high - low).to_u64() / scale
+        if most > std.u32.MAX.to_u64() { return .None }
+        let w: u64 = back_width(most.to_u32())
+        let start: u64 = first + low.to_u64()
+        std.bytes.store_u64_le(mut out.items, g * LINE_SIZE, start)
+        std.bytes.store_u64_le(mut out.items, g * LINE_SIZE + 8, step.to_u64())
+        std.bytes.store_u32_le(mut out.items, g * LINE_SIZE + 16, scale.to_u32())
+        out[g * LINE_SIZE + 20] = w.to_u8()
+        let (acc, have) = (0u64, 0u64)
+        // Also in groups of 8, and the last of those is filled up.
+        for j in 0..round_up(m, 8) {
+            if j < m { acc |= (u64_at(xs, from + j) - start - j * step.to_u64()) / scale << have }
+            have += w
+            while have >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; have -= 8 }
+        }
+    }
+    out.resize_u8(out.len() + SLACK, 0)
+    .Some(out)
+}
+
+/// With values in a group this far apart there's no line to speak of, and sums could go over the edge.
+priv const FAR_APART: i64 = 1_152_921_504_606_846_976
+
+fn gcd(a: u64, b: u64) -> u64 { let (x, y) = (a, b); while y != 0 { let r: u64 = x % y; x = y; y = r }; x }
+
+/// Undoes `clock_pack`.
+@overflow(wrap)
+fn clock_unpack(b: [u8], n: u64, mut to: [u8]) fails { Damaged } {
+    let groups: u64 = (n + ALONG - 1) / ALONG
+    if to.len != n * 8 || b.len < groups * LINE_SIZE + SLACK { fail Damaged { at: 0 } }
+    let at: u64 = groups * LINE_SIZE
+    let codes: [u8; 512] = [0; 512]
+    for g in 0..groups {
+        let m: u64 = std.num.min(ALONG, n - g * ALONG)
+        let line: [u8] = b[g * LINE_SIZE..(g + 1) * LINE_SIZE]
+        let (start, step, scale, w) = (std.bytes.load_u64_le(line, 0), std.bytes.load_u64_le(line, 8), std.bytes.load_u32_le(line, 16), line[20].to_u64())
+        let size: u64 = (m + 7) / 8 * w
+        if !valid_width(w) || at + size + SLACK > b.len { fail Damaged { at } }
+        let mask: u64 = (1u64 << w) - 1
+        let four_masks: simd<u32, 4> = std.simd.u32x4.splat(mask.to_u32())
+        for k in 0..(m + 7) / 8 {
+            let from: u64 = at + k * w
+            if from + LOAD <= b.len {
+                let some: [u8] = b[from..from + LOAD]
+                std.simd.u32x4.store(four(some, 0, w * 2, four_masks, mut codes, k * 32), mut codes, k * 32)
+                std.simd.u32x4.store(four(some, w >> 1, w * 2 + 1, four_masks, mut codes, k * 32 + 16), mut codes, k * 32 + 16)
+            } else { for j in 0..8 { std.bytes.store_u32_le_slice(mut codes, k * 32 + j * 4, ((std.bytes.load_u64_le(b, from + (j * w >> 3)) >> (j * w & 7)) & mask).to_u32()) } }
+        }
+        along(codes, start, step, scale, mut to[g * ALONG * 8..(g * ALONG + m) * 8])
+        at += size
+    }
+    if at + SLACK != b.len { fail Damaged { at } }
+}
+
+/// Every value from its place on the line and how far above it that is.
+@overflow(wrap)
+fn along(codes: [u8], start: u64, step: u64, scale: u32, mut to: [u8]) {
+    let m: u64 = to.len / 8
+    let some: [u8] = codes[0..m * 4]
+    for j in 0..m { std.bytes.store_u64_le_slice(mut to, j * 8, start + j * step + std.bytes.load_u32_le(some, j * 4).to_u64() * scale.to_u64()) }
+}

@@ -1,0 +1,462 @@
+/// Commands for working on recordings: `split`, `filter`, `combine` and `compare`.
+///
+/// Everything here is about talking to the person: reading what they typed, saying what happened, and
+/// saying what to do when something's wrong. The work is in `tools.blood` and `choose.blood`.
+namespace slab.bench.tools
+
+/// Something about what was typed. The other errors are about files.
+pub struct Wrong { pub why: str }
+
+/// What was typed after a command. `given` are options and their values, in order.
+pub struct Typed { pub files: Vec<str>, pub given: Vec<(str, str)> }
+
+/// Short names some options have.
+priv const SHORT: [(str, str); 3] = [("-o", "--out"), ("-n", "--parts"), ("-t", "--clock")]
+
+/// Reads what was typed. `valued` options come with a value, and `flags` don't.
+pub fn read_typed(a: Vec<str>, from: u64, valued: [str], flags: [str]) -> Typed fails { Wrong } {
+    let t: Typed = Typed { files: [], given: [] }
+    let i: u64 = from
+    while i < a.len() {
+        let x: str = a[i].clone()
+        i += 1
+        for s in SHORT { if x == s.0 { x = s.1.clone() } }
+        if x == "--" { while i < a.len() { t.files.push(a[i].clone()); i += 1 }; break }
+        if !x.starts_with("-") || x == "-" { t.files.push(move x); continue }
+        let value: Option<str> = .None
+        if (try std.text.split_once(x, "=")) is .Ok(p) { value = .Some(p.after.clone()); x = p.before.clone() }
+        let (known, takes): (bool, bool) = (false, false)
+        for v in valued { if v == x { known = true; takes = true } }
+        for f in flags { if f == x { known = true } }
+        if !known {
+            let all: Vec<str> = []
+            for v in valued { all.push(v.clone()) }
+            for f in flags { all.push(f.clone()) }
+            fail Wrong { why: "There's no option $x here.${slab.perhaps(x, all)}" }
+        }
+        if !takes { if value.is_some() { fail Wrong { why: "$x doesn't take a value." } }; t.given.push((move x, "")); continue }
+        if value.is_none() { if i == a.len() { fail Wrong { why: "$x needs a value after it." } }; value = .Some(a[i].clone()); i += 1 }
+        t.given.push((move x, value ?? ""))
+    }
+    t
+}
+
+pub fn Typed.has(t: Typed, name: str) -> bool { for g in t.given { if g.0 == name { return true } }; false }
+
+/// Every value an option was given.
+pub fn Typed.all(t: Typed, name: str) -> Vec<str> { [g.1.clone() for g in t.given if g.0 == name] }
+
+/// The value of an option that only makes sense once.
+pub fn Typed.one(t: Typed, name: str) -> Option<str> fails { Wrong } {
+    let all: Vec<str> = t.all(name)
+    if all.len() > 1 { fail Wrong { why: "$name was given more than once." } }
+    if all.len() == 0 { return .None }
+    .Some(all[0].clone())
+}
+
+pub fn Typed.need(t: Typed, name: str, why: str) -> str fails { Wrong } { if t.one(name)? is .Some(x) { if x != "" { return x.clone() } }; fail Wrong { why: why.clone() } }
+
+// Files.
+
+/// Opens the files someone named. `notes` gets what they should know.
+pub fn open_inputs(files: Vec<str>, mut notes: Vec<str>) -> (Vec<slab.Part>, Vec<str>) needs { std.sys.Fs, std.os.Libc, slab.Mem } fails { slab.Refused, std.sys.IoError } {
+    let paths: Vec<str> = []
+    for f in files { if !paths.contains(f) { paths.push(f.clone()) } }
+    let parts: Vec<slab.Part> = []
+    errdefer slab.close_all(move parts)
+    for p in paths { parts.push(open_one(p, mut notes)?) }
+    (move parts, move paths)
+}
+
+/// A path without what its name ends with, and that.
+pub fn apart(path: str) -> (str, str) {
+    let ext: str = std.path.extension(path) catch { _ => return (path.clone(), "") }
+    if ext == "" { return (path.clone(), "") }
+    (path[0..path.len() - ext.len() - 1].clone(), ".$ext")
+}
+
+pub fn open_one(path: str, mut notes: Vec<str>) -> slab.Part needs { std.sys.Fs, std.os.Libc, slab.Mem } fails { slab.Refused } {
+    slab.bench.pipes.on_disk(path)?
+    let name: str = slab.named(path)
+    let p: slab.Part = try { slab.Part.prefetched(path)? } catch {
+        std.os.Errno { code } => { fail slab.Refused { why: if code == std.os.ENOENT { "There's no file at $path." } else if code == std.os.EISDIR { "$path is a folder." } else { "$name can't be read: ${reason(code)}." } } },
+        slab.Damaged { .. } => { fail slab.Refused { why: whats_wrong(path) } },
+        slab.Unsupported { .. } => { fail slab.Refused { why: "$name was made by a newer version of this program." } },
+    }
+    if p.o.lost_blocks > 0 { slab.Part.close(move p); fail slab.Refused { why: "Part of $name is damaged. To save what's good, use: slab repair ${typed_as(path)} REPAIRED" } }
+    if !p.o.clean { notes.push("$name was never finished, so this only has what was written by then.") }
+    p
+}
+
+/// Why a file or folder couldn't be read or written. Everybody says it like this.
+pub fn untouched(path: str, kind: std.sys.IoKind) -> str needs { std.sys.Fs } {
+    if !(kind is .NotFound) { return "$path can't be read or written: ${kind.message()}." }
+    let folder: str = std.path.parent(path) catch { _ => "" }
+    if folder != "" && folder != "." && !is_there(folder) { "There's no folder at $folder." } else { "There's no file at $path." }
+}
+
+/// The same for the first of `args` after the command that isn't there. What's read is named before what's written.
+/// What comes after an option can be its value, so that isn't taken for a file.
+pub fn absent(args: Vec<str>, code: i32) -> Option<str> needs { std.sys.Fs } {
+    if code != std.os.ENOENT { return .None }
+    for i in 1..args.len() { if !args[i].starts_with("-") && !args[i - 1].starts_with("-") && !is_there(args[i]) { return .Some(untouched(args[i], .NotFound)) } }
+    .None
+}
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { _ => true } }
+
+fn typed_as(path: str) -> str { if path == slab.IN { "-" } else { path.clone() } }
+
+/// What to do with a file another program made, if it's one that can be imported. `rerun` and `mcap` are the commands for it,
+/// since other programs that open recordings with this have their own.
+pub fn foreign(path: str, rerun: str, mcap: str) -> Option<str> needs { std.sys.Fs } {
+    let start: Vec<u8> = try { let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?; defer std.sys.Fs.close_quiet(move fd); std.sys.Fs.read_exact_at(fd, 0, 8)? } catch { _ => return .None }
+    let (stem, _) = apart(path)
+    if start[0..3] == std.bytes.of_str("RRF").view_of() { return .Some("$path is a Rerun recording. To turn it into one of these first, use: $rerun $path $stem.slab") }
+    if start[1..5] == std.bytes.of_str("MCAP").view_of() { return .Some("$path is an MCAP file. To turn it into one of these first, use: $mcap $path $stem.slab") }
+    .None
+}
+
+/// Why a file doesn't open, going by how it starts.
+fn whats_wrong(path: str) -> str needs { std.sys.Fs } {
+    let start: Vec<u8> = try { let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?; defer std.sys.Fs.close_quiet(move fd); std.sys.Fs.read_exact_at(fd, 0, 8)? } catch { _ => [] }
+    if path == slab.IN {
+        let rrd: bool = start.len() == 8 && start[0..3] == std.bytes.of_str("RRF").view_of()
+        if rrd || (start.len() == 8 && start[1..5] == std.bytes.of_str("MCAP").view_of()) { return "What came in is ${if rrd { "a Rerun recording" } else { "an MCAP file" }}. To turn it into one of these first, put this in between: slab ${if rrd { "import" } else { "mcap-import" }} - -" }
+        return "What came in isn't a recording, or it's damaged."
+    }
+    if foreign(path, "slab import", "slab mcap-import") is .Some(what) { return what }
+    if start.len() == 0 { return "$path is empty, or too short to be a recording." }
+    "$path isn't a recording, or it's damaged. If it was one, this saves what's good: slab repair $path REPAIRED"
+}
+
+fn reason(code: i32) -> str {
+    if code == std.os.EACCES { "you're not allowed to" } else if code == std.os.ENOSPC { "the disk is full" } else { "the system says: ${std.os.Errno { code }.message()}" }
+}
+
+/// Makes sure a new file can go at `path`.
+pub fn clear_way(path: str, replace: bool) needs { std.sys.Fs } fails { slab.Refused, std.sys.IoError } {
+    if slab.is_out(path) { return }
+    let dir: str = std.path.parent(path) catch { _ => "." }
+    if dir != "" && !std.sys.Fs.exists(dir)? { fail slab.Refused { why: "There's no folder at $dir." } }
+    if !std.sys.Fs.exists(path)? { return }
+    if std.sys.Fs.stat(path)?.kind == .Dir { fail slab.Refused { why: "$path is a folder. Give the name of a file." } }
+    if !replace { fail slab.Refused { why: "$path is already there. To write over it, add --replace." } }
+}
+
+/// Makes sure a new file wouldn't take the place of one it's made from. Those have full paths.
+fn not_over(path: str, sources: Vec<str>) needs { std.sys.Fs } fails { slab.Refused, std.sys.IoError } {
+    if sources.contains(std.sys.Fs.resolve(path)?) { fail slab.Refused { why: "That would write over $path, which it's made from. Use another folder." } }
+}
+
+// Saying things.
+
+pub fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))? }
+
+/// 1234567 as `1,234,567`.
+pub fn commas(n: u64) -> str {
+    let s: str = "$n"
+    let out: str = ""
+    for i in 0..s.len() { if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }; out.push(s[i..i + 1]) }
+    out
+}
+
+pub fn count(n: u64, one: str, many: str) -> str { "${commas(n)} ${if n == 1 { one } else { many }}" }
+
+pub fn size_text(n: u64) -> str {
+    if n < 1000 { return "$n bytes" }
+    let (unit, name): (u64, str) = if n < 999_950 { (1000, "KB") } else if n < 999_950_000 { (1_000_000, "MB") } else { (1_000_000_000, "GB") }
+    let tenths: u64 = (n + unit / 20) / (unit / 10)
+    "${tenths / 10}.${tenths % 10} $name"
+}
+
+/// A few of some names, and how many more there are.
+pub fn some_of(all: Vec<str>) -> str {
+    let few: Vec<str> = []
+    for x in all { if !few.contains(x) { few.push(x.clone()) } }
+    let n: u64 = few.len()
+    if n > 6 { few.truncate(5); return "${std.text.join(few, ", ")} and ${n - 5} more" }
+    std.text.join(few, ", ")
+}
+
+// Times.
+
+/// The clock someone chose, or the only one there is.
+pub fn pick_dial(all: Vec<slab.Dial>, name: Option<str>) -> slab.Dial fails { Wrong, slab.Refused } {
+    let names: Vec<str> = [d.name.clone() for d in all]
+    if all.len() == 0 { fail slab.Refused { why: "Nothing in there has a time." } }
+    if name is .Some(n) {
+        for d in all { if d.name == n { return d.whole()? } }
+        fail Wrong { why: "There's no clock called $n.${slab.perhaps(n, names)}" }
+    }
+    if all.len() == 1 { return all[0].whole()? }
+    let list: str = ""
+    for d in all { list.push("\n    ${d.name}, from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}") }
+    fail Wrong { why: "There's more than one clock, so say which with --clock:$list" }
+}
+
+fn slab.Dial.whole(d: slab.Dial) -> slab.Dial fails { slab.Refused } {
+    if d.mixed { fail slab.Refused { why: "The clock ${d.name} counts different things in different places, so there's nothing to cut by." } }
+    d.clone()
+}
+
+pub fn moment(text: str, d: slab.Dial) -> i64 fails { Wrong } { slab.read_time(text, d.unit, d.first) catch { slab.Refused { why } => { fail Wrong { why } } } }
+
+fn number(text: str, name: str) -> u64 fails { Wrong } { std.num.parse_u64(text) catch { _ => { fail Wrong { why: "$name needs a whole number, not `$text`." } } } }
+
+// The commands.
+
+pub const SPLIT: str = "slab split RECORDING... -o FOLDER, with one of these to say where to cut:
+    --at TIME        at this moment, which starts a new part (can be repeated)
+    --parts N        into N parts that last as long as each other
+    --every LENGTH   into parts that last this long, such as 10s
+and any of these:
+    --clock NAME     the clock to cut by, if there's more than one
+    --only-clock     leave out the other clocks
+    --rename         make every part a recording of its own, called NAME-1 and so on
+    --bare           don't add what was already true when a part starts
+    --replace        write over files that are already there
+A part also gets everything that was already true when it starts: the last value of every field, video from
+the last keyframe, and where every coordinate frame was. `slab combine` knows those are repeats. A RECORDING
+can be `-`, for standard input."
+
+fn split(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { Wrong, std.os.Errno, std.sys.IoError, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let t: Typed = read_typed(a, 1, ["--at", "--parts", "--every", "--clock", "--out"], ["--only-clock", "--rename", "--bare", "--replace"])?
+    if t.files.len() == 0 { fail Wrong { why: "Say which recording to split." } }
+    let dir: str = t.need("--out", "Say which folder to put the parts in, with -o FOLDER.")?
+    if dir == "-" { fail Wrong { why: "The parts are files of their own, so they need a folder." } }
+    let ways: u64 = 0
+    for w in ["--at", "--parts", "--every"] { if t.has(w) { ways += 1 } }
+    if ways == 0 { fail Wrong { why: "Say where to cut, with --at, --parts or --every." } }
+    if ways > 1 { fail Wrong { why: "Use only one of --at, --parts and --every." } }
+
+    let notes: Vec<str> = []
+    let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
+    defer slab.close_all(move parts)
+    let (names, lanes) = slab.everything_to_copy(parts)
+    let all: Vec<slab.Dial> = slab.dials(parts, names, lanes)
+    let d: slab.Dial = pick_dial(all, t.one("--clock")?)?
+    let cuts: Vec<i64> = []
+    if t.one("--parts")? is .Some(n) { cuts = d.equal(number(n, "--parts")?)? }
+    if t.one("--every")? is .Some(x) {
+        let step: Option<i64> = if d.unit == slab.COUNT { slab.digits_of(x) } else { slab.length_of(x) }
+        if step is .Some(s) { cuts = d.every(s)? } else { fail Wrong { why: if d.unit == slab.COUNT { "${d.name} only counts, so --every needs a whole number, not `$x`." } else { "--every needs a length of time like `10s`, not `$x`." } } }
+    }
+    for x in t.all("--at") {
+        let at: i64 = moment(x, d)?
+        if at <= d.first || at > d.last { fail Wrong { why: "`$x` isn't inside the recording. On ${d.name} it goes from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}." } }
+        cuts.push(at)
+    }
+    let spans: Vec<(i64, i64)> = slab.parts_at(cuts)
+    if t.has("--only-clock") {
+        let lost: Vec<str> = slab.only_clock(mut lanes, d.name)
+        if lost.len() > 0 { notes.push("Messages need all of their clocks, so these are only fields now, and can't be exported as messages again: ${some_of(lost)}.") }
+    }
+
+    std.sys.Fs.make_dir_all(dir)?
+    let sources: Vec<str> = []
+    for p in paths { sources.push(std.sys.Fs.resolve(p)?) }
+    let (stem, ext) = if paths[0] == slab.IN { ("recording", ".slab") } else { apart(std.path.file_name(paths[0]) catch { _ => "recording" }) }
+    let makes: Vec<slab.Make> = []
+    let wide: u64 = "${spans.len()}".len()
+    for i in 0..spans.len() {
+        let no: str = ""
+        std.text.push_u64_pad_start(mut no, i + 1, wide, std.text.Char('0'))
+        let path: str = std.path.join(dir, "${stem}_$no$ext")
+        clear_way(path, t.has("--replace"))?
+        not_over(path, sources)?
+        let its: Vec<slab.Recording> = names.clone()
+        if t.has("--rename") { for r in mut its { if !r.is_layout { r.name = "${r.name}-$no" } } }
+        makes.push(slab.Make { path: move path, names: move its, spans: [spans[i]] })
+    }
+    let done: slab.Outcome = slab.make_files(mut parts, lanes, d.name, makes, t.has("--bare"), t.has("--replace"))?
+    say("Cut ${slab.named(paths[0])} into ${count(makes.len(), "part", "parts")} by ${d.name}:")?
+    let rows: Vec<Vec<str>> = []
+    for i in 0..makes.len() {
+        let (x, y) = (std.num.max(spans[i].0, d.first), std.num.min(spans[i].1, d.last))
+        let f: view slab.NewFile = done.files[i]
+        rows.push([f.path.clone(), "from ${slab.show_time(x, d.unit)}", "to ${slab.show_time(y, d.unit)}", count(f.rows, "row", "rows"), size_text(f.size)])
+    }
+    table(rows)?
+    let before: u64 = 0
+    for f in done.files { before += f.before }
+    if before > 0 { notes.push("${count(before, "of those rows is", "of those rows are")} from before the part starts, for what was already true by then.") }
+    say_adrift(lanes, done.adrift, d.name, "all of them are in every part", mut notes)
+    for n in notes { say(n)? }
+}
+
+/// Mentions what couldn't be cut because it's on other clocks.
+fn say_adrift(lanes: Vec<slab.Lane>, adrift: Vec<u64>, clock: str, what: str, mut notes: Vec<str>) {
+    if adrift.len() > 0 { notes.push("These have no times on $clock, so $what: ${some_of([lanes[i].to.path.clone() for i in adrift])}.") }
+}
+
+/// Prints rows of text with the columns lined up.
+pub fn table(rows: Vec<Vec<str>>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let wide: Vec<u64> = []
+    for r in rows { for i in 0..r.len() { if i == wide.len() { wide.push(0) }; wide[i] = std.num.max(wide[i], r[i].len()) } }
+    let out: str = ""
+    for r in rows {
+        let line: str = " "
+        for i in 0..r.len() { line.push(" "); std.text.push_pad_end(mut line, r[i], wide[i] + 1, std.text.Char(' ')) }
+        out.push("${std.text.trim_end(line)}\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(out))?
+}
+
+pub const FILTER: str = "slab filter RECORDING... -o NEW, with what to keep:
+    --keep PATH            this path and everything under it (all of these can be repeated)
+    --keep-field FIELD     this field, or only on one path: /path:field
+    --keep-clock NAME      no other clocks
+    --keep-recording NAME  no other recordings
+or what to leave out:
+    --drop PATH  --drop-field FIELD  --drop-clock NAME  --drop-recording NAME
+    --drop-layouts         saved screen layouts
+or both, or a stretch of time:
+    --from TIME --to TIME  from one moment up to another, or only one of the two
+    --clock NAME           the clock those are on, if there's more than one
+    --bare                 don't add what was already true when it starts
+and any of these:
+    --exact                paths mean only themselves, not what's under them
+    --still                rows left without a clock become true the whole time
+    --missing-ok           don't mind names that aren't there
+    --replace              write over the file if it's already there
+A RECORDING can be `-`, for standard input, and NEW can be `-`, for standard output."
+
+fn filter(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { Wrong, std.os.Errno, std.sys.IoError, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let t: Typed = read_typed(a, 1, ["--keep", "--drop", "--keep-field", "--drop-field", "--keep-clock", "--drop-clock", "--keep-recording", "--drop-recording", "--from", "--to", "--clock", "--out"], ["--drop-layouts", "--bare", "--exact", "--still", "--missing-ok", "--replace"])?
+    if t.files.len() == 0 { fail Wrong { why: "Say which recording to filter." } }
+    let to: str = t.need("--out", "Say what to call the new file, with -o NEW.")?
+    let asked: bool = false
+    for g in t.given { if g.0.starts_with("--keep") || g.0.starts_with("--drop") || g.0 == "--from" || g.0 == "--to" { asked = true } }
+    if !asked { fail Wrong { why: "Say what to keep or leave out. `slab filter --help` lists the ways." } }
+    to = slab.bench.pipes.output(to)?
+    clear_way(to, t.has("--replace"))?
+
+    let notes: Vec<str> = []
+    let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
+    defer slab.close_all(move parts)
+    let (names, lanes) = slab.everything_to_copy(parts)
+    let w: slab.Choice = slab.Choice.new()
+    w.keep = [path_in(lanes, x) for x in t.all("--keep")]
+    w.drop = [path_in(lanes, x) for x in t.all("--drop")]
+    for x in t.all("--keep-field") { w.keep_fields.push(field_in(lanes, x)?) }
+    for x in t.all("--drop-field") { w.drop_fields.push(field_in(lanes, x)?) }
+    w.keep_clocks = t.all("--keep-clock")
+    w.drop_clocks = t.all("--drop-clock")
+    w.keep_recordings = t.all("--keep-recording")
+    w.drop_recordings = t.all("--drop-recording")
+    w.exact = t.has("--exact")
+    w.no_layouts = t.has("--drop-layouts")
+    w.still = t.has("--still")
+    w.missing_ok = t.has("--missing-ok")
+    // Times go by what the clock says before anything's left out.
+    let all: Vec<slab.Dial> = slab.dials(parts, names, lanes)
+    let some: slab.Sifted = slab.sift(parts, mut names, mut lanes, w)?
+    let left: u64 = 0
+    for l in lanes { if l.to.role != slab.DEFINITIONS && !names[l.to.recording.to_u64()].is_layout { left += 1 } }
+    if left == 0 { fail slab.Refused { why: "That would leave nothing." } }
+
+    let (spans, clock): (Vec<(i64, i64)>, str) = ([], "")
+    if t.has("--from") || t.has("--to") {
+        let d: slab.Dial = pick_dial(all, t.one("--clock")?)?
+        let from: i64 = if t.one("--from")? is .Some(x) { moment(x, d)? } else { std.i64.MIN }
+        let end: i64 = if t.one("--to")? is .Some(x) { moment(x, d)? } else { std.i64.MAX }
+        if from >= end { fail Wrong { why: "--from has to be before --to." } }
+        if from > d.last || end <= d.first { fail Wrong { why: "There's nothing in that time. On ${d.name} it goes from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}." } }
+        spans = [(from, if end == std.i64.MAX { end } else { end - 1 })]
+        clock = d.name.clone()
+    } else if t.has("--clock") { fail Wrong { why: "--clock is for --from and --to. To keep one clock, use --keep-clock." } }
+
+    let had: u64 = 0
+    for i in 0..paths.len() { for k in parts[i].o.blocks { had += k.rows.to_u64() } }
+    let done: slab.Outcome = slab.make_files(mut parts, lanes, clock, [slab.Make { path: to.clone(), names: names.clone(), spans: move spans }], t.has("--bare"), t.has("--replace"))?
+    let f: view slab.NewFile = done.files[0]
+    slab.bench.pipes.tell(to, "Wrote ${slab.named(to)}: ${commas(f.rows)} of ${count(had, "row", "rows")}, ${size_text(f.size)}.")?
+    if f.before > 0 { notes.push("${count(f.before, "of those is", "of those are")} from before it starts, for what was already true by then.") }
+    say_adrift(lanes, done.adrift, clock, "all of them were kept", mut notes)
+    if some.unpacked.len() > 0 { notes.push("Messages need all of their fields and clocks, so these are only fields now, and can't be exported as messages again: ${some_of(some.unpacked)}.") }
+    if some.stilled.len() > 0 { notes.push("These have no clock left, so they're true the whole time now: ${some_of(some.stilled)}.") }
+    for n in notes { slab.bench.pipes.tell(to, n)? }
+}
+
+/// The path someone meant: `/a/`, `/a/**` and, if there's no other, `a` are all `/a`.
+fn path_in(lanes: Vec<slab.Lane>, typed: str) -> str {
+    let p: str = typed.clone()
+    if p.ends_with("/**") { p = p[0..p.len() - 3].clone() }
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    if p == "" { return "/" }
+    if p.starts_with("/") { return p }
+    for l in lanes { if slab.under(l.to.path, p) { return p } }
+    "/$p"
+}
+
+/// `field` or `/path:field`. There can be more of `:` in both, so it goes by which paths there are.
+fn field_in(lanes: Vec<slab.Lane>, typed: str) -> (str, str) fails { Wrong } {
+    let first: u64 = typed.len()
+    for i in 0..typed.len() {
+        if typed.byte(i) != ':' { continue }
+        first = std.num.min(first, i)
+        for l in lanes { if l.to.path.len() == i && typed.starts_with(l.to.path) { return (l.to.path.clone(), typed[i + 1..typed.len()].clone()) } }
+    }
+    if !typed.starts_with("/") { return ("", typed.clone()) }
+    if first + 1 >= typed.len() { fail Wrong { why: "`$typed` needs a field after the path, like /path:field." } }
+    (typed[0..first].clone(), typed[first + 1..typed.len()].clone())
+}
+
+pub const COMBINE: str = "slab combine FILE... -o NEW
+    --replace   write over the file if it's already there
+Files of the same recording become one recording, and different ones stay separate. What's in more than one of
+the files goes in once. A FILE can be `-`, for standard input, and NEW can be `-`, for standard output."
+
+fn combine(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { Wrong, std.os.Errno, std.sys.IoError, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let t: Typed = read_typed(a, 1, ["--out"], ["--replace"])?
+    if t.files.len() == 0 { fail Wrong { why: "Say which files to combine." } }
+    let to: str = t.need("--out", "Say what to call the new file, with -o NEW.")?
+    to = slab.bench.pipes.output(to)?
+    clear_way(to, t.has("--replace"))?
+    let notes: Vec<str> = []
+    let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
+    defer slab.close_all(move parts)
+    let (names, lanes) = slab.everything_to_copy(parts)
+    for i in 0..names.len() {
+        let mine: Vec<slab.Lane> = [l.clone() for l in lanes if l.to.recording.to_u64() == i]
+        for d in slab.dials(parts, names, mine) { if d.mixed { fail slab.Refused { why: "The clock ${d.name} of ${title(names[i])} doesn't count the same thing in all of these, so they can't be one recording." } } }
+        if names[i].name == "" && names[i].app == "" && paths.len() > 1 { notes.push("Some of these don't say which recording they're from, so they were taken to be the same one.") }
+    }
+    let done: slab.Outcome = slab.make_files(mut parts, lanes, "", [slab.Make { path: to.clone(), names: names.clone(), spans: [] }], false, t.has("--replace"))?
+    let n: u64 = 0
+    for r in names { if !r.is_layout { n += 1 } }
+    let f: view slab.NewFile = done.files[0]
+    slab.bench.pipes.tell(to, "Combined ${count(paths.len(), "file", "files")} into ${slab.named(to)}: ${count(n, "recording", "recordings")}, ${count(f.rows, "row", "rows")}, ${size_text(f.size)}.")?
+    if done.repeats > 0 { notes.push("What was in more than one of them went in once (${count(done.repeats, "row", "rows")}).") }
+    for x in notes { slab.bench.pipes.tell(to, x)? }
+}
+
+/// What to call a recording when talking about it.
+pub fn title(r: slab.Recording) -> str { if r.name != "" { r.name.clone() } else if r.app != "" { r.app.clone() } else { "the recording" } }
+
+/// Runs a command if it's one of these, and gives back the exit code.
+pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, slab.Mem } {
+    if a.len() == 0 { return .None }
+    let help: str = match a[0] { "split" => SPLIT, "filter" => FILTER, "combine" => COMBINE, "compare" => COMPARE, _ => return .None }
+    if a.len() == 1 || a.contains("--help") || a.contains("-h") {
+        if a.len() == 1 { std.sys.Stdio.eprintln(help); return .Some(2) }
+        say(help) catch { _ => return .Some(1) }
+        return .Some(0)
+    }
+    slab.give_back_early()
+    // Here 1 means that they differ, so whatever goes wrong is 2.
+    let wrong: u8 = if a[0] == "compare" { 2 } else { 1 }
+    try {
+        let code: u8 = 0
+        match a[0] { "split" => split(a)?, "filter" => filter(a)?, "combine" => combine(a)?, _ => { code = compare(a)? } }
+        .Some(code)
+    } catch {
+        Wrong { why } => { std.sys.Stdio.eprintln(why); .Some(2) },
+        slab.Refused { why } => { std.sys.Stdio.eprintln(why); .Some(wrong) },
+        slab.Damaged { .. } => { std.sys.Stdio.eprintln("One of the files is damaged${if wrong == 2 { "" } else { ", so nothing was written" }}. To see which, use `slab check FILE`, and to save what's good, `slab repair FILE REPAIRED`."); .Some(wrong) },
+        slab.Unsupported { .. } => { std.sys.Stdio.eprintln("One of the files was made by a newer version of this program."); .Some(wrong) },
+        std.os.Errno { code } => { std.sys.Stdio.eprintln(slab.bench.pipes.what_failed(a, code) ?? "${if wrong == 2 { "There's no telling" } else { "Nothing was written" }}: ${reason(code)}."); .Some(wrong) },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln(untouched(path, kind)); .Some(wrong) },
+    }
+}

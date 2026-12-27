@@ -1,0 +1,155 @@
+/// What happens to a page, and to the memory things are read into, when something in a block is damaged.
+namespace slab
+
+/// Whether nobody is using any of a kit's memory. The start of a file from far away has its arena to itself.
+fn Kit.idle(k: Kit) -> bool {
+    for i in 0..k.raw.all.len() { if k.raw.all[i].live != (if k.near.any({ x => x.arena == i }) { 1 } else { 0 }) { return false } }
+    k.out.all.all({ a => a.live == 0 })
+}
+
+/// The middle of every run of bytes a column has in the file.
+fn ColumnInfo.middles(c: ColumnInfo, mut out: Vec<u64>) {
+    if c.size > 0 { out.push(c.from + c.size.to_u64() / 2) }
+    for k in c.kids { k.middles(mut out) }
+}
+
+fn with_flip(f: Vec<u8>, at: u64, bit: u64) -> Vec<u8> { let g: Vec<u8> = f.clone(); g[at] ^= 1u8 << bit.to_u8(); g }
+
+/// Reads one column of a page. Says whether it could be, and whatever comes back has to be right.
+fn reads(p: Part, mut g: Page, c: u64, runs: Vec<(u64, u64)>, want: Column, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let l: Loaded = try { p.pull(mut g, [c], runs, false, mut kit)? } catch { Damaged { .. } => { return false }, _ => ? }
+    let (a, b): (u64, u64) = if runs.len() == 0 { (0, want.len()) } else { runs[0] }
+    let some: Column = want.like()
+    some.append(want, a, b)
+    assert l.rows_of(kit, l.tops[0], a, b).same(some)
+    kit.free(l)
+    true
+}
+
+/// Block `b` with column `bad` damaged. The rest of its page can still be read, before and after.
+fn check_rest(p: Part, b: u64, bad: u64, want: Vec<Column>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    let g: Page = p.page(p.o.blocks[b], false, mut kit)?
+    let every: Vec<u64> = [c for c in 0..want.len() if c != bad]
+    // Last, so there's something to hand back by then.
+    every.push(bad)
+    for _ in 0u64..2 {
+        let all: Option<Loaded> = try p.pull(mut g, every, [], false, mut kit)
+        assert all.is_none() && g.cols.len() == want.len()
+        assert !reads(p, mut g, bad, [], want[bad], mut kit)?
+        for c in 0..want.len() {
+            if c != bad { assert reads(p, mut g, c, [], want[c], mut kit)? }
+            // Some rows of the damaged one can be fine, if they're far enough from the damage.
+            assert reads(p, mut g, c, [(1, want[c].len() / 3)], want[c], mut kit)? || c == bad
+        }
+    }
+    kit.shut_page(g)
+    assert kit.idle()
+    let whole: Option<(Page, Loaded)> = try p.whole(p.o.blocks[b], mut kit)
+    assert whole.is_none() && kit.idle()
+}
+
+test "damage in one column leaves the rest of its page as it was, and hands all memory back" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 318
+        let tried: u64 = 0
+        for f in [mixed_file(1, 1, mut seed)?, sample(3, 2, true)?.0] {
+            let want: Vec<Vec<Column>> = all_of(f)?
+            let good: Part = Part.new(f.clone())?
+            defer Part.close(move good)
+            for b in 0..want.len() {
+                let kit: Kit = Kit.new()
+                let g: Page = good.page(good.o.blocks[b], false, mut kit)?
+                for c in 0..g.cols.len() {
+                    let at: Vec<u64> = []
+                    g.cols[c].middles(mut at)
+                    for x in at {
+                        let hurt: Vec<u8> = with_flip(f, x, x % 8)
+                        // In memory, far away, and far away with all of it in the first reply.
+                        let ways: Vec<Part> = [Part.new(hurt.clone())?, in_hand(hurt, 0)?, in_hand(hurt, PREVIEW)?]
+                        defer close_all(move ways)
+                        for p in ways { check_rest(p, b, c, want[b])?; tried += 1 }
+                    }
+                }
+            }
+        }
+        assert tried > 30
+    }
+}
+
+test "a flipped bit anywhere is noticed or does no harm, however often the same page is read" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let (f, kept) = sample(5, 6, true)?
+        let sealed: Vec<u8> = seal_front(f)?
+        // The same one all along, so nothing from one damaged copy may show up in the next.
+        let kit: Kit = Kit.new()
+        for whole in [move f, move sealed] {
+            let refused: u64 = 0
+            // Every fifth, which gets to all eight bytes of a number, and is quick enough with every check on.
+            for i in 0..(whole.len() - FILE_HEADER) / 5 {
+                let at: u64 = FILE_HEADER + i * 5
+                let q: Option<Part> = try Part.new(with_flip(whole, at, i % 8))
+                let .Some(p) = move q else { continue }
+                defer Part.close(move p)
+                for k in p.o.blocks {
+                    let b: u64 = (k.first_time / 1000).to_u64()
+                    let o: Option<Page> = try p.page(k, false, mut kit)
+                    let .Some(g) = move o else { refused += 1; continue }
+                    for _ in 0u64..2 { for c in 0..kept[b].len() { if !reads(p, mut g, c, [], kept[b][c], mut kit)? { refused += 1 } } }
+                    kit.shut_page(g)
+                }
+                assert kit.idle()
+            }
+            assert refused > 200
+        }
+    }
+}
+
+test "a stretch of time with damage in it hands back what it had read" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let f: Vec<u8> = twin(1, 0)?
+        let good: Part = Part.new(f.clone())?
+        defer Part.close(move good)
+        let kit: Kit = Kit.new()
+        let g: Page = good.page(good.o.blocks[2], false, mut kit)?
+        let bad: Vec<Part> = [Part.new(with_flip(f, g.cols[2].from + 100, 3))?]
+        defer close_all(move bad)
+        kit.shut_page(g)
+        for _ in 0u64..3 {
+            let s: Option<Option<Series>> = try series(bad, a_name("raw"), "t", std.i64.MIN, std.i64.MAX, mut kit)
+            assert s.is_none()
+            kit.shut()
+            assert kit.idle()
+        }
+        // The other field of the same blocks is all there.
+        let .Some(s) = series(bad, a_name("x"), "t", std.i64.MIN, std.i64.MAX, mut kit)? else { assert false; return }
+        assert s.n == ROWS * BLOCKS
+        Series.done(move s, mut kit)
+        kit.shut()
+        assert kit.idle()
+    }
+}
+
+test "when the start of a file can't be read again, the ones already here stay" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 99
+        let f: Vec<u8> = mixed_file(1, 1, mut seed)?
+        let parts: Vec<Part> = []
+        defer close_all(move parts)
+        for _ in 0..NEARS + 1 { parts.push(in_hand(f, PREVIEW)?) }
+        let kit: Kit = Kit.new()
+        for i in 0..NEARS { let Held { page, got, .. } = some_rows(parts[i], i, 0, mut kit, mut 0)?; kit.done(move page, move got) }
+        assert kit.near.len() == NEARS && kit.idle()
+        let (arenas, near): (u64, u64) = (kit.raw.all.len(), parts[NEARS].fd.near)
+        // More than there is.
+        parts[NEARS].fd.near = f.len() + 1
+        for _ in 0u64..3 {
+            let h: Option<Held> = try some_rows(parts[NEARS], NEARS, 0, mut kit, mut 0)
+            assert h.is_none() && kit.near.len() == NEARS && kit.idle()
+        }
+        parts[NEARS].fd.near = near
+        let Held { page, got, .. } = some_rows(parts[NEARS], NEARS, 0, mut kit, mut 0)?
+        kit.done(move page, move got)
+        assert kit.near.len() == NEARS && kit.idle() && kit.raw.all.len() == arenas
+    }
+}

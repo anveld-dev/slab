@@ -1,0 +1,151 @@
+/// The index of a finished file: opening only some of it, damage to it, and columns that lie together.
+namespace slab
+
+/// Rows on paths where one is above, next to, or only spelled like another, with clears here and there. Row IDs or not.
+fn paths_and_clears(paths: Vec<str>, ids: bool, mut seed: u64) -> Vec<u8> fails { Refused, Damaged, Unsupported } {
+    let rows: Vec<(str, str, Option<i64>, u64, u64)> = []
+    for i in 0u64..40 {
+        let clear: bool = next_rand(mut seed) % 5 == 0
+        let at: Option<i64> = if next_rand(mut seed) % 9 == 0 { .None } else { .Some((next_rand(mut seed) % 30).to_i64()) }
+        rows.push((paths[next_rand(mut seed) % paths.len()].clone(), if clear { CLEAR } else { "x" }, at, if clear { next_rand(mut seed) % 2 } else { i }, if ids { next_rand(mut seed) % 50 + 1 } else { 0 }))
+    }
+    part_of(rows, 9)?.data.clone()
+}
+
+test "opened for some paths, a file answers questions about those as it always does" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("s.slab")?
+        let paths: Vec<str> = ["/", "/cam", "/cam/left", "/cam/left/a", "/camera", "/camera/left", "/ca", "/other", "/cam\\/left"]
+        let (seed, fewer, cut) = (77u64, 0u64, 0u64)
+        for go in 0u64..60 {
+            let sealed: Vec<u8> = seal_front(paths_and_clears(paths, go % 2 == 0, mut seed)?)?
+            // Cut short, what's gone has to be the same as well.
+            if go % 5 == 4 { sealed.truncate(sealed.len() - 1 - next_rand(mut seed) % (sealed.len() / 2)) }
+            std.sys.Fs.write(path, sealed)?
+            let asked: Vec<str> = [paths[next_rand(mut seed) % paths.len()].clone(), paths[next_rand(mut seed) % paths.len()].clone()]
+            let (all, some): (Vec<Part>, Vec<Part>) = ([], [])
+            defer close_all(move all)
+            defer close_all(move some)
+            try { all.push(Part.load(path)?) } catch { Damaged { .. } => {}, _ => ? }
+            try { some.push(Part.load_for(path, asked)?) } catch { Damaged { .. } => {}, _ => ? }
+            assert all.len() == some.len()
+            if all.is_empty() { cut += 1; continue }
+            if some[0].o.blocks.len() < all[0].o.blocks.len() { fewer += 1 }
+            assert some[0].o.lost_blocks == all[0].o.lost_blocks && some[0].o.clean == all[0].o.clean && some[0].o.good_header == all[0].o.good_header
+            let (a, b): (Kit, Kit) = (Kit.new(), Kit.new())
+            for p in asked {
+                let n: Name = Name { app: "app", recording: "run", path: p.clone(), field: "x", is_layout: false }
+                for t in 0i64..32 { for above in [false, true] {
+                    let (x, y): (Option<Found>, Option<Found>) = (latest_in(all, mut a, n, "t", t, above)?, latest_in(some, mut b, n, "t", t, above)?)
+                    assert x.is_some() == y.is_some()
+                    if x is .Some(f) { if y is .Some(g) { assert f.time == g.time && f.still == g.still && f.value.same(g.value) } }
+                } }
+                let (x, y): (Option<Rows>, Option<Rows>) = (between_in(all, mut a, n, "t", std.i64.MIN, std.i64.MAX)?, between_in(some, mut b, n, "t", std.i64.MIN, std.i64.MAX)?)
+                assert x.is_some() == y.is_some()
+                if x is .Some(f) { if y is .Some(g) { assert alike(f, g) } }
+            }
+        }
+        assert fewer > 20
+    }
+}
+
+test "opened for one path, a file still knows whether all of a capture is there" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("s.slab")?
+        let sealed: Vec<u8> = seal_front(captured(5, "proven", upto(40))?)?
+        for cut in [false, true] {
+            if cut { sealed.truncate(front_of(sealed)?.stop - 1) }
+            std.sys.Fs.write(path, sealed)?
+            let (p, q): (Part, Part) = (Part.load(path)?, Part.load_for(path, ["/a"])?)
+            defer Part.close(move p)
+            defer Part.close(move q)
+            assert p.o.recordings[0].delivery() == (if cut { "unproven" } else { "proven" })
+            assert q.o.recordings == p.o.recordings && (cut || q.o.blocks.len() < p.o.blocks.len())
+        }
+    }
+}
+
+test "whatever byte of the index is wrong, the spare says the same" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let (f, _) = sample(5, 30, true)?
+        let was: Opened = open(f)?
+        let g: Vec<u8> = seal_front(f)?
+        let end: u64 = front_of(g)?.index
+        let spare: u64 = front_of(g)?.stop
+        // The version and the features say whether it can be read at all, and the reserved bytes are in the check value too.
+        for i in 0..end + g.len() - spare {
+            let at: u64 = if i < end { i } else { spare + i - end }
+            let x: Vec<u8> = g.clone()
+            x[at] ^= 1
+            let p: Part = Part.new(move x)?
+            defer Part.close(move p)
+            assert !p.o.good_header && p.o.says(was)
+        }
+        // Both of them: nothing says where anything is.
+        g[end - 1] ^= 1
+        g[g.len() - 20] ^= 1
+        assert as_any(g).why == "damaged 0"
+    }
+}
+
+/// Blocks with a clock, three big columns that can't be packed, and a small one.
+fn wide_blocks(n: u64, rows: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(78, 4)
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    let s: Schema = on_t("/wide")
+    for name in ["a", "b", "c"] { s.field(name, "", .U64) }
+    s.field("d", "", .U8)
+    let c: u32 = w.describe(s)?
+    let seed: u64 = 12
+    for i in 0..n {
+        let cols: Vec<Column> = [col(.I64, [i * rows + j for j in 0..rows])]
+        for _ in 0..3 { cols.push(col(.U64, [next_rand(mut seed) for _ in 0..rows])) }
+        cols.push(col(.U8, [next_rand(mut seed) % 256 for _ in 0..rows]))
+        let _ = w.add(c, cols)?
+    }
+    w.close()?
+    w.take()
+}
+
+test "a big column lies in one piece, and copies of such a file have everything" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, to): (str, str) = (d.join("s.slab")?, d.join("t.slab")?)
+        let f: Vec<u8> = wide_blocks(6, 50_000)?
+        let g: Vec<u8> = seal_front(f)?
+        std.sys.Fs.write(path, g)?
+        let p: Part = Part.load(path)?
+        defer Part.close(move p)
+        assert p.o.says(open(f)?) && check_file(g.clone())?.perfect()
+        // Too much in each block to come with the index: 400 KB a column.
+        let shelf: Shelf = Shelf.new()
+        for c in 1..4u64 {
+            let plan: Vec<(u64, u64)> = []
+            for k in p.o.blocks { let big: Vec<(u64, u64, u64)> = []; p.listing(k, mut shelf)?[c].bigs(mut big); assert big.len() == 1; plan.push((p.front.place(big[0].0), p.front.place(big[0].0) + big[0].1)) }
+            for i in 1..plan.len() { assert plan[i].0 >= plan[i - 1].1 && plan[i].0 - plan[i - 1].1 < 64 }
+        }
+        // All of it, some of the time, and some of the columns.
+        for (from, until, only) in [(std.i64.MIN, std.i64.MAX, false), (30_000i64, 90_000i64, false), (std.i64.MIN, std.i64.MAX, true)] {
+            let parts: Vec<Part> = [Part.load(path)?]
+            defer close_all(move parts)
+            let (names, lanes) = everything_in(parts)
+            if only { let w: Choice = Choice.new(); w.drop_fields.push(("/wide", "b")); let _ = sift(parts, mut names, mut lanes, w)? }
+            let _ = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: [(from, until)] }], false, false)?
+            assert check_file(std.sys.Fs.read(to)?)?.perfect()
+            let made: Vec<Part> = [Part.load(to)?]
+            defer close_all(move made)
+            for field in ["a", "b", "c", "d"] {
+                let n: Name = Name { app: "app", recording: "run", path: "/wide", field: field.clone(), is_layout: false }
+                let (x, y): (Option<Rows>, Option<Rows>) = (between(parts, n, "t", from, until)?, between(made, n, "t", from, until)?)
+                if only && field == "b" { assert y.is_none(); continue }
+                let (.Some(r), .Some(s)) = (x, y) else { assert false; return }
+                assert alike(r, s)
+            }
+        }
+    }
+}

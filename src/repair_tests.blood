@@ -1,0 +1,105 @@
+/// What `repair` saves of a block that's only damaged in places.
+namespace slab
+
+/// Everything on a channel by field, as (time, value) in words.
+fn values_on(p: Part, path: str) -> Map<str, Vec<str>> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Map<str, Vec<str>> = Map.new()
+    let shelf: Shelf = Shelf.new()
+    for k in p.o.blocks {
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        if s.path != path { continue }
+        let cols: Vec<Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
+        for i in s.first_value()..s.fields.len() {
+            let all: Vec<str> = out.lookup(s.fields[i].name) ?? []
+            for r in 0..cols[i].len() { all.push("${cols[0].bits(r)} ${if cols[i].is_null(r) { "-" } else if s.fields[i].kind is .Text | .Bytes { let (a, b) = cols[i].span(r); "${std.hash.crc32c(cols[i].data[a..b])}" } else { "${cols[i].bits(r)}" }}") }
+            out.insert(s.fields[i].name.clone(), all)
+        }
+    }
+    for f in out.keys_view().to_vec() { let v: Vec<str> = out.lookup(f) ?? []; v.sort(); out.insert(f.clone(), v) }
+    out
+}
+
+test "wherever one byte of a block is damaged, repairing it only loses the column that byte is in" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("repair")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("new.slab")?
+        let (good, _) = sample(5, 8, true)?
+        let o: Opened = open(good)?
+        let whole: Part = Part.new(good.clone())?
+        defer Part.close(move whole)
+        let (cuts, drops) = (0u64, 0u64)
+        for n in 2..4u64 {
+            let k: Block = o.blocks[n]
+            let s: view Schema = o.schemas[k.channel.to_u64()]
+            let cols: Vec<ColumnInfo> = o.columns(good, k)?
+            let at: u64 = k.at
+            while at < k.end() {
+                let f: Vec<u8> = good.clone()
+                f[at] ^= 32
+                // The first place in each column's values, and some of what comes before them.
+                let step: u64 = if at < k.at + HEADER + k.dir.to_u64() { 7 } else { 13 }
+                let hit: Vec<u64> = [i for i in 0..cols.len() if !honest(f, 0, cols[i])]
+                let p: Part = Remains.part(Remains { fd: Source.none(), data: f.clone(), front: Front.empty(), o: open(f)?, size: f.len(), faults: 0, torn: 0, long: f.len() })
+                defer Part.close(move p)
+                let left: Left = p.leave_bad()?
+                let some: bool = at >= k.at + HEADER + k.dir.to_u64()
+                if some && hit.is_empty() { assert left.damaged == 0; at += step; continue }
+                let _ = p.tidy(to, 9, false)?
+                assert check_file(std.sys.Fs.read(to)?)?.perfect()
+                let q: Part = Part.load(to)?
+                defer Part.close(move q)
+                assert q.o.recordings[0].is_recovered() && left.damaged == 1
+                let cut: bool = some && hit[0] >= s.first_value()
+                if cut { cuts += 1 } else { drops += 1 }
+                assert left.gone == (if cut { 0 } else { 1 }) && left.lost.len() == 1 && left.lost[0].rows == 12 && left.lost[0].path == s.path
+                assert left.lost[0].field == if cut { s.fields[hit[0]].name } else { "" }
+                for x in o.schemas {
+                    let (was, now) = (values_on(whole, x.path)?, values_on(q, x.path)?)
+                    for i in x.first_value()..x.fields.len() {
+                        let (a, b): (Vec<str>, Vec<str>) = (was.lookup(x.fields[i].name) ?? [], now.lookup(x.fields[i].name) ?? [])
+                        let less: bool = x.path == s.path && (!cut || i == hit[0])
+                        assert if less { b.len() == a.len() - 12 && !b.any({ v => !a.contains(v) }) } else { a == b }
+                    }
+                }
+                at += step
+            }
+        }
+        assert cuts > 10 && drops > 10
+    }
+}
+
+test "rows that lost the same fields go together, and clocks, marks and messages are never cut" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let (f, _) = sample(5, 12, true)?
+        let o: Opened = open(f)?
+        // The same field of three blocks, two fields of another, and a clock.
+        for x in [(0u64, 3u64), (2, 3), (4, 3), (6, 3), (6, 2), (8, 1)] { let c: Vec<ColumnInfo> = o.columns(f, o.blocks[x.0])?; assert c[x.1].size > 0; f[c[x.1].from] ^= 1 }
+        let p: Part = Part.new(f.clone())?
+        defer Part.close(move p)
+        let left: Left = p.leave_bad()?
+        assert left.damaged == 5 && left.gone == 1 && p.o.blocks.len() == 11 && p.o.schemas.len() == 4
+        assert [x.name.clone() for x in p.o.schemas[2].fields] == ["log", "sensor", "angle", "mode"] && [x.name.clone() for x in p.o.schemas[3].fields] == ["log", "sensor", "mode"]
+        assert ["${x.path} ${x.field} ${x.rows}" for x in left.lost] == ["/arm/joint raw 48", "/arm/joint angle 12", "/arm/joint  12"]
+        // One with marks, and the fix of a message.
+        for name in [FRAME, KEYFRAME, FIX] {
+            let w: Writer = Writer.new(6, 8)
+            let s: Schema = Schema.new("/x")
+            s.clock("t"); s.field(name, "", .U64); s.field("a", "", .U64); s.field("b", "", .U64)
+            if name == FIX { s.message = .Some(Message { definition: 0, encoding: "cdr", rules: 0 }) }
+            let _ = w.describe(s)?
+            let seed: u64 = 5
+            let v: Vec<u64> = [next_rand(mut seed) for _ in 0..9]
+            let _ = w.add(0, [col(.I64, [i for i in 0u64..9]), col(.U64, v), col(.U64, v), col(.U64, v)])?
+            w.close()?
+            let g: Vec<u8> = w.take()
+            let o: Opened = open(g)?
+            g[o.columns(g, o.blocks[0])?[3].from] ^= 1
+            let p: Part = Part.new(move g)?
+            defer Part.close(move p)
+            let left: Left = p.leave_bad()?
+            assert left.gone == if name == FIX { 0 } else { 1 }
+            if name == FIX { assert [x.name.clone() for x in p.o.schemas[1].fields] == ["t", "a"] && p.o.schemas[1].message.is_none() }
+        }
+    }
+}

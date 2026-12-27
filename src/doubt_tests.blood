@@ -1,0 +1,60 @@
+/// Whoever asks for the last reading of a moment has to say so if two of them came at once and nobody knows the order.
+/// Autopsy has the same test for its own files, and one that asks every command.
+namespace slab
+
+/// Files that ask what the last reading was and don't mention doubt themselves, and why that's all right. Everything else has to.
+/// Before adding one, look at who shows its answers.
+fn excused() -> Vec<(str, str)> {
+    let timing: str = "It only measures how long reading takes."
+    let plain: str = "It's a slower or older way of reading that only timings and tests use. Whoever wants to know asks `doubt_at`."
+    [
+        ("bench.blood", timing.clone()),
+        ("bench_memory.blood", move timing),
+        ("cloud.blood", plain.clone()),
+        ("memory.blood", plain.clone()),
+        ("table.blood", plain.clone()),
+        ("par.blood", plain),
+        ("track_clears.blood", "It's a part of `track_rows`, which has the doubt."),
+        ("video.blood", "It's for timings and Autopsy's video program, which asks about all the frames a picture builds on."),
+    ]
+}
+
+/// Whether a line of code calls one of the functions that settle which row was the last.
+fn asks_for_the_last(line: str) -> bool {
+    let l: str = line.trim()
+    if l.starts_with("//") || l.starts_with("fn ") || l.starts_with("pub fn ") || l.starts_with("priv fn ") { return false }
+    for w in ["latest(", "latest_in(", "last_row(", "last_of(", "last_seen(", "between(", "between_in(", "rows_at(", "track_rows(", "track_clears(", "places(", "places_in(", "series(", "series_in("] {
+        let from: u64 = 0
+        while try { l.find_from(w, from)? } is .Ok(at) {
+            let c: u8 = if at == 0 { ' ' } else { l.byte(at - 1) }
+            if !(c == '_' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return true }
+            from = at + 1
+        }
+    }
+    false
+}
+
+/// Whether a line of code has to do with doubt.
+fn minds_doubt(line: str) -> bool {
+    let l: str = line.trim()
+    !l.starts_with("//") && ["blur", "doubt", "Contest", "IN_DOUBT", ".sure(", "may_not_be_there("].any({ w => l.contains(w) })
+}
+
+test "doubt: whatever asks for the last reading of a moment minds the doubt, or says why not" {
+    provide { std.sys.Host } {
+        let known: Vec<(str, str)> = excused()
+        let (wrong, seen): (Vec<str>, u64) = ([], 0)
+        let here: str = if std.sys.Fs.exists("src/last.blood")? { "src" } else { "." }
+        for e in std.sys.Fs.list(here)? {
+            if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") { continue }
+            let lines: Vec<str> = std.sys.Fs.read_text("$here/${e.name}")?.lines()
+            let bare: bool = lines.any({ l => asks_for_the_last(l) }) && !lines.any({ l => minds_doubt(l) })
+            if bare { seen += 1 }
+            let excuse: bool = known.any({ k => k.0 == e.name })
+            if bare && !excuse { wrong.push("${e.name} asks for the last reading of a moment and says nothing of doubt. See last.blood.") }
+            if !bare && excuse { wrong.push("${e.name} is excused and needn't be.") }
+        }
+        for w in wrong { std.sys.Stdio.eprintln(w) }
+        assert wrong.is_empty() && seen > 7
+    }
+}

@@ -1,0 +1,73 @@
+/// When a displayed field was cleared, to go with its rows from `track_rows`.
+namespace slab
+
+/// Every moment on this clock at which a clear counts, oldest first: on the field's own path, or on one above that says it
+/// reaches down. If there's a value at the same moment, the row ID says which of the two is last, or where it's written.
+/// Clears without a clock aren't at any moment. All of this is how `rules_read.blood` has it for a check, except that here
+/// the recording can be in several files.
+pub fn track_clears(parts: Vec<Part>, n: Name, clock: str, mut kit: Kit) -> Vec<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !parts.any({ p => p.clears }) { return [] }
+    let all: Vec<Rank> = []
+    let at: Name = n.at(CLEAR)
+    let own: bool = true
+    loop {
+        for x in places(parts, at, clock) { if !x.still { clears_in(parts, x, own, mut kit, mut all)? } }
+        own = false
+        let .Some(up) = parent(at.path) else { break }
+        at.path = up
+    }
+    if all.is_empty() { return [] }
+    all.sort_by { a, b => if a.after(b) { .Greater } else if b.after(a) { .Less } else { .Equal } }
+    let last: Vec<Rank> = []
+    for x in all { if last.len() > 0 && last[last.len() - 1].t == x.t { last[last.len() - 1] = x } else { last.push(x) } }
+    let beaten: Vec<bool> = Vec.filled(last.len(), false)
+    // Values from before a cut are only there to be looked up. They aren't readings of this stretch.
+    for x in places(parts, n, clock) { if !x.still && !parts[x.part].o.schema_of(x.block).note(BEFORE).is_some() { values_after(parts, x, last, mut kit, mut beaten)? } }
+    [last[i].t for i in 0..last.len() if !beaten[i]]
+}
+
+/// The clears in a block. Above the field's own path only those that say yes.
+fn clears_in(parts: Vec<Part>, x: Place, own: bool, mut kit: Kit, mut out: Vec<Rank>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let cols: Vec<Column> = ranked(parts, x, mut kit)?
+    for i in 0..cols[0].len() { if !cols[0].is_null(i) && !cols[1].is_null(i) && (own || says_yes(cols[1], i)) { out.push(rank_in(cols, x, i)) } }
+}
+
+/// Finds the clears that aren't after a value in this block, at the same moment. In one row, the value counts.
+fn values_after(parts: Vec<Part>, x: Place, clears: Vec<Rank>, mut kit: Kit, mut beaten: Vec<bool>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let first: u64 = clear_from(clears, x.lo)
+    if first == clears.len() || clears[first].t > x.hi { return }
+    let cols: Vec<Column> = ranked(parts, x, mut kit)?
+    for i in 0..cols[0].len() {
+        if cols[0].is_null(i) || cols[1].is_null(i) { continue }
+        let t: i64 = cols[0].bits(i).to_i64()
+        let k: u64 = clear_from(clears, t)
+        if k < clears.len() && clears[k].t == t && !clears[k].after(rank_in(cols, x, i)) { beaten[k] = true }
+    }
+}
+
+fn Opened.schema_of(o: view Opened, block: u64) -> view Schema from { o } { o.schemas[o.blocks[block].channel.to_u64()] }
+
+/// The first clear at or after `t`.
+fn clear_from(all: Vec<Rank>, t: i64) -> u64 {
+    let (a, b): (u64, u64) = (0, all.len())
+    while a < b { let m: u64 = (a + b) / 2; if all[m].t < t { a = m + 1 } else { b = m } }
+    a
+}
+
+/// A block's clock and the column that's asked for, and its row IDs if it has them.
+fn ranked(parts: Vec<Part>, x: Place, mut kit: Kit) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let k: Block = parts[x.part].o.blocks[x.block]
+    let s: view Schema = parts[x.part].o.schema_of(x.block)
+    let want: Vec<u64> = [x.clock, x.column]
+    if s.ids { want.push(s.clocks.to_u64()); want.push(s.clocks.to_u64() + 1) }
+    let g: Page = kit.open(parts, x.part, x.block)?
+    let l: Loaded = parts[x.part].pull(mut g, want, [], false, mut kit)?
+    let out: Vec<Column> = [l.rows_of(kit, l.tops[j], 0, k.rows.to_u64()) for j in 0..want.len()]
+    kit.close(move g, move l)
+    out
+}
+
+fn rank_in(cols: Vec<Column>, x: Place, i: u64) -> Rank {
+    let ids: bool = cols.len() > 2
+    Rank { t: cols[0].bits(i).to_i64(), hi: if ids { cols[2].bits(i) } else { 0 }, lo: if ids { cols[3].bits(i) } else { 0 }, place: (x.part << 32) + x.block, row: i }
+}

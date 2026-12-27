@@ -1,0 +1,152 @@
+namespace slab.journal
+
+/// Three commits: one line and its end, two and theirs, and one more.
+fn sample(path: str) needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { slab.Refused, std.sys.IoError, std.os.Errno } {
+    let j: Journal = create(path, "{\"news\":\"start\"}")?
+    defer Journal.close(move j)
+    for x in ["one", "two thr\u{e9}\u{e9}", "four"] {
+        for w in x.split(" ") { let _ = j.put("{\"news\":\"$w\"}") }
+        let _ = j.put("{\"news\":\"read\"}")
+        j.commit()?
+    }
+}
+
+/// Reads a journal the way a follower does, and takes off what wasn't finished. Gives back what was in it.
+fn recovered(path: str) -> (Vec<str>, u64) needs { std.sys.Fs, std.os.Libc } fails { slab.Refused, std.sys.IoError } {
+    let j: Journal = open(path)?
+    defer Journal.close(move j)
+    let (kept, some): (Vec<str>, Vec<str>) = ([], [])
+    while j.next()? is .Some(l) {
+        assert l.seq == kept.len() + some.len()
+        some.push(l.body.clone())
+        if l.seq == 0 || l.body.contains("read") { j.keep(); for s in move some { kept.push(s) }; some = [] }
+    }
+    let cut: u64 = j.cut()?
+    let _ = j.put("{\"news\":\"read\",\"more\":1}")
+    j.commit()?
+    (move kept, cut)
+}
+
+/// Why it can't be gone on with. Empty if it can.
+fn refused(path: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    try { let _ = recovered(path)?; "" } catch { slab.Refused { why } => why, std.sys.IoError { .. } => "a file error" }
+}
+
+fn commit_fails(mut j: Journal) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let _ = j.put("{\"news\":\"read\"}")
+    try { j.commit()?; false } catch { slab.Refused { .. } => true }
+}
+
+test "journal: a write that was cut off anywhere is taken back to the last commit, and nothing else is lost" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("slab-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (path, cut): (str, str) = (tmp.join("whole")?, tmp.join("cut")?)
+        sample(path)?
+        let all: Vec<u8> = std.sys.Fs.read(path)?
+        let (ends, bodies): (Vec<u64>, Vec<str>) = ([], [])
+        let at: u64 = 0
+        for l in std.bytes.to_str(all)?.lines() {
+            at += l.len() + 1
+            bodies.push("${l[0..l.find(NUMBER)?]}}")
+            if ends.is_empty() || l.contains("read") { ends.push(at) }
+        }
+        assert at == all.len() && ends.len() == 4 && bodies.len() == 8
+        for n in ends[0]..all.len() + 1 {
+            std.sys.Fs.write(cut, all.slice(0, n))?
+            let good: u64 = 0
+            for e in ends { if e <= n { good = e } }
+            let (kept, lost) = recovered(cut)?
+            assert lost == n - good
+            assert kept == bodies.slice(0, [1u64, 3, 6, 8][ends.find_index({ e => e == good }) ?? 9])
+            // What was good is still there, byte for byte, and it can be read again with what was added.
+            assert std.sys.Fs.read(cut)?[0..good] == all[0..good]
+            if n % 16 == 0 { assert recovered(cut)?.0.len() == kept.len() + 1 }
+        }
+        // The file system may have made room for a write that never got there.
+        for n in [1u64, 700, 300_000] {
+            let blank: Vec<u8> = all.clone()
+            blank.push_bytes(Vec.zeroed_u8(n))
+            std.sys.Fs.write(cut, blank)?
+            assert recovered(cut)?.1 == n
+        }
+        // The first line gets its name with everything in it, so half of one isn't ours.
+        std.sys.Fs.write(cut, all.slice(0, ends[0] - 1))?
+        assert refused(cut).contains("Nothing was changed")
+        assert std.sys.Fs.read(cut)? == all.slice(0, ends[0] - 1)
+    }
+}
+
+test "journal: a changed byte is never taken for an unfinished write, or read as something else" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("slab-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (path, hurt): (str, str) = (tmp.join("whole")?, tmp.join("hurt")?)
+        sample(path)?
+        let all: Vec<u8> = std.sys.Fs.read(path)?
+        for at in 0..all.len() - 1 {
+            for bit in [1u8, 32, 128] {
+                let b: Vec<u8> = all.clone()
+                b[at] = b[at] ^ bit
+                std.sys.Fs.write(hurt, b)?
+                assert refused(hurt).contains("Nothing was changed")
+                assert std.sys.Fs.read(hurt)? == b
+            }
+        }
+        // Whole lines that are gone, twice there, or in another order.
+        let lines: Vec<str> = std.bytes.to_str(all)?.trim().split("\n")
+        for order in ["0124567", "012234567", "01243567", "1234567"] {
+            std.sys.write_text(hurt, "${std.text.join([lines[(c - '0').to_u64()].clone() for c in std.bytes.of_str(order)], "\n")}\n")?
+            assert refused(hurt).contains("Nothing was changed")
+        }
+        // A file of something else, with and without an end to its line.
+        for other in ["hello\n", "{\"news\":\"start\"}\n", "\n"] { std.sys.write_text(hurt, other)?; assert refused(hurt).contains("Nothing was changed") }
+        std.sys.Fs.write(hurt, Vec.filled(3_000_000, 'x'))?
+        assert refused(hurt).contains("Nothing was changed")
+    }
+}
+
+test "journal: one writer, one file, and never in the place of another" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("slab-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (path, link): (str, str) = (tmp.join("j")?, tmp.join("link")?)
+        assert refused(path).contains("isn't there")
+        {
+            let j: Journal = create(path, "{\"news\":\"start\"}")?
+            defer Journal.close(move j)
+            // It's locked from the moment it has a name.
+            assert refused(path).contains("is in use")
+            let again: Option<()> = try sample(path)
+            assert again.is_none()
+            let _ = j.put("{\"news\":\"read\"}")
+            j.commit()?
+            // No drafts are left lying around.
+            assert std.sys.Fs.list(tmp.path())?.len() == 1
+            // Someone else writes to it.
+            let before: Vec<u8> = std.sys.Fs.read(path)?
+            let more: Vec<u8> = before.clone()
+            more.push('x')
+            std.sys.Fs.write(path, more)?
+            assert commit_fails(mut j)
+            std.sys.Fs.write(path, before)?
+        }
+        assert recovered(path)?.0.len() == 2
+        std.os.symlink(path, link)?
+        assert refused(link).contains("is a link")
+        assert refused(tmp.path()) != ""
+        {
+            let j: Journal = open(path)?
+            defer Journal.close(move j)
+            while j.next()? is .Some(_) { j.keep() }
+            assert j.cut()? == 0
+            let _ = j.put("{\"news\":\"read\"}")
+            // The name goes to another file with the same bytes.
+            let same: Vec<u8> = std.sys.Fs.read(path)?
+            std.os.unlink(path)?
+            assert commit_fails(mut j)
+            std.sys.Fs.write(path, same)?
+            assert commit_fails(mut j)
+        }
+    }
+}

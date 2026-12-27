@@ -1,0 +1,1354 @@
+/// The container: a run of blocks that each know which file they belong to and where.
+///
+///     file header | schema | data | data | index part | data | ... | index part | list of parts | end
+///
+/// Every block starts with a 40-byte header holding the file's random ID and the block's own
+/// position, so bytes left over from another file, or a recording stored inside a recording, are
+/// never mistaken for this file's data. Then comes a small directory with its own checksum, then
+/// the small runs of bytes, 16 KB at most each, and last the big ones:
+///
+///     header | directory | times, IDs, lengths, short columns | zeros | big run | zeros | big run
+///
+/// The first three are one read, and say where everything in the big runs is. Big runs start on a
+/// multiple of 64 bytes and have a check value for every 16 KB, so a single picture can be read and
+/// checked on its own. Nothing is ever rewritten.
+namespace slab
+
+/// "SLAB", between what gives away that a file isn't text, or was copied as if it were.
+pub const MAGIC: [u8; 8] = [0x89, 83, 76, 65, 66, 13, 10, 26]
+pub const MAJOR: u16 = 1
+/// `MAGIC`, major and minor version, features a reader must know, file ID, zeros, checksum.
+pub const FILE_HEADER: u64 = 32
+pub const HEADER: u64 = 40
+priv const BLOCK_MAGIC: u32 = 0xA7B1_0C5F
+pub const DATA: u8 = 1
+pub const INDEX: u8 = 2
+pub const END: u8 = 3
+pub const SCHEMA: u8 = 4
+pub const LIST: u8 = 5
+pub const RECORDING: u8 = 6
+priv const HAS_RANGE: u8 = 1
+priv const HAS_NULLS: u8 = 2
+priv const SORTED: u8 = 4
+/// The column isn't as long as the one it's in, so its length is given.
+priv const COUNTED: u8 = 8
+priv const ALL_NULL: u8 = 16
+/// The bytes are with the big runs.
+priv const BIG: u8 = 32
+priv const DATA_FIXED: u64 = 31
+/// Every this many bytes of a run have their own check value.
+pub const PIECE: u64 = 16_384
+priv const LINE: u64 = 64
+priv const MAX_DEPTH: u64 = 16
+priv const PART_FIXED: u64 = 36
+priv const END_SIZE: u64 = 68
+priv const LISTED: u64 = 12
+priv const MAX_DIR: u64 = 16_777_216
+/// As many channels, or recordings, as a file can have.
+priv const MAX_GAP: u32 = 1_048_575
+priv const MAX_PART: u64 = 67_108_864
+
+/// The file is from a newer version, or needs a feature this reader doesn't have.
+@derive(Copy, Eq, Show)
+pub struct Unsupported { pub major: u16, pub features: u32 }
+
+/// The writer won't store this, because a reader couldn't trust it.
+pub struct Refused { pub why: str }
+
+/// One value per row, or one of the values nested in it.
+@derive(Eq)
+pub struct Field {
+    pub name: str
+    pub unit: str
+    pub kind: Kind
+    /// `Fixed` only: how many values each row has.
+    pub size: u32
+    /// Anything else worth keeping, such as what the value means or its type in another format.
+    pub notes: Vec<(str, str)>
+    /// What's inside a list, vector, struct or union.
+    pub kids: Vec<Field>
+}
+
+pub fn Field.new(name: str, unit: str, kind: Kind) -> Field { Field { name: name.clone(), unit: unit.clone(), kind, size: 0, notes: [], kids: [] } }
+
+pub fn Field.note(f: Field, key: str) -> Option<str> {
+    for n in f.notes { if n.0 == key { return .Some(n.1.clone()) } }
+    .None
+}
+
+/// Units for clocks. All of them are whole numbers.
+pub const UNIX: str = "unix ns"
+pub const ELAPSED: str = "ns"
+pub const COUNT: str = "count"
+
+/// One recording, or one saved screen layout. A file can hold several, and files whose `app` and
+/// `name` match are parts of the same one.
+@derive(Eq)
+pub struct Recording { pub app: str, pub name: str, pub is_layout: bool, pub notes: Vec<(str, str)> }
+
+/// What one channel holds. If the fields change mid-recording, or some rows only have some of them,
+/// describe the path again and use the new channel number.
+@derive(Eq)
+pub struct Schema {
+    pub channel: u32
+    pub path: str
+    /// Which of the file's recordings it belongs to.
+    pub recording: u32
+    /// How many of the first fields are clocks: `i64`, with one of the units above. The first is
+    /// the main one. None at all means the rows are true for the whole recording.
+    pub clocks: u32
+    /// The two fields after the clocks are a row's ID, as two `u64`. When rows share a moment, the
+    /// highest ID is the latest. Without IDs, it's the last one written.
+    pub ids: bool
+    pub fields: Vec<Field>
+    pub notes: Vec<(str, str)>
+    /// What it's for, see `role.blood`. Only channels with role 0 answer questions about a path.
+    pub role: u8
+    /// Set when its rows were messages in some other format, see `message.blood`.
+    pub message: Option<Message>
+    /// Things a newer version said about it, kept so that copying the file doesn't lose them.
+    pub more: Vec<(u8, Vec<u8>)>
+}
+
+pub fn Schema.new(path: str) -> Schema { Schema { channel: 0, path: path.clone(), recording: 0, clocks: 0, ids: false, fields: [], notes: [], role: READINGS, message: .None, more: [] } }
+
+pub fn Schema.clock(mut s: Schema, name: str) { s.fields.push(Field.new(name, ELAPSED, .I64)); s.clocks += 1 }
+
+pub fn Schema.field(mut s: Schema, name: str, unit: str, kind: Kind) { s.fields.push(Field.new(name, unit, kind)) }
+
+pub fn Schema.kinds(s: Schema) -> Vec<Kind> {
+    let out: Vec<Kind> = []
+    for f in s.fields { out.push(f.kind) }
+    out
+}
+
+/// The first field that isn't a clock or an ID.
+pub fn Schema.first_value(s: Schema) -> u64 { s.clocks.to_u64() + (if s.ids { 2 } else { 0 }) }
+
+/// Where a field is, leaving out clocks and IDs: a field can have the same name as one of those.
+pub fn Schema.find(s: Schema, name: str) -> Option<u64> {
+    for i in s.first_value()..s.fields.len() { if s.fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Schema.find_clock(s: Schema, name: str) -> Option<u64> {
+    for i in 0..s.clocks.to_u64() { if s.fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// One data block, as the index knows it. Its columns are listed in the block's own directory.
+@derive(Copy)
+pub struct Block {
+    pub at: u64
+    pub seq: u64
+    pub first_time: i64
+    pub last_time: i64
+    /// It has no clock. Both times are 0.
+    pub still: bool
+    pub channel: u32
+    pub rows: u32
+    pub dir: u32
+    pub body: u32
+    /// How much of the body is short runs, which come first.
+    pub small: u32
+    /// Where this block's column ranges start in `Opened.ranges`.
+    pub ranges: u64
+}
+
+/// The header, the directory and the short runs.
+pub fn Block.head(b: Block) -> u64 { HEADER + b.dir.to_u64() + b.small.to_u64() }
+
+@inline pub fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// How many check values a run of bytes has.
+@inline pub fn pieces(size: u64) -> u64 { (size + PIECE - 1) / PIECE }
+
+pub fn Block.end(b: Block) -> u64 { b.at + HEADER + b.dir.to_u64() + b.body.to_u64() }
+
+/// Where a column is in a block, and how to unpack it. Its kids come straight after it.
+pub struct ColumnInfo {
+    pub kind: Kind
+    /// How many values.
+    pub count: u32
+    /// `Fixed` only: how many values each row has.
+    pub each: u32
+    pub tag: u8
+    pub has_range: bool
+    pub has_nulls: bool
+    pub all_null: bool
+    /// Never goes down, so it can be searched by halves.
+    pub sorted: bool
+    /// The value for `CONST`, or the first value and the step for `LINEAR`.
+    pub a: u64
+    pub b: u64
+    pub from: u64
+    pub size: u32
+    /// Where its check values are in the file, 8 bytes each.
+    pub sums: u64
+    /// With the big runs.
+    pub big: bool
+    /// Exact smallest and largest value as raw bits, leaving out nulls and NaN. For lists and
+    /// vectors, of all the numbers inside. Only outermost columns have it.
+    pub lo: u64
+    pub hi: u64
+    pub kids: Vec<ColumnInfo>
+}
+
+/// The kind of number `lo` and `hi` are.
+pub fn ColumnInfo.plots(c: ColumnInfo) -> Kind {
+    if c.kind is .List | .Fixed { c.kids[0].plots() } else if c.kind.width() > 0 { c.kind } else { .Text }
+}
+
+/// All it holds once unpacked, nested values included.
+pub fn ColumnInfo.room(c: ColumnInfo) -> u64 {
+    let t: u64 = c.count.to_u64() * (c.kind.stored().width() + (if c.has_nulls { 1 } else { 0 }))
+    for k in c.kids { t += k.room() }
+    t
+}
+
+pub struct Writer {
+    /// Bytes not yet handed to the disk. The owner drains it with `take`.
+    pub out: Vec<u8>
+    /// File size once everything in `out` is written.
+    pub written: u64
+    pub id: u64
+    pub schemas: Vec<Schema>
+    pub recordings: Vec<Recording>
+    seq: u64
+    prev_index: u64
+    covered: u64
+    pending: Vec<u8>
+    pending_n: u32
+    pending_seq: u64
+    hints: Map<u64, Hint>
+    /// How many rows the chunk had that each channel's hints are from.
+    taught: Map<u32, u32>
+    /// How hard to pack: 64 when there's time, less while recording.
+    pub depth: u64
+    index_every: u32
+    /// Where each index part is and how big, for the list at the end. 12 bytes each.
+    parts: Vec<u8>
+    /// Message definitions already in the file.
+    defined: Vec<u64>
+    /// Reusable codec scratch for single-threaded `Writer.add` and index compression.
+    scratch: PackScratch
+}
+
+/// `id` must be random: it is what ties blocks to this file.
+pub fn Writer.new(id: u64, index_every: u32) -> Writer {
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    out.push_u16_le(MAJOR)
+    out.push_u16_le(0)
+    out.push_u32_le(0)
+    out.push_u64_le(id)
+    out.push_u32_le(0)
+    let crc: u32 = std.hash.crc32c(out)
+    out.push_u32_le(crc)
+    Writer { out, written: FILE_HEADER, id, schemas: [], recordings: [], seq: 0, prev_index: 0, covered: FILE_HEADER, pending: [], pending_n: 0, pending_seq: 0, hints: Map.new(), taught: Map.new(), depth: 64, index_every, parts: [], defined: [], scratch: PackScratch.new() }
+}
+
+/// Makes room for about this many more bytes, so `out` needn't grow a bit at a time.
+pub fn Writer.expect(mut w: Writer, bytes: u64) needs { Mem } {
+    let room: Vec<u8> = roomy(w.out.len() + bytes)
+    room.clear()
+    room.push_bytes(w.out)
+    w.out = move room
+}
+
+/// Everything encoded since the last call.
+pub fn Writer.take(mut w: Writer) -> Vec<u8> { std.mem.take(mut w.out) }
+
+/// The same, and gives the writer a buffer to go on with that already has its memory.
+pub fn Writer.swap(mut w: Writer, move b: Vec<u8>) -> Vec<u8> { b.clear(); std.mem.replace(mut w.out, move b) }
+
+fn size32(n: u64) -> u32 fails { Refused } {
+    if n > std.u32.MAX.to_u64() { fail Refused { why: "over 4 GB in one block" } }
+    n.to_u32()
+}
+
+/// `dir` gets its checksum added here.
+fn Writer.push_block(mut w: Writer, kind: u8, mut dir: Vec<u8>, body: [u8]) fails { Refused } { w.push_parts(kind, mut dir, body, 0, [])? }
+
+/// The same for a body in two parts, with some zeros between them.
+fn Writer.push_parts(mut w: Writer, kind: u8, mut dir: Vec<u8>, body: [u8], gap: u64, rest: [u8]) fails { Refused } {
+    dir.push_u32_le(std.hash.crc32c(dir))
+    let body_len: u32 = size32(body.len + gap + rest.len)?
+    if dir.len() > MAX_DIR { fail Refused { why: "too many columns" } }
+    let h: Vec<u8> = Vec.with_capacity<u8>(HEADER)
+    h.push_u32_le(BLOCK_MAGIC)
+    h.push(kind)
+    h.push(0)
+    h.push_u16_le(0)
+    h.push_u64_le(w.id)
+    h.push_u64_le(w.written)
+    h.push_u32_le(size32(w.seq)?)
+    h.push_u32_le(dir.len().to_u32())
+    h.push_u32_le(body_len)
+    h.push_u32_le(std.hash.crc32c(h))
+    w.out.push_bytes(h)
+    w.out.push_bytes(dir)
+    w.out.push_bytes(body)
+    w.out.resize_u8(w.out.len() + gap, 0)
+    w.out.push_bytes(rest)
+    w.written += HEADER + dir.len() + body.len + gap + rest.len
+    w.seq += 1
+}
+
+fn push_text(mut b: Vec<u8>, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn push_notes(mut b: Vec<u8>, notes: Vec<(str, str)>) {
+    b.push_u32_le(notes.len().to_u32())
+    for n in notes { push_text(mut b, n.0); push_text(mut b, n.1) }
+}
+
+fn push_field(mut b: Vec<u8>, f: Field) {
+    b.push(f.kind.code())
+    push_text(mut b, f.name)
+    push_text(mut b, f.unit)
+    push_notes(mut b, f.notes)
+    if f.kind is .Fixed { b.push_u32_le(f.size) }
+    if f.kind.nests() { b.push_u16_le(f.kids.len().to_u16()); for k in f.kids { push_field(mut b, k) } }
+}
+
+fn push_schema(mut b: Vec<u8>, s: Schema) {
+    b.push_u32_le(s.channel)
+    b.push_u32_le(s.recording)
+    b.push_u32_le(s.clocks)
+    b.push(if s.ids { 1 } else { 0 })
+    push_text(mut b, s.path)
+    b.push_u32_le(s.fields.len().to_u32())
+    for f in s.fields { push_field(mut b, f) }
+    push_notes(mut b, s.notes)
+    // The rest is only there when it's needed: a code, a length, then that many bytes.
+    if s.role != READINGS { push_extra(mut b, EXTRA_ROLE, [s.role]) }
+    if s.message is .Some(m) { push_extra(mut b, EXTRA_MESSAGE, m.packed()) }
+    for x in s.more { push_extra(mut b, x.0, x.1) }
+}
+
+priv const EXTRA_ROLE: u8 = 1
+priv const EXTRA_MESSAGE: u8 = 2
+
+fn push_extra(mut b: Vec<u8>, code: u8, body: [u8]) { b.push(code); b.push_u32_le(body.len.to_u32()); b.push_bytes(body) }
+
+/// The schema as bytes, to tell two apart.
+pub fn Schema.packed(s: Schema) -> Vec<u8> { let b: Vec<u8> = []; push_schema(mut b, s); b }
+
+/// A field a reader can take: sensible sizes, and not nested too deep.
+fn sound(f: Field, depth: u64) -> bool {
+    if depth > MAX_DEPTH { return false }
+    let ok: bool = match f.kind { .List => f.kids.len() == 1, .Fixed => f.kids.len() == 1 && f.size > 0, .Struct => f.kids.len() > 0 && f.kids.len() < 65536, .Union => f.kids.len() > 0 && f.kids.len() < 256, _ => f.kids.len() == 0 }
+    if !ok { return false }
+    for k in f.kids { if !sound(k, depth + 1) { return false } }
+    true
+}
+
+fn Schema.sound(s: Schema) -> bool {
+    let n: u64 = s.fields.len()
+    if n == 0 || n > 65535 || s.clocks.to_u64() > n || s.first_value() > n { return false }
+    for k in 0..s.clocks.to_u64() { if !(s.fields[k].kind is .I64) { return false } }
+    if s.ids { for k in s.clocks.to_u64()..s.first_value() { if !(s.fields[k].kind is .U64) { return false } } }
+    for f in s.fields { if !sound(f, 1) { return false } }
+    for x in s.more { if x.0 <= EXTRA_MESSAGE { return false } }
+    s.fits_role()
+}
+
+/// Adds a channel and returns its number.
+pub fn Writer.describe(mut w: Writer, s: Schema) -> u32 fails { Refused } {
+    if !s.sound() { fail Refused { why: "clocks must be i64, IDs u64, nesting at most 16 deep, fields at most 65,535, and a channel with a role needs that role's fields" } }
+    if s.recording.to_u64() >= std.num.max(w.recordings.len(), 1) { fail Refused { why: "unknown recording" } }
+    if w.schemas.len() > MAX_GAP.to_u64() { fail Refused { why: "over a million channels" } }
+    let mine: Schema = s.clone()
+    mine.channel = w.schemas.len().to_u32()
+    let dir: Vec<u8> = []
+    push_schema(mut dir, mine)
+    let raw: Vec<u8> = dir.clone()
+    w.push_block(SCHEMA, mut dir, [])?
+    w.remember(SCHEMA, dir.len().to_u32(), 0, raw)?
+    let id: u32 = mine.channel
+    w.schemas.push(move mine)
+    id
+}
+
+/// The recording as bytes, which `read_recording` reads.
+fn Recording.packed(r: Recording, n: u32) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(n)
+    b.push(if r.is_layout { 1 } else { 0 })
+    push_text(mut b, r.app)
+    push_text(mut b, r.name)
+    push_notes(mut b, r.notes)
+    b
+}
+
+/// Names a recording and returns its number. Naming one again replaces what was said before.
+/// A file that never does this holds one recording, with no name.
+pub fn Writer.record(mut w: Writer, r: Recording, again: Option<u32>) -> u32 fails { Refused } {
+    let n: u32 = again ?? w.recordings.len().to_u32()
+    if n.to_u64() > w.recordings.len() || n > MAX_GAP { fail Refused { why: "unknown recording" } }
+    let dir: Vec<u8> = r.packed(n)
+    let raw: Vec<u8> = dir.clone()
+    w.push_block(RECORDING, mut dir, [])?
+    w.remember(RECORDING, dir.len().to_u32(), 0, raw)?
+    if n.to_u64() < w.recordings.len() { w.recordings[n.to_u64()] = r.clone() } else { w.recordings.push(r.clone()) }
+    n
+}
+
+/// Smallest and largest value as raw bits, or nothing if every value is null or NaN.
+fn range_of(c: Column, n: u64) -> Option<(u64, u64)> {
+    let w: u64 = c.kind.width()
+    if w == 0 || n == 0 { return .None }
+    if c.repr == REPR_CONST {
+        if c.kind.is_float() || c.kind is .F16 {
+            let x: f64 = plot_value(c.kind, c.repr_a)
+            return if x != x { .None } else { .Some((c.repr_a, c.repr_a)) }
+        }
+        let v: u64 = if c.kind.is_signed() { widen(c.kind, c.repr_a) } else { c.repr_a }
+        return .Some((v, v))
+    }
+    if c.repr == REPR_LINEAR {
+        let last: u64 = linear_end(c.repr_a, c.repr_b, n)
+        return if c.repr_b.to_i64() >= 0 { .Some((c.repr_a, last)) } else { .Some((last, c.repr_a)) }
+    }
+    if c.valid.len() == 0 { if bounds(c.kind, c.data, n) is .Some(r) { return r } }
+    let any: bool = false
+    let nulls: bool = c.valid.len() > 0
+    if c.kind.is_float() || c.kind is .F16 {
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        let li: u64 = 0
+        let hi_i: u64 = 0
+        for i in 0..n {
+            if nulls && c.valid[i] == 0 { continue }
+            let x: f64 = plot_value(c.kind, bits_at(c.data, i, w))
+            if x != x { continue }
+            if !any { lo = x; hi = x; li = i; hi_i = i; any = true; continue }
+            if x < lo { lo = x; li = i }
+            if x > hi { hi = x; hi_i = i }
+        }
+        return if any { .Some((bits_at(c.data, li, w), bits_at(c.data, hi_i, w))) } else { .None }
+    }
+    if c.kind.is_signed() {
+        let lo: i64 = std.i64.MAX
+        let hi: i64 = std.i64.MIN
+        for i in 0..n {
+            if nulls && c.valid[i] == 0 { continue }
+            let x: i64 = widen(c.kind, bits_at(c.data, i, w)).to_i64()
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+            any = true
+        }
+        return if any { .Some((lo.to_u64(), hi.to_u64())) } else { .None }
+    }
+    let lo: u64 = std.u64.MAX
+    let hi: u64 = 0
+    for i in 0..n {
+        if nulls && c.valid[i] == 0 { continue }
+        let x: u64 = bits_at(c.data, i, w)
+        if x < lo { lo = x }
+        if x > hi { hi = x }
+        any = true
+    }
+    if any { .Some((lo, hi)) } else { .None }
+}
+
+/// The same for the numbers inside lists and vectors.
+fn range_within(c: Column) -> Option<(u64, u64)> {
+    // A null list is always empty, but a null vector still takes up room that has to be left out.
+    if c.kind is .List || (c.kind is .Fixed && c.valid.len() == 0) { return range_within(c.kids[0]) }
+    if !(c.kind is .Fixed) { return range_of(c, c.len()) }
+    let real: Column = c.like()
+    for i in 0..c.len() { if c.valid[i] != 0 { real.append(c, i, i + 1) } }
+    real.valid.clear()
+    range_within(real)
+}
+
+/// Which plain kind a column's own values are stored as. Kids are stored separately.
+fn Kind.stored(k: Kind) -> Kind { match k { .List | .Text | .Bytes => .U32, .Fixed | .Struct => .Bool, .Union => .U8, _ => k } }
+
+/// A nested column's own values: lengths, for text and bytes too, or which kid. Vectors and structs have none, so
+/// they get a run of ones, which takes no room and leaves a place for nulls.
+fn Column.own(c: Column, n: u64) -> Column {
+    if c.repr == REPR_UNIFORM { return Column.of_const(.U32, n, c.repr_a) }
+    if c.valid.len() == 0 && (c.kind is .Fixed | .Struct) { return Column.of_const(.Bool, n, 1) }
+    let o: Column = Column.new(c.kind.stored())
+    o.valid = c.valid.clone()
+    match c.kind {
+        .List | .Text | .Bytes => { let from: u32 = 0; for i in 0..n { let e: u32 = u32_at(c.ends, i); o.data.push_u32_le(e - from); from = e } },
+        .Union => { o.data = c.data.clone() },
+        _ => { o.data.resize_u8(n, 1) },
+    }
+    o
+}
+
+/// Checks a column is what its field says, all the way down.
+fn Column.vet(c: Column, f: Field, rows: u64) fails { Refused } {
+    if c.kind != f.kind || c.size != f.size || c.kids.len() != f.kids.len() { fail Refused { why: "wrong kind of column" } }
+    if c.len() != rows || (c.valid.len() != 0 && c.valid.len() != rows) { fail Refused { why: "columns differ in length" } }
+    let w: u64 = c.kind.width()
+    if w > 0 && c.repr == REPR_PLAIN && c.data.len() != rows * w { fail Refused { why: "part of a value" } }
+    if c.kind.is_blob() || c.kind is .List {
+        let last: u64 = 0
+        if c.repr == REPR_UNIFORM {
+            last = rows * c.repr_a
+        } else {
+            let p: u32 = 0
+            for i in 0..rows {
+                let e: u32 = u32_at(c.ends, i)
+                if e < p { fail Refused { why: "an entry that ends before it starts" } }
+                if e > p && c.is_null(i) { fail Refused { why: "a null with something in it" } }
+                p = e
+            }
+            last = p.to_u64()
+        }
+        if last != (if c.kind is .List { c.kids[0].len() } else { c.data.len() }) { fail Refused { why: "values left over" } }
+        if c.kind.is_blob() && rows > MANY { fail Refused { why: "over 4 million texts in one chunk" } }
+        if c.kind is .Text && !whole_text(c, rows) { fail Refused { why: "text that isn't UTF-8" } }
+    }
+    if c.kind is .Bool {
+        if c.repr == REPR_CONST { if c.repr_a > 1 { fail Refused { why: "a bool that isn't 0 or 1" } } }
+        else { for x in c.data { if x > 1 { fail Refused { why: "a bool that isn't 0 or 1" } } } }
+    }
+    if c.kind is .Union {
+        let used: Vec<u64> = Vec.filled(c.kids.len(), 0u64)
+        for i in 0..rows {
+            let k: u64 = c.data[i].to_u64()
+            if k >= used.len() || u32_at(c.ends, i).to_u64() != used[k] { fail Refused { why: "a union out of order" } }
+            used[k] += 1
+        }
+        for k in 0..used.len() { c.kids[k].vet(f.kids[k], used[k])? }
+    } else {
+        let each: u64 = match c.kind { .Fixed => rows * c.size.to_u64(), .List => c.kids[0].len(), _ => rows }
+        for k in 0..c.kids.len() { c.kids[k].vet(f.kids[k], each)? }
+    }
+}
+
+/// The bytes of a block so far, before they're put together, and what worked for each run in it.
+struct Pile { dir: Vec<u8>, small: Vec<u8>, big: Vec<u8>, hints: Vec<Hint>, key: u64, start: Start }
+
+/// What to try first: nothing if it's `anew`, then what's `known` if that's anything, and otherwise what
+/// the writer remembers. `rows` is how big the chunk was that `known` comes from, or 0.
+pub struct Start { anew: bool, known: Vec<Hint>, rows: u32 = 0 }
+
+/// What worked for the next run last time.
+fn Writer.hint(w: Writer, to: Pile) -> Hint {
+    let nothing: Hint = Hint { tag: NO_HINT, keep: 0 }
+    let i: u64 = to.hints.len()
+    if to.start.anew { nothing } else if to.start.known.len() > 0 { to.start.known.get_cloned(i) ?? nothing } else { w.hints.lookup(to.key + to.hints.len()) ?? nothing }
+}
+
+/// Packs one run of values and lists it. Each starts from what worked for it last time.
+fn Writer.put_run(w: Writer, kind: Kind, c: Column, n: u64, expect: u64, size: u32, kids: u64, flags: u8, mut to: Pile, mut sc: PackScratch) -> (u8, u64, u64) fails { Refused } {
+    let e: Encoded = encode_with(c, n, w.hint(to), w.depth, mut sc)
+    let how: (u8, u64, u64) = (e.tag, e.a, e.b)
+    to.list(move e, kind, c.kind.width(), n, expect, size, kids, flags | (if c.valid.len() > 0 { HAS_NULLS } else { 0 }))?
+    how
+}
+
+/// Lists a run that's been packed.
+fn Pile.list(mut to: Pile, move e: Encoded, kind: Kind, width: u64, n: u64, expect: u64, size: u32, kids: u64, flags: u8) fails { Refused } {
+    to.hints.push(e.hint())
+    let big: bool = e.body.len() > PIECE
+    to.dir.push(kind.code())
+    to.dir.push(e.tag)
+    to.dir.push(flags | (if n != expect { COUNTED } else { 0 }) | (if big { BIG } else { 0 }))
+    if n != expect { to.dir.push_u32_le(size32(n)?) }
+    if kind is .Fixed { to.dir.push_u32_le(size) }
+    if kind is .Struct | .Union { to.dir.push_u16_le(kids.to_u16()) }
+    if e.tag == CONST { push_low(mut to.dir, e.a, width) }
+    if e.tag == LINEAR { to.dir.push_u64_le(e.a); to.dir.push_u64_le(e.b) }
+    if (e.tag != CONST && e.tag != LINEAR) || flags & HAS_NULLS != 0 {
+        to.dir.push_u32_le(size32(e.body.len())?)
+        for i in 0..pieces(e.body.len()) { to.dir.push_u64_le(sum(e.body[i * PIECE..std.num.min((i + 1) * PIECE, e.body.len())])) }
+    }
+    if !big { to.small.push_bytes(e.body); return }
+    // The first big one is usually the only one, and needn't be copied.
+    if to.big.len() == 0 { to.big = move e.body; return }
+    to.big.resize_u8(round_up(to.big.len(), LINE), 0)
+    to.big.push_bytes(e.body)
+}
+
+/// Packs a column and everything in it. Text and bytes are their lengths, then all their bytes run
+/// together, like a list of bytes.
+fn Writer.put_column(w: Writer, c: Column, expect: u64, flags: u8, mut to: Pile, mut sc: PackScratch) -> (u8, u64, u64) fails { Refused } {
+    let n: u64 = c.len()
+    let nested: bool = c.kind.nests() || c.kind.is_blob()
+    let e: (u8, u64, u64) = if nested { w.put_run(c.kind, c.own(n), n, expect, c.size, c.kids.len(), flags, mut to, mut sc)? } else { w.put_run(c.kind, c, n, expect, 0, 0, flags, mut to, mut sc)? }
+    if c.kind.is_blob() {
+        if is_picture(c.data.len(), w.depth) { to.list(encode_picture(c.data, w.hint(to), w.depth, mut sc), .U8, 1, c.data.len(), n, 0, 0, 0)? }
+        else { let _ = w.put_run(.U8, Column.of(.U8, c.data.clone()), c.data.len(), n, 0, 0, 0, mut to, mut sc)? }
+    }
+    for k in c.kids { let _ = w.put_column(k, if c.kind is .Fixed { n * c.size.to_u64() } else { n }, 0, mut to, mut sc)? }
+    e
+}
+
+/// A chunk that's been packed and still needs a place in the file.
+pub struct Packed { channel: u32, rows: u32, first: i64, last: i64, still: bool, pile: Pile, brief: Vec<u8> }
+
+/// How often to forget what worked last time and try everything again.
+const ANEW: u64 = 64
+/// A chunk this many times smaller than another one doesn't say how to pack it.
+priv const HANDFUL: u64 = 16
+
+/// Adds one chunk. The columns must match the channel's schema.
+pub fn Writer.add(mut w: Writer, channel: u32, columns: Vec<Column>) -> Block fails { Refused } {
+    let sc: PackScratch = std.mem.replace(mut w.scratch, PackScratch.new())
+    let res: Result<Packed, Refused> = try w.pack_with(channel, columns, Start { anew: w.seq % ANEW == 0, known: [] }, mut sc)
+    w.scratch = move sc
+    w.place(res?)?
+}
+
+/// Packs a chunk without adding it. That's nearly all the work, and it leaves the writer as it was,
+/// so many threads can each pack one.
+pub fn Writer.pack(w: Writer, channel: u32, columns: Vec<Column>, start: Start) -> Packed fails { Refused } {
+    let sc: PackScratch = PackScratch.new()
+    w.pack_with(channel, columns, start, mut sc)?
+}
+
+fn Writer.pack_with(w: Writer, channel: u32, columns: Vec<Column>, start: Start, mut sc: PackScratch) -> Packed fails { Refused } {
+    if channel.to_u64() >= w.schemas.len() { fail Refused { why: "unknown channel" } }
+    let clocks: u64 = w.schemas[channel.to_u64()].clocks.to_u64()
+    if columns.len() != w.schemas[channel.to_u64()].fields.len() { fail Refused { why: "wrong number of columns" } }
+    let rows: u64 = columns[0].len()
+    if rows == 0 || rows > MAX_ROWS { fail Refused { why: "a chunk holds 1 to 1,048,576 rows" } }
+    for k in 0..columns.len() {
+        columns[k].vet(w.schemas[channel.to_u64()].fields[k], rows)?
+        if unpacked(columns[k]) > MAX_BLOB_BYTES { fail Refused { why: "over 2 GB in one column of one chunk" } }
+        if k < clocks && columns[k].valid.len() != 0 { fail Refused { why: "a null time" } }
+    }
+    let first: i64 = 0
+    let last: i64 = 0
+    if clocks > 0 { if range_of(columns[0], rows) is .Some(r) { first = r.0.to_i64(); last = r.1.to_i64() } }
+    let dir: Vec<u8> = []
+    dir.push_u32_le(channel)
+    dir.push_u32_le(rows.to_u32())
+    dir.push_u64_le(first.to_u64())
+    dir.push_u64_le(last.to_u64())
+    dir.push(if clocks == 0 { 1 } else { 0 })
+    dir.push_u16_le(columns.len().to_u16())
+    dir.push_u32_le(0)
+    let to: Pile = Pile { dir: move dir, small: [], big: [], hints: [], key: channel.to_u64() << 32, start: start.clone() }
+    // What works for a handful of rows is often bad for thousands.
+    let few: u32 = if start.known.len() > 0 { start.rows } else { w.taught.lookup(channel) ?? 0 }
+    if few > 0 && rows / HANDFUL >= few.to_u64() { to.start.anew = true }
+    let brief: Vec<u8> = []
+    for k in 0..columns.len() {
+        let c: view Column = columns[k]
+        let flags: u8 = 0
+        let r: Option<(u64, u64)> = if c.plots().width() > 0 { range_within(c) } else { .None }
+        if r.is_some() { flags |= HAS_RANGE }
+        if c.valid.len() > 0 && !any_real(c) { flags |= ALL_NULL }
+        if k < clocks && rising(c, rows) { flags |= SORTED }
+        let e: (u8, u64, u64) = w.put_column(c, rows, flags, mut to, mut sc)?
+        let main: bool = k == 0 && clocks > 0
+        // The main clock's range is already in the directory, and the other two are worked out.
+        if r is .Some(x) { if !main && (c.kind.nests() || (e.0 != CONST && e.0 != LINEAR)) { push_low(mut to.dir, x.0, c.plots().width()); push_low(mut to.dir, x.1, c.plots().width()) } }
+        push_range(mut brief, c.plots(), flags, r ?? (0, 0), main)
+    }
+    to.dir.put_u32_le(DATA_FIXED - 4, size32(to.small.len())?)
+    let head: Vec<u8> = to.dir[0..DATA_FIXED].to_vec()
+    head.push_bytes(brief)
+    Packed { channel, rows: rows.to_u32(), first, last, still: clocks == 0, pile: move to, brief: move head }
+}
+
+/// Gives a packed chunk to another channel, which must be just like the one it was packed for.
+fn Packed.renumber(mut p: Packed, channel: u32) {
+    p.channel = channel
+    p.pile.key = channel.to_u64() << 32
+    p.pile.dir.put_u32_le(0, channel)
+    p.brief.put_u32_le(0, channel)
+}
+
+/// Remembers what worked for a chunk, for the ones after it. Unless it's a lot smaller than the one before that.
+fn Writer.learn(mut w: Writer, p: Packed) {
+    if p.rows.to_u64() * HANDFUL <= (w.taught.lookup(p.channel) ?? 0).to_u64() { return }
+    w.taught.insert(p.channel, p.rows)
+    for i in 0..p.pile.hints.len() { w.hints.insert(p.pile.key + i, p.pile.hints[i]) }
+}
+
+/// Adds a chunk that's been packed.
+pub fn Writer.place(mut w: Writer, move p: Packed) -> Block fails { Refused } {
+    w.learn(p)
+    let Packed { channel, rows, first, last, still, pile, brief } = move p
+    let Pile { dir: dir, small, big, .. } = move pile
+    let gap: u64 = 0
+    if big.len() > 0 {
+        let from: u64 = w.written + HEADER + dir.len() + 4
+        gap = round_up(from + small.len(), LINE) - from - small.len()
+    }
+    let b: Block = Block { at: w.written, seq: w.seq, first_time: first, last_time: last, still, channel, rows, dir: size32(dir.len())? + 4, body: size32(small.len() + gap + big.len())?, small: small.len().to_u32(), ranges: 0 }
+    w.push_parts(DATA, mut dir, small, gap, big)?
+    w.remember(DATA, b.dir, b.body, brief)?
+    b
+}
+
+/// A chunk packed on some thread, with whatever else came of making it, or why it can't be stored.
+pub enum Made<T> { Yes(Packed, T), No(str) }
+
+/// Which of many chunks, for these channels, have to wait for another one. Working out how to pack a
+/// new channel takes a while, so its first chunk does it for the rest of them.
+///
+/// To add many at once, do every line on its own core: pack its first chunk, then the others at the
+/// same time, `after` that one. Then `place_all`. The file doesn't depend on how many cores there are.
+pub struct Turns { pub lines: Vec<Vec<u64>>, from: u64 }
+
+pub fn Writer.turns(w: Writer, channels: Vec<u32>) -> Turns {
+    let p: Turns = Turns { lines: [], from: w.seq }
+    let new: Map<u32, u64> = Map.new()
+    for i in 0..channels.len() {
+        if new.lookup(channels[i]) is .Some(k) { p.lines[k].push(i); continue }
+        if !w.hints.contains(channels[i].to_u64() << 32) { new.insert(channels[i], p.lines.len()) }
+        p.lines.push([i])
+    }
+    p
+}
+
+/// How to pack chunk `i`, if it's the first of its line. Now and then, it's without help from the ones before it.
+pub fn Turns.start(p: Turns, i: u64) -> Start { Start { anew: (p.from + i) % ANEW == 0, known: [] } }
+
+/// How to pack chunk `i` when the first of its line is `m`.
+pub fn Turns.after<T>(p: Turns, i: u64, m: Made<T>) -> Start {
+    let (known, rows): (Vec<Hint>, u32) = match m { .Yes(x, _) => (x.pile.hints.clone(), x.rows), .No(_) => ([], 0) }
+    Start { anew: (p.from + i) % ANEW == 0, known: move known, rows }
+}
+
+/// Adds what was packed, line by line, in the order it came, so a channel's chunks stay together.
+pub fn Writer.place_all<T>(mut w: Writer, p: Turns, move made: Vec<Vec<Made<T>>>) -> Vec<T> fails { Refused } {
+    let out: Vec<T> = []
+    let all: Vec<Option<Made<T>>> = []
+    for l in p.lines { for _ in l { all.push(.None) } }
+    let k: u64 = 0
+    for l in move made {
+        let n: u64 = 0
+        for m in move l { all[p.lines[k][n]] = .Some(move m); n += 1 }
+        k += 1
+    }
+    for m in move all {
+        match move m {
+            .Some(.Yes(x, y)) => { let _ = w.place(move x)?; out.push(move y) },
+            .Some(.No(why)) => { fail Refused { why } },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Chunks waiting to be packed together. Whoever has one must `finish` it.
+pub struct Queue { channels: Vec<u32>, chunks: Vec<Vec<Column>>, bytes: u64, most: u64 }
+
+/// Packing starts when this much is waiting.
+priv const BATCH: u64 = 268_435_456
+
+pub fn Queue.new() -> Queue { Queue.up_to(BATCH) }
+/// One that starts sooner, when `most` is waiting, to need less memory.
+fn Queue.up_to(most: u64) -> Queue { Queue { channels: [], chunks: [], bytes: 0, most } }
+
+pub fn Queue.add(mut q: Queue, mut w: Writer, channel: u32, move columns: Vec<Column>) needs { std.tasks.Tasks } fails { Refused } {
+    for c in columns { q.bytes += c.bytes() }
+    q.channels.push(channel)
+    q.chunks.push(move columns)
+    if q.bytes >= q.most || q.chunks.len() >= 4096 { q.finish(mut w)? }
+}
+
+/// Shared pool of `PackScratch` buffers for parallel workers, bounded so oversized buffers are dropped.
+struct Scratches { spare: std.sync.Mutex<Vec<PackScratch>> }
+
+fn Scratches.new() -> Scratches { Scratches { spare: std.sync.Mutex.new([]) } }
+fn Scratches.take(s: Scratches) -> PackScratch { s.spare.with { mut v => (try v.pop()).ok() ?? PackScratch.new() } }
+fn Scratches.give(s: Scratches, move x: PackScratch) {
+    if x.lz4_out.len() > 8_388_608 { x.lz4_out = [] }
+    if x.zstd_out.len() > 1_048_576 { x.zstd_out = [] }
+    if x.hc_out.len() > 1_048_576 { x.hc_out = [] }
+    s.spare.with { mut v => v.push(move x) }
+}
+fn Scratches.done(move s: Scratches) { let Scratches { spare } = move s; let _ = std.sync.Mutex.into_inner(move spare) }
+
+fn pack_or(w: Writer, channel: u32, columns: Vec<Column>, start: Start, pool: Scratches) -> Made<bool> {
+    let sc: PackScratch = pool.take()
+    let out: Made<bool> = try { .Yes(w.pack_with(channel, columns, start, mut sc)?, true) } catch { Refused { why } => .No(why) }
+    pool.give(move sc)
+    out
+}
+
+fn pack_line(w: Writer, channels: Vec<u32>, chunks: Vec<Vec<Column>>, p: Turns, l: Vec<u64>, pool: Scratches) -> Vec<Made<bool>> needs { std.tasks.Tasks } {
+    let out: Vec<Made<bool>> = [pack_or(w, channels[l[0]], chunks[l[0]], p.start(l[0]), pool)]
+    let rest: Vec<Made<bool>> = std.tasks.par_map_dynamic(l.slice(1, l.len()), 1) { i => pack_or(w, channels[i], chunks[i], p.after(i, out[0]), pool) }
+    for m in move rest { out.push(move m) }
+    out
+}
+
+/// Packs every line in `p` in parallel, reusing codec scratch across chunks.
+pub fn pack_lines(w: Writer, channels: Vec<u32>, chunks: Vec<Vec<Column>>, p: Turns) -> Vec<Vec<Made<bool>>> needs { std.tasks.Tasks } {
+    let pool: Scratches = Scratches.new()
+    defer Scratches.done(move pool)
+    std.tasks.par_map_dynamic(p.lines, 1) { l => pack_line(w, channels, chunks, p, l, pool) }
+}
+
+/// Adds everything that's waiting.
+pub fn Queue.finish(mut q: Queue, mut w: Writer) needs { std.tasks.Tasks } fails { Refused } {
+    let chunks: Vec<Vec<Column>> = std.mem.take(mut q.chunks)
+    let channels: Vec<u32> = std.mem.take(mut q.channels)
+    q.bytes = 0
+    let p: Turns = w.turns(channels)
+    let made: Vec<Vec<Made<bool>>> = pack_lines(w, channels, chunks, p)
+    // They can be big, and aren't needed any more.
+    chunks = []
+    let _ = w.place_all(p, move made)?
+}
+
+fn any_real(c: Column) -> bool { for v in c.valid { if v != 0 { return true } }; false }
+
+fn rising(c: Column, n: u64) -> bool {
+    if c.repr == REPR_CONST { return true }
+    if c.repr == REPR_LINEAR { return c.repr_b.to_i64() >= 0 }
+    for i in 1..n { if u64_at(c.data, i).to_i64() < u64_at(c.data, i - 1).to_i64() { return false } }
+    true
+}
+
+/// Bytes a reader will need for a column, not counting nulls.
+fn unpacked(c: Column) -> u64 {
+    let t: u64 = if c.repr == REPR_CONST || c.repr == REPR_LINEAR { c.repr_n * c.kind.width() }
+        else if c.repr == REPR_UNIFORM { c.data.len() + c.repr_n * 4 }
+        else { c.data.len() + c.ends.len() + (if c.kind is .Fixed | .Struct { c.len() } else { 0 }) }
+    for k in c.kids { t += unpacked(k) }
+    t
+}
+
+fn whole_text(c: Column, n: u64) -> bool {
+    if !std.bytes.is_valid_utf8(c.data) { return false }
+    for i in 0..n { let (a, _) = c.span(i); if a < c.data.len() && c.data[a] & 0xC0 == 0x80 { return false } }
+    true
+}
+
+/// The index's copy of a column's range.
+fn push_range(mut b: Vec<u8>, kind: Kind, flags: u8, r: (u64, u64), main_clock: bool) {
+    let has: bool = flags & HAS_RANGE != 0
+    b.push(kind.code() | (if has { 128 } else { 0 }) | (if flags & ALL_NULL != 0 { 64u8 } else { 0 }))
+    if has && !main_clock { push_low(mut b, r.0, kind.width()); push_low(mut b, r.1, kind.width()) }
+}
+
+/// Notes a block for the next index part, and writes the part when it's due.
+fn Writer.remember(mut w: Writer, kind: u8, dir: u32, body: u32, brief: [u8]) fails { Refused } {
+    w.pending.push(kind)
+    w.pending.push_u32_le(dir)
+    w.pending.push_u32_le(body)
+    w.pending.push_u32_le(brief.len.to_u32())
+    w.pending.push_bytes(brief)
+    w.pending_n += 1
+    if w.pending_n >= w.index_every || w.pending.len() > 1_000_000 || w.written - w.covered > 16_000_000 { w.write_index()? }
+}
+
+fn Writer.write_index(mut w: Writer) fails { Refused } {
+    let raw: Vec<u8> = std.mem.take(mut w.pending)
+    let body: Vec<u8> = std.compress.zstd.compress_with_scratch(raw, mut w.scratch.zstd)
+    let dir: Vec<u8> = []
+    dir.push_u64_le(w.prev_index)
+    dir.push_u64_le(w.covered)
+    dir.push_u64_le(w.pending_seq)
+    dir.push_u32_le(w.pending_n)
+    dir.push_u32_le(size32(raw.len())?)
+    dir.push_u32_le(std.hash.crc32c(body))
+    let at: u64 = w.written
+    w.push_block(INDEX, mut dir, body)?
+    w.prev_index = at
+    w.parts.push_u64_le(at)
+    w.parts.push_u32_le(size32(w.written - at)?)
+    w.covered = w.written
+    w.pending_n = 0
+    w.pending_seq = w.seq
+}
+
+/// Finishes the file. The list of index parts means a reader far from the file needs three trips to
+/// open it: the end, the list, then every part at once.
+pub fn Writer.close(mut w: Writer) fails { Refused } {
+    if w.pending_n > 0 { w.write_index()? }
+    let list_at: u64 = w.written
+    let list: Vec<u8> = std.mem.take(mut w.parts)
+    w.push_block(LIST, mut list, [])?
+    let dir: Vec<u8> = []
+    dir.push_u64_le(w.prev_index)
+    dir.push_u64_le(w.seq)
+    dir.push_u64_le(list_at)
+    w.push_block(END, mut dir, [])?
+}
+
+pub struct Opened {
+    pub id: u64
+    pub schemas: Vec<Schema>
+    /// At least one, though it may have no name.
+    pub recordings: Vec<Recording>
+    /// Every data block, in the order it was written.
+    pub blocks: Vec<Block>
+    pub ranges: Vec<u8>
+    /// The file was finished properly.
+    pub clean: bool
+    /// Bytes that belong to no good block.
+    pub lost: u64
+    /// Blocks known to be missing or damaged, from gaps in the numbering.
+    pub lost_blocks: u64
+    /// False if the file's own header was damaged and the ID came from a block instead.
+    pub good_header: bool
+    /// Bytes looked at one block at a time, because no index covered them.
+    pub walked: u64
+}
+
+struct Head { kind: u8, seq: u64, dir: u64, body: u64 }
+
+/// The block header at the start of `b`, if it is one of this file's and sits where it says.
+fn head(b: [u8], at: u64, id: u64) -> Option<Head> {
+    if b.len < HEADER || std.bytes.load_u32_le(b, 0) != BLOCK_MAGIC { return .None }
+    if std.bytes.load_u64_le(b, 8) != id || std.bytes.load_u64_le(b, 16) != at { return .None }
+    if std.hash.crc32c(b[0..36]) != std.bytes.load_u32_le(b, 36) { return .None }
+    let dir: u64 = std.bytes.load_u32_le(b, 28).to_u64()
+    if dir < 4 || dir > MAX_DIR { return .None }
+    .Some(Head { kind: b[4], seq: std.bytes.load_u32_le(b, 24).to_u64(), dir, body: std.bytes.load_u32_le(b, 32).to_u64() })
+}
+
+/// The directory after a header, without its checksum, if that checksum is right.
+fn dir_at(f: [u8], at: u64, h: Head) -> Option<[u8]> from { f } {
+    let d: [u8] = f[at + HEADER..at + HEADER + h.dir]
+    if std.hash.crc32c(d[0..d.len - 4]) != std.bytes.load_u32_le(d, d.len - 4) { return .None }
+    .Some(d[0..d.len - 4])
+}
+
+/// Reads fields in order, refusing to run past the end.
+struct Cursor { at: u64, end: u64 }
+
+@inline fn Cursor.skip(mut c: Cursor, n: u64) -> u64 fails { Damaged } {
+    if n > c.end - c.at { fail Damaged { at: c.at } }
+    let was: u64 = c.at
+    c.at += n
+    was
+}
+
+fn Cursor.u8(mut c: Cursor, b: [u8]) -> u8 fails { Damaged } { b[c.skip(1)?] }
+fn Cursor.u16(mut c: Cursor, b: [u8]) -> u16 fails { Damaged } { std.bytes.load_u16_le(b, c.skip(2)?) }
+fn Cursor.u32(mut c: Cursor, b: [u8]) -> u32 fails { Damaged } { std.bytes.load_u32_le(b, c.skip(4)?) }
+fn Cursor.u64(mut c: Cursor, b: [u8]) -> u64 fails { Damaged } { std.bytes.load_u64_le(b, c.skip(8)?) }
+
+fn Cursor.low(mut c: Cursor, b: [u8], w: u64) -> u64 fails { Damaged } { if w == 0 { return 0 }; let at: u64 = c.skip(w)?; bits_at(b[at..at + w], 0, w) }
+
+fn Cursor.text(mut c: Cursor, b: [u8]) -> str fails { Damaged } {
+    let n: u64 = c.u32(b)?.to_u64()
+    let at: u64 = c.skip(n)?
+    let .Ok(s) = try std.text.from_utf8_slice(b[at..at + n]) else { fail Damaged { at } }
+    s
+}
+
+fn read_notes(mut c: Cursor, b: [u8]) -> Vec<(str, str)> fails { Damaged } {
+    let out: Vec<(str, str)> = []
+    let m: u64 = c.u32(b)?.to_u64()
+    for _ in 0..m { let k: str = c.text(b)?; out.push((k, c.text(b)?)) }
+    out
+}
+
+fn read_field(mut c: Cursor, b: [u8], depth: u64) -> Field fails { Damaged } {
+    if depth > MAX_DEPTH { fail Damaged { at: c.at } }
+    let kind: Kind = Kind.from_code(c.u8(b)?)?
+    let name: str = c.text(b)?
+    let unit: str = c.text(b)?
+    let f: Field = Field { name, unit, kind, size: 0, notes: read_notes(mut c, b)?, kids: [] }
+    if kind is .Fixed { f.size = c.u32(b)? }
+    if kind.nests() { let n: u64 = c.u16(b)?.to_u64(); for _ in 0..n { f.kids.push(read_field(mut c, b, depth + 1)?) } }
+    f
+}
+
+fn read_schema(b: [u8]) -> Schema fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: b.len }
+    let s: Schema = Schema { channel: c.u32(b)?, recording: c.u32(b)?, clocks: c.u32(b)?, ids: c.u8(b)? == 1, path: c.text(b)?, fields: [], notes: [], role: READINGS, message: .None, more: [] }
+    let n: u64 = c.u32(b)?.to_u64()
+    for _ in 0..n { s.fields.push(read_field(mut c, b, 1)?) }
+    s.notes = read_notes(mut c, b)?
+    while c.at < b.len {
+        let code: u8 = c.u8(b)?
+        let size: u64 = c.u32(b)?.to_u64()
+        let from: u64 = c.skip(size)?
+        let body: [u8] = b[from..from + size]
+        if code == EXTRA_ROLE { if size != 1 || body[0] == READINGS || s.role != READINGS { fail Damaged { at: from } }; s.role = body[0] }
+        else if code == EXTRA_MESSAGE { if s.message.is_some() { fail Damaged { at: from } }; s.message = .Some(Message.read(body)?) }
+        else { s.more.push((code, body.to_vec())) }
+    }
+    if c.at != b.len || !s.sound() { fail Damaged { at: c.at } }
+    s
+}
+
+fn read_recording(b: [u8]) -> (u32, Recording) fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: b.len }
+    let n: u32 = c.u32(b)?
+    let r: Recording = Recording { is_layout: c.u8(b)? == 1, app: c.text(b)?, name: c.text(b)?, notes: read_notes(mut c, b)? }
+    if c.at != b.len { fail Damaged { at: c.at } }
+    (n, move r)
+}
+
+/// The first part of a data block's directory, which the index copies.
+fn read_fixed(mut c: Cursor, b: [u8]) -> (Block, u64) fails { Damaged } {
+    let channel: u32 = c.u32(b)?
+    let rows: u32 = c.u32(b)?
+    let first_time: i64 = c.u64(b)?.to_i64()
+    let last_time: i64 = c.u64(b)?.to_i64()
+    let still: u8 = c.u8(b)?
+    let n: u64 = c.u16(b)?.to_u64()
+    let small: u32 = c.u32(b)?
+    if rows == 0 || rows.to_u64() > MAX_ROWS || n == 0 || last_time < first_time || still > 1 { fail Damaged { at: c.at } }
+    (Block { at: 0, seq: 0, first_time, last_time, still: still == 1, channel, rows, dir: 0, body: 0, small, ranges: 0 }, n)
+}
+
+/// Where the next short run and the next big one start.
+struct Places2 { small: u64, big: u64 }
+
+/// One column and everything in it. `base` is where the directory is in the file.
+fn read_entry(mut c: Cursor, b: [u8], base: u64, expect: u64, depth: u64, mut next: Places2, mut room: u64) -> ColumnInfo fails { Damaged } {
+    if depth > MAX_DEPTH { fail Damaged { at: c.at } }
+    let kind: Kind = Kind.from_code(c.u8(b)?)?
+    let tag: u8 = c.u8(b)?
+    let flags: u8 = c.u8(b)?
+    let count: u64 = if flags & COUNTED != 0 { c.u32(b)?.to_u64() } else { expect }
+    let each: u32 = if kind is .Fixed { c.u32(b)? } else { 0 }
+    let kids: u64 = if kind is .Struct | .Union { c.u16(b)?.to_u64() } else if kind.nests() || kind.is_blob() { 1 } else { 0 }
+    let w: u64 = kind.stored().width()
+    let need: u64 = count * w
+    if count > MAX_BLOB_BYTES || need > room || (kind.is_blob() && count > MANY) { fail Damaged { at: c.at } }
+    room -= need
+    if (kind is .Fixed && each == 0) || (kind.nests() && kids == 0) { fail Damaged { at: c.at } }
+    let x: ColumnInfo = ColumnInfo { kind, count: count.to_u32(), each, tag, has_range: flags & HAS_RANGE != 0, has_nulls: flags & HAS_NULLS != 0, all_null: flags & ALL_NULL != 0, sorted: flags & SORTED != 0 && kind is .I64, a: 0, b: 0, from: 0, size: 0, sums: 0, big: flags & BIG != 0, lo: 0, hi: 0, kids: [] }
+    if tag == CONST { x.a = c.low(b, w)? }
+    if tag == LINEAR { x.a = c.u64(b)?; x.b = c.u64(b)? }
+    if (tag != CONST && tag != LINEAR) || x.has_nulls {
+        x.size = c.u32(b)?
+        x.sums = base + c.skip(pieces(x.size.to_u64()) * 8)?
+        if x.big != (x.size.to_u64() > PIECE) { fail Damaged { at: c.at } }
+    }
+    if x.big { next.big = round_up(next.big, LINE); x.from = next.big; next.big += x.size.to_u64() } else { x.from = next.small; next.small += x.size.to_u64() }
+    for i in 0..kids {
+        let k: ColumnInfo = read_entry(mut c, b, base, if kind is .Fixed { count * each.to_u64() } else { count }, depth + 1, mut next, mut room)?
+        if (kind is .Struct && k.count != x.count) || (kind is .Fixed && k.count.to_u64() != count * each.to_u64()) || (kind.is_blob() && (!(k.kind is .U8) || k.has_nulls)) { fail Damaged { at: c.at } }
+        x.kids.push(move k)
+    }
+    x
+}
+
+/// Every column of a data block, given its directory. The sizes must add up to the whole body.
+fn read_columns(b: [u8], at: u64, h: Head) -> (Block, Vec<ColumnInfo>) fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: b.len }
+    let (k, n) = read_fixed(mut c, b)?
+    k.at = at
+    k.seq = h.seq
+    k.dir = h.dir.to_u32()
+    k.body = h.body.to_u32()
+    let out: Vec<ColumnInfo> = Vec.with_capacity<ColumnInfo>(n)
+    let from: u64 = at + HEADER + h.dir
+    let end: u64 = from + h.body
+    let bigs: u64 = round_up(from + k.small.to_u64(), LINE)
+    let next: Places2 = Places2 { small: from, big: bigs }
+    for i in 0..n {
+        let room: u64 = MAX_BLOB_BYTES
+        let x: ColumnInfo = read_entry(mut c, b, at + HEADER, k.rows.to_u64(), 1, mut next, mut room)?
+        let kind: Kind = x.plots()
+        let w: u64 = kind.width()
+        if w == 0 && x.has_range || x.count != k.rows { fail Damaged { at: c.at } }
+        let given: bool = x.kind.nests() || (x.tag != CONST && x.tag != LINEAR)
+        if i == 0 && !k.still { x.lo = k.first_time.to_u64(); x.hi = k.last_time.to_u64() }
+        else if x.has_range && given { x.lo = widen(kind, c.low(b, w)?); x.hi = widen(kind, c.low(b, w)?) }
+        else if x.has_range && x.tag == CONST { x.lo = widen(kind, x.a); x.hi = x.lo }
+        else if x.has_range && x.tag == LINEAR {
+            let last: u64 = linear_end(x.a, x.b, k.rows.to_u64())
+            if x.b.to_i64() >= 0 { x.lo = x.a; x.hi = last } else { x.lo = last; x.hi = x.a }
+        }
+        out.push(move x)
+    }
+    if c.at != b.len || next.small != from + k.small.to_u64() || (if next.big > bigs { next.big } else { next.small }) != end || (!k.still && (!(out[0].kind is .I64) || out[0].has_nulls)) { fail Damaged { at: c.at } }
+    (k, out)
+}
+
+@overflow(wrap) fn linear_end(a: u64, step: u64, n: u64) -> u64 { a + step * (n - 1) }
+
+/// Whether a block's columns are the ones its channel promised, going by the kinds they plot as.
+fn fits(schemas: Vec<Schema>, k: Block, kinds: [Kind]) -> bool {
+    if k.channel.to_u64() >= schemas.len() { return false }
+    let s: view Schema = schemas[k.channel.to_u64()]
+    if s.fields.len() != kinds.len || (s.clocks == 0) != k.still { return false }
+    for i in 0..kinds.len { if s.fields[i].plots() != kinds[i] { return false } }
+    true
+}
+
+fn Field.plots(f: Field) -> Kind {
+    if f.kind is .List | .Fixed { f.kids[0].plots() } else if f.kind.width() > 0 { f.kind } else { .Text }
+}
+
+/// The same, all the way down.
+fn ColumnInfo.is_a(c: ColumnInfo, f: Field) -> bool {
+    if c.kind != f.kind || c.each != f.size { return false }
+    if c.kind.is_blob() { return true }
+    if c.kids.len() != f.kids.len() { return false }
+    for k in 0..c.kids.len() { if !c.kids[k].is_a(f.kids[k]) { return false } }
+    true
+}
+
+/// A field with no name, for when the schema was lost.
+fn ColumnInfo.nameless(c: ColumnInfo) -> Field {
+    let f: Field = Field.new("", "", c.kind)
+    f.size = c.each
+    if !c.kind.is_blob() { for k in c.kids { f.kids.push(k.nameless()) } }
+    f
+}
+
+/// Opens from the index if the file was finished. After a crash it starts from the last good index
+/// part and reads only what follows. If the index is no use, it goes through every block. The rules are
+/// in `opening.blood`, which does the same for a file that isn't in memory.
+pub fn open(f: [u8]) -> Opened fails { Damaged, Unsupported } {
+    let x: Opening = Opening.new(f.len)
+    while x.stage != .Done { x.step(f, 0)? }
+    Opening.done(move x)
+}
+
+/// Makes sure every channel's recording exists, even if its name was never given or got lost.
+fn Opened.name_all(mut o: Opened) {
+    let n: u64 = 1
+    for s in o.schemas { n = std.num.max(n, s.recording.to_u64() + 1) }
+    while o.recordings.len() < std.num.min(n, MAX_GAP.to_u64()) { o.recordings.push(Recording { app: "", name: "", is_layout: false, notes: [] }) }
+    for i in 0..o.schemas.len() { if o.schemas[i].recording.to_u64() >= o.recordings.len() { o.schemas[i].recording = 0 } }
+}
+
+fn Opened.forget(mut o: Opened) { o.schemas.clear(); o.recordings.clear(); o.blocks.clear(); o.ranges.clear() }
+
+/// `f` starts at the part, which is at `at` in the file. `pos` and `seq` say which byte and block
+/// number come next, and move past this part.
+fn read_part(f: [u8], at: u64, mut pos: u64, mut seq: u64, mut o: Opened) fails { Damaged } {
+    let .Some(h) = head(f, at, o.id) else { fail Damaged { at } }
+    if h.kind != INDEX || h.dir != PART_FIXED + 4 || HEADER + h.dir + h.body > f.len { fail Damaged { at } }
+    let .Some(d) = dir_at(f, 0, h) else { fail Damaged { at } }
+    let n: u64 = std.bytes.load_u32_le(d, 24).to_u64()
+    let size: u64 = std.bytes.load_u32_le(d, 28).to_u64()
+    let z: [u8] = f[HEADER + h.dir..HEADER + h.dir + h.body]
+    if size > MAX_PART || std.hash.crc32c(z) != std.bytes.load_u32_le(d, 32) { fail Damaged { at } }
+    let b: Vec<u8> = unzip(z, size)?
+    let c: Cursor = Cursor { at: 0, end: b.len() }
+    if pos != std.bytes.load_u64_le(d, 8) || seq != std.bytes.load_u64_le(d, 16) { fail Damaged { at } }
+    for _ in 0..n {
+        let kind: u8 = c.u8(b)?
+        let dir: u32 = c.u32(b)?
+        let body: u32 = c.u32(b)?
+        let len: u64 = c.u32(b)?.to_u64()
+        let from: u64 = c.skip(len)?
+        let brief: [u8] = b[from..from + len]
+        if kind == SCHEMA { o.learn(read_schema(brief)?)? }
+        else if kind == RECORDING { if !o.name(read_recording(brief)?) { fail Damaged { at } } }
+        else if kind == DATA {
+            let q: Cursor = Cursor { at: 0, end: len }
+            let (k, cols) = read_fixed(mut q, brief)?
+            k.at = pos
+            k.seq = seq
+            k.dir = dir
+            k.body = body
+            k.ranges = o.ranges.len()
+            let kinds: Vec<Kind> = []
+            for i in 0..cols {
+                let code: u8 = q.u8(brief)?
+                kinds.push(Kind.from_code(code & 63)?)
+                if code & 128 != 0 && kinds[i].width() == 0 { fail Damaged { at } }
+                if code & 128 != 0 && (i > 0 || k.still) { let _ = q.skip(kinds[i].width() * 2)? }
+            }
+            if q.at != len || !fits(o.schemas, k, kinds) { fail Damaged { at } }
+            o.ranges.push_bytes(brief[DATA_FIXED..len])
+            o.blocks.push(k)
+        }
+        // Kinds this version doesn't know are skipped here too, so there can be more of them later.
+        pos += HEADER + dir.to_u64() + body.to_u64()
+        seq += 1
+    }
+    if pos != at || seq != h.seq || c.at != b.len() { fail Damaged { at } }
+    pos = at + HEADER + h.dir + h.body
+    seq += 1
+}
+
+fn Opened.learn(mut o: Opened, move s: Schema) fails { Damaged } {
+    if s.channel.to_u64() != o.schemas.len() { fail Damaged { at: 0 } }
+    o.schemas.push(move s)
+}
+
+fn Opened.name(mut o: Opened, move r: (u32, Recording)) -> bool {
+    let (n, what) = move r
+    if n > MAX_GAP { return false }
+    while o.recordings.len() <= n.to_u64() { o.recordings.push(Recording { app: "", name: "", is_layout: false, notes: [] }) }
+    o.recordings[n.to_u64()] = move what
+    true
+}
+
+/// Fills in for schemas that were lost, so the numbering of the rest stays right.
+fn Opened.stand_in(mut o: Opened, to: u32) {
+    while o.schemas.len() < to.to_u64() { let s: Schema = Schema.new(""); s.channel = o.schemas.len().to_u32(); o.schemas.push(move s) }
+}
+
+/// Adds the block at `at`, going by its directory. False if it's damaged. Kinds this version doesn't know are
+/// skipped, not refused.
+fn take_block(d: [u8], at: u64, h: Head, mut o: Opened) -> bool {
+    if h.kind == SCHEMA {
+        let .Ok(s) = try read_schema(d) else { return false }
+        if s.channel.to_u64() < o.schemas.len() || s.channel > MAX_GAP { return false }
+        o.stand_in(s.channel)
+        o.schemas.push(move s)
+    } else if h.kind == RECORDING {
+        let .Ok(r) = try read_recording(d) else { return false }
+        return o.name(move r)
+    } else if h.kind == DATA {
+        let .Ok(r) = try read_columns(d, at, h) else { return false }
+        let (k, cols) = move r
+        let kinds: Vec<Kind> = []
+        for c in cols { kinds.push(c.plots()) }
+        if k.channel > MAX_GAP { return false }
+        o.stand_in(k.channel + 1)
+        // If its schema was lost, the directory still says how to read the values. Only the names
+        // are gone.
+        let s: Schema = o.schemas[k.channel.to_u64()].clone()
+        if s.fields.len() == 0 { s.clocks = if k.still { 0 } else { 1 }; for c in cols { s.fields.push(c.nameless()) }; o.schemas[k.channel.to_u64()] = move s }
+        if !fits(o.schemas, k, kinds) { return false }
+        for i in 0..cols.len() { if !cols[i].is_a(o.schemas[k.channel.to_u64()].fields[i]) { return false } }
+        k.ranges = o.ranges.len()
+        for i in 0..cols.len() { push_range(mut o.ranges, kinds[i], (if cols[i].has_range { HAS_RANGE } else { 0 }) | (if cols[i].all_null { ALL_NULL } else { 0 }), (cols[i].lo, cols[i].hi), i == 0 && !k.still) }
+        o.blocks.push(k)
+    }
+    true
+}
+
+/// Smallest and largest value of a column, from the index alone.
+pub fn Opened.range(o: Opened, b: Block, column: u64) -> Option<(Kind, u64, u64)> {
+    let at: u64 = b.ranges
+    let i: u64 = 0
+    loop {
+        let code: u8 = o.ranges[at]
+        let .Ok(kind) = try Kind.from_code(code & 63) else { return .None }
+        let w: u64 = kind.width()
+        if i == column {
+            if code & 128 == 0 { return .None }
+            if i == 0 && !b.still { return .Some((kind, b.first_time.to_u64(), b.last_time.to_u64())) }
+            return .Some((kind, widen(kind, bits_at(o.ranges[at + 1..at + 1 + w], 0, w)), widen(kind, bits_at(o.ranges[at + 1 + w..at + 1 + 2 * w], 0, w))))
+        }
+        at += if code & 128 != 0 && (i > 0 || b.still) { 1 + 2 * w } else { 1 }
+        i += 1
+    }
+}
+
+/// The part of `ranges` that's about one block.
+fn Opened.ranges_of(o: Opened, b: Block) -> Vec<u8> {
+    let at: u64 = b.ranges
+    for i in 0..o.schemas[b.channel.to_u64()].fields.len() {
+        let code: u8 = o.ranges[at]
+        let .Ok(kind) = try Kind.from_code(code & 63) else { return [] }
+        at += if code & 128 != 0 && (i > 0 || b.still) { 1 + 2 * kind.width() } else { 1 }
+    }
+    o.ranges[b.ranges..at].to_vec()
+}
+
+/// Whether a column of a block has nothing but nulls.
+pub fn Opened.all_null(o: Opened, b: Block, column: u64) -> bool {
+    let at: u64 = b.ranges
+    for i in 0..column {
+        let code: u8 = o.ranges[at]
+        let .Ok(kind) = try Kind.from_code(code & 63) else { return false }
+        at += if code & 128 != 0 && (i > 0 || b.still) { 1 + 2 * kind.width() } else { 1 }
+    }
+    o.ranges[at] & 64 != 0
+}
+
+/// A block's columns, from its header and directory. They must agree with the index.
+pub fn columns_of(b: [u8], k: Block, id: u64) -> Vec<ColumnInfo> fails { Damaged } {
+    let .Some(h) = head(b, k.at, id) else { fail Damaged { at: k.at } }
+    if h.kind != DATA || h.seq != k.seq || h.dir != k.dir.to_u64() || h.body != k.body.to_u64() || b.len < HEADER + h.dir { fail Damaged { at: k.at } }
+    let .Some(d) = dir_at(b, 0, h) else { fail Damaged { at: k.at } }
+    let (got, cols) = read_columns(d, k.at, h)?
+    if got.channel != k.channel || got.rows != k.rows || got.still != k.still || got.first_time != k.first_time || got.last_time != k.last_time || got.small != k.small { fail Damaged { at: k.at } }
+    cols
+}
+
+/// Checks the pieces of a run that bytes `a..b` of it are in. `run` starts at piece `a / PIECE`, and
+/// `sums` are the check values of the whole run.
+pub fn checked_run(run: [u8], sums: [u8], size: u64, a: u64, b: u64) -> bool {
+    let first: u64 = a / PIECE
+    for i in first..pieces(b) {
+        let from: u64 = (i - first) * PIECE
+        if sum(run[from..std.num.min(from + PIECE, size - first * PIECE)]) != std.bytes.load_u64_le(sums, i * 8) { return false }
+    }
+    true
+}
+
+/// Decodes one column, and everything in it. `f` holds the file from byte `base` on, as far as this
+/// column's bytes and check values go. Damage is always reported, never returned as data.
+pub fn decode_column(f: [u8], base: u64, c: ColumnInfo) -> Column fails { Damaged } {
+    let s: Shop = Shop.new()
+    try { decode_tree(f, base, c, mut s)? } catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+}
+
+fn decode_tree(f: [u8], base: u64, c: ColumnInfo, mut s: Shop) -> Column fails { Damaged } {
+    let size: u64 = c.size.to_u64()
+    if size > 0 && (c.from < base || c.from - base > f.len || size > f.len - (c.from - base) || c.sums < base || c.sums - base + pieces(size) * 8 > f.len) { fail Damaged { at: c.from } }
+    let mine: [u8] = if size == 0 { f[0..0] } else { f[c.from - base..c.from - base + size] }
+    if size > 0 && !checked_run(mine, f[c.sums - base..c.sums - base + pieces(size) * 8], size, 0, size) { fail Damaged { at: c.from } }
+    let n: u64 = c.count.to_u64()
+    let stored: Kind = c.kind.stored()
+    if !c.has_nulls && c.tag == CONST && c.kind is .List | .Text | .Bytes {
+        if mine.len != 0 || n * c.a != c.kids[0].count.to_u64() || c.kids[0].count.to_u64() > std.u32.MAX.to_u64() { fail Damaged { at: c.from } }
+        let kids: Vec<Column> = []
+        for k in c.kids { kids.push(decode_tree(f, base, k, mut s)?) }
+        let out: Column = Column { kind: c.kind, size: c.each, data: [], ends: [], valid: [], kids: [], repr: REPR_UNIFORM, repr_n: n, repr_a: c.a, repr_b: 0 }
+        if c.kind.is_blob() {
+            out.data = std.mem.take(mut kids[0].data)
+            if c.kind is .Text && !whole_text(out, n) { fail Damaged { at: c.from } }
+        } else { out.kids = move kids }
+        return out
+    }
+    let own: Column = decode_with(stored, c.tag, c.a, c.b, c.has_nulls, mine, n, mut s)?
+    if !c.kind.nests() && !c.kind.is_blob() { own.kind = c.kind; return own }
+    let kids: Vec<Column> = []
+    for k in c.kids { kids.push(decode_tree(f, base, k, mut s)?) }
+    let out: Column = Column { kind: c.kind, size: c.each, data: [], ends: [], valid: std.mem.take(mut own.valid), kids: [], repr: REPR_PLAIN, repr_n: 0, repr_a: 0, repr_b: 0 }
+    if c.kind is .List | .Text | .Bytes {
+        if own.repr != REPR_PLAIN { own.materialize() }
+        if !add_up(mut own.data.view_of_mut(), n, 0, c.kids[0].count.to_u64()) { fail Damaged { at: c.from } }
+        out.ends = std.mem.take(mut own.data)
+    } else if c.kind is .Union {
+        let used: Vec<u32> = Vec.filled(c.kids.len(), 0u32)
+        out.ends = Vec.zeroed_u8(n * 4)
+        if !place_kids(own.data, n, mut used, mut out.ends.view_of_mut()) { fail Damaged { at: c.from } }
+        for k in 0..used.len() { if used[k] != c.kids[k].count { fail Damaged { at: c.from } } }
+        out.data = std.mem.take(mut own.data)
+    }
+    if c.kind.is_blob() {
+        out.data = std.mem.take(mut kids[0].data)
+        if c.kind is .Text && !whole_text(out, n) { fail Damaged { at: c.from } }
+    } else { out.kids = move kids }
+    out
+}
+
+/// Turns lengths into ends, counting from `from`, which must come to `total`.
+fn add_up(mut b: [u8], n: u64, from: u64, total: u64) -> bool {
+    let end: u64 = from
+    let i: u64 = 0
+    while i < n { end += std.bytes.load_u32_le(b, i * 4).to_u64(); std.bytes.store_u32_le_slice(mut b, i * 4, (end & 0xFFFF_FFFF).to_u32()); i += 1 }
+    end == total && total <= std.u32.MAX.to_u64()
+}
+
+/// Where each value of a union is in its kid.
+fn place_kids(which: [u8], n: u64, mut used: Vec<u32>, mut ends: [u8]) -> bool {
+    for i in 0..n {
+        let k: u64 = which[i].to_u64()
+        if k >= used.len() { return false }
+        std.bytes.store_u32_le_slice(mut ends, i * 4, used[k])
+        used[k] += 1
+    }
+    true
+}
+
+pub fn Opened.columns(o: Opened, f: [u8], k: Block) -> Vec<ColumnInfo> fails { Damaged } { o.columns_in(f, 0, k)? }
+
+/// The same when `f` is the file from byte `base` on.
+fn Opened.columns_in(o: Opened, f: [u8], base: u64, k: Block) -> Vec<ColumnInfo> fails { Damaged } {
+    if k.at < base || k.at - base >= f.len || k.end() - base > f.len { fail Damaged { at: k.at } }
+    let cols: Vec<ColumnInfo> = columns_of(f[k.at - base..k.end() - base], k, o.id)?
+    for i in 0..cols.len() { if i >= o.schemas[k.channel.to_u64()].fields.len() || !cols[i].is_a(o.schemas[k.channel.to_u64()].fields[i]) { fail Damaged { at: k.at } } }
+    cols
+}
+
+pub fn read_column(f: [u8], c: ColumnInfo) -> Column fails { Damaged } { decode_column(f, 0, c)? }

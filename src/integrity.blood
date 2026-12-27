@@ -1,0 +1,114 @@
+/// Keep the checked source open for the operation that relies on it.
+/// Index browsing, playback and live follow can still read selected columns.
+namespace slab
+
+/// A verdict may depend on only one column, but it names the whole file.
+/// Check the index, every block and any outer packs before certifying it.
+pub fn Remains.require_verified(r: Remains) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    if !r.o.clean { fail Refused { why: "The Slab file has no complete index. It may still be growing." } }
+    let report = r.check()?
+    if !report.perfect() {
+        let errors: Vec<str> = []
+        if report.faults > 0 { errors.push("damaged seal") }
+        if !report.good_header { errors.push("damaged header") }
+        if !report.good_index { errors.push("bad index") }
+        if report.bad_blocks > 0 { errors.push("bad blocks: ${report.bad_blocks}") }
+        if report.bad_columns > 0 { errors.push("bad columns: ${report.bad_columns}") }
+        if report.lost > 0 { errors.push("bytes lost: ${report.lost}") }
+        fail Refused { why: "Slab verification failed (${std.text.join(errors, ", ")}). Run slab check for details." }
+    }
+}
+
+/// Unfinished recordings have no final index. When permitted, expose only
+/// their readable prefix. Its unfinished status must reach the final report.
+pub fn for_verdict(path: str, allow_prefix: bool) -> Part needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    if std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind != .File {
+        fail Refused { why: "A recording must be a regular file." }
+    }
+    let f = Remains.open(path)?
+    errdefer Remains.close(move f)
+    if f.o.clean || !allow_prefix { f.require_verified()? }
+    f.part()
+}
+
+/// Small files can be wholly in memory even when opened by path.
+fn Part.walk_blocks(p: Part, mut x: Opening) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    if p.data.is_empty() { x.run(false, p.fd, Reach.for_file(p.fd))? }
+    else { while x.stage != .Done { x.step(p.data, 0)? } }
+}
+
+/// Whether every block from byte `at` on, which should be number `seq`, still has the header and directory it was
+/// written with. Moves both on to after the last block with rows, so only what's new is read next time.
+pub fn Part.unbroken(p: Part, mut at: u64, mut seq: u64) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    // Only a finished file is ever sealed.
+    if p.sealed { return true }
+    let x: Opening = Opening.over_all(p.long, p.o.id, p.o.good_header)
+    x.walk_from(std.num.max(at, FILE_HEADER), seq)
+    p.walk_blocks(mut x)?
+    if x.o.lost_blocks > 0 { return false }
+    if x.o.blocks.len() > 0 { let k: Block = x.o.blocks[x.o.blocks.len() - 1]; at = k.end(); seq = k.seq + 1 }
+    true
+}
+
+/// Lists only blocks that are still what they were, whatever the index says. An index part also has the blocks before
+/// it that were damaged since, so with it the list would depend on whether it was there yet.
+pub fn Part.list_by_blocks(mut p: Part) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let o: Opened = if p.sealed { p.o.clone() } else {
+        let x: Opening = Opening.over_all(p.long, p.o.id, p.o.good_header)
+        p.walk_blocks(mut x)?
+        Opening.done(move x)
+    }
+    if p.sealed {
+        // Claims are settled again below, by what's left.
+        o.recordings = p.told.clone()
+        o.blocks = [k for k in p.o.blocks if p.o.index_is_right(p.bytes(k.at, k.head())?, k)]
+        o.lost_blocks += p.o.blocks.len() - o.blocks.len()
+    }
+    o.clean = p.o.clean
+    let (told, by_channel, clears) = o.prepare_index(.None)
+    p.told = move told
+    p.by_channel = move by_channel
+    p.clears = clears
+    p.blurred = o.blurred()
+    p.known_lost = 0
+    p.o = move o
+}
+
+/// Verifies the identity of the opened source, even if the name is briefly
+/// made to refer to another file between two opens.
+pub fn Part.same_file(p: Part, was: std.sys.Stat) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    p.file_stat()? == .Some(was)
+}
+
+/// The physical file behind a disk reader. A reopened path can point
+/// elsewhere even if the replacement carries the same Slab recording ID.
+pub fn Part.file_stat(p: Part) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.fd.disk is .Some(fd) { .Some(std.sys.Fs.stat_fd(fd)?) } else { .None }
+}
+
+/// A viewer can have already read a tiny recording into memory and closed
+/// the descriptor. Compare those bytes against the case digest. Otherwise
+/// compare the actual open file to the descriptor that produced the digest.
+pub fn Part.matches_source(p: Part, was: std.sys.Stat, sha: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.fd.disk.is_some() { return p.same_file(was)? }
+    p.data.len() == was.len && slab.artifacts.hex(std.crypto.sha256(p.data)) == sha
+}
+
+/// Old MCAP exports could describe one recording several times, once
+/// with the notes from each file. Their readings have one identity. A
+/// reader must also consider every warning about that same recording.
+pub fn Recording.same_run(a: Recording, b: Recording) -> bool {
+    a.app == b.app && a.name == b.name && a.is_layout == b.is_layout
+}
+
+pub fn Recording.add_notes(mut a: Recording, b: Recording) {
+    for n in b.notes { if !a.notes.contains(n) { a.notes.push(n.clone()) } }
+}
+
+pub fn Opened.about_run(o: Opened, at: u64) -> Recording {
+    let r = o.recordings[at].clone()
+    for i in 0..o.recordings.len() {
+        if i != at && r.same_run(o.recordings[i]) { r.add_notes(o.recordings[i]) }
+    }
+    r
+}

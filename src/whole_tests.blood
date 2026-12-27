@@ -1,0 +1,670 @@
+/// Recordings that were never finished, or that are too big to have in memory: opened, checked, repaired, tidied
+/// and sealed a piece at a time, and files that have no name until they're whole.
+namespace slab
+
+fn same_open(a: Opened, b: Opened) -> bool { a.says(b) && a.clean == b.clean && a.lost == b.lost && a.lost_blocks == b.lost_blocks && a.good_header == b.good_header && a.walked == b.walked }
+
+/// Where blocks start, or could, and of what kind.
+fn starts(f: [u8]) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = []
+    if f.len < HEADER + 4 { return out }
+    for i in 0..f.len - HEADER { if std.bytes.load_u32_le(f, i) == BLOCK_MAGIC { out.push((i, f[i + 4])) } }
+    out
+}
+
+/// A recording of up to `most` chunks, small ones and big ones, that may be finished.
+fn any_file(id: u64, most: u64, big: u64, mut seed: u64) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, (1 + next_rand(mut seed) % 6).to_u32())
+    two_channels(mut w)?
+    for b in 0..next_rand(mut seed) % (most + 1) {
+        let r: u64 = next_rand(mut seed) % 30
+        if r == 0 { let _ = w.record(Recording { app: "a$b", name: "n", is_layout: false, notes: [("k", "v")] }, .None)? }
+        // Another recording inside of this one, blocks, index and all.
+        if r == 1 { let (f, _) = sample(id + b % 2, 1 + b % 5, b % 3 == 0)?; let _ = w.add(1, smuggle(f, mut seed))? }
+        let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, if r < 4 { big } else { 1 + r }, mut seed))?
+    }
+    if next_rand(mut seed) % 2 == 0 { w.close()? }
+    w.take()
+}
+
+/// Does something to a file that could happen to it, or that somebody could do to it.
+fn harm(mut f: Vec<u8>, id: u64, mut seed: u64) fails { Refused } {
+    if f.len() < 60 { return }
+    match next_rand(mut seed) % 9 {
+        0 => { f.truncate(next_rand(mut seed) % (f.len() + 1)) },
+        1 => { f[next_rand(mut seed) % f.len()] ^= (1 + next_rand(mut seed) % 255).to_u8() },
+        2 | 3 | 4 | 5 => {
+            // One of the last blocks, or one that holds it all together.
+            let all: Vec<(u64, u8)> = starts(f)
+            if all.len() == 0 { return }
+            let k: (u64, u8) = all[all.len() - 1 - next_rand(mut seed) % std.num.min(all.len(), 3)]
+            if next_rand(mut seed) % 3 > 0 { for _ in 0..12 { k = all[next_rand(mut seed) % all.len()]; if k.1 != DATA { break } } }
+            let at: u64 = std.num.min(k.0 + next_rand(mut seed) % 120, f.len() - 1)
+            f[at] = if next_rand(mut seed) % 3 == 0 { (next_rand(mut seed) % 4).to_u8() } else { f[at] ^ (1 << (next_rand(mut seed) % 8)).to_u8() }
+            if next_rand(mut seed) % 2 == 0 { reseal(mut f, k.0) }
+        },
+        6 => { let a: u64 = next_rand(mut seed) % f.len(); for i in a..std.num.min(f.len(), a + next_rand(mut seed) % 600) { f[i] = 0 } },
+        7 => {
+            // What an older file left behind.
+            let old: Vec<u8> = any_file(id + next_rand(mut seed) % 2, 20, 400, mut seed)?
+            f.push_bytes(old[if old.len() > f.len() { f.len() } else { next_rand(mut seed) % old.len() }..old.len()])
+        },
+        _ => { f[next_rand(mut seed) % 60] ^= (1 + next_rand(mut seed) % 255).to_u8(); if next_rand(mut seed) % 2 == 0 { let c: u32 = std.hash.crc32c(f[0..28]); f.put_u32_le(28, c) } },
+    }
+}
+
+/// Opens `f`, showing no more of it than what's asked for, or all of it at once.
+fn shown(f: [u8], r: Option<Reach>, look: u64) -> Opened fails { Damaged, Unsupported } {
+    let x: Opening = Opening.new(f.len)
+    x.look = look
+    let (from, to): (u64, u64) = (0, if r.is_none() { f.len } else { 0 })
+    while x.stage != .Done {
+        if r is .Some(s) { if x.from < from || x.to > to { let w: (u64, u64) = x.reach(s); from = w.0; to = w.1; assert from <= x.from && to >= x.to && to <= f.len } }
+        x.step(f[from..to], from)?
+    }
+    Opening.done(move x)
+}
+
+/// What came of opening something, and why not if it couldn't be.
+struct OpenedAs { o: Option<Opened>, why: str }
+
+fn OpenedAs.same(a: OpenedAs, b: OpenedAs) -> bool { if a.o is .Some(x) { if b.o is .Some(y) { return same_open(x, y) } }; a.why == b.why && a.o.is_none() == b.o.is_none() }
+fn as_shown(f: [u8], r: Option<Reach>, look: u64) -> OpenedAs { try { OpenedAs { o: .Some(shown(f, r, look)?), why: "" } } catch { Damaged { at } => OpenedAs { o: .None, why: "damaged $at" }, Unsupported { major, features } => OpenedAs { o: .None, why: "$major $features" } } }
+fn as_any(f: [u8]) -> OpenedAs { try { let (_, o) = open_any(f.to_vec())?; OpenedAs { o: .Some(move o), why: "" } } catch { Damaged { at } => OpenedAs { o: .None, why: "damaged $at" }, Unsupported { major, features } => OpenedAs { o: .None, why: "$major $features" } } }
+fn as_loaded(path: str) -> OpenedAs needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    try { let p: Part = Part.load(path)?; defer Part.close(move p); OpenedAs { o: .Some(p.o.clone()), why: "" } } catch { Damaged { at } => OpenedAs { o: .None, why: "damaged $at" }, Unsupported { major, features } => OpenedAs { o: .None, why: "$major $features" }, std.os.Errno { code } => { fail std.os.Errno { code } } }
+}
+
+/// Why `Remains.open` won't open it.
+fn refusal(path: str) -> str needs { std.sys.Fs, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno } {
+    try { Remains.close(Remains.open(path)?); "" } catch { Damaged { at } => "damaged $at", Unsupported { major, features } => "$major $features", _ => ? }
+}
+
+fn add_to(path: str, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close(move fd) catch { _ => () }
+    std.sys.Fs.write_all(fd, b)?
+}
+
+fn checked_by(path: str, most: u64) -> Report needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported } {
+    let r: Remains = Remains.open(path)?
+    defer Remains.close(move r)
+    r.check_by(most)?
+}
+
+test "a file opens the same whole and in pieces, whatever happened to it" {
+    let (clean, chained, over_all, refused) = (0u64, 0u64, 0u64, 0u64)
+    for go in 0u64..3000 {
+        let seed: u64 = go * 2654435761 + 1
+        for _ in 0..5 { let _ = next_rand(mut seed) }
+        let f: Vec<u8> = any_file(5, 20, 400, mut seed)?
+        for _ in 0..next_rand(mut seed) % 4 { harm(mut f, 5, mut seed)? }
+        // How far back it looks for an index part matters too, and files here are small.
+        let look: u64 = [150u64, 700, 3000, LOOK_BACK, LOOK_BACK][next_rand(mut seed) % 5]
+        let most: u64 = if go % 2 == 0 { 30 } else { 5000 }
+        let r: Reach = Reach { tail: next_rand(mut seed) % 300, back: HEADER + next_rand(mut seed) % most, ahead: HEADER + next_rand(mut seed) % most }
+        let a: OpenedAs = as_shown(f, .None, look)
+        assert a.same(as_shown(f, .Some(r), look))
+        if a.o is .Some(o) { if o.clean { clean += 1 } else if o.walked + FILE_HEADER == f.len() { over_all += 1 } else { chained += 1 } } else { refused += 1 }
+    }
+    assert clean > 200 && chained > 500 && over_all > 200 && refused > 20
+}
+
+test "whichever index part is damaged, nothing else is lost, and only what comes after a good one is gone over" {
+    let (f, _) = sample(5, 30, false)?
+    let whole: Opened = open(f)?
+    let parts: Vec<u64> = [k.0 for k in starts(f) if k.1 == INDEX]
+    assert parts.len() == 10 && !whole.clean && whole.lost == 0 && whole.blocks.len() == 30
+    let end_of: Vec<u64> = [at + HEADER + std.bytes.load_u32_le(f, at + 28).to_u64() + std.bytes.load_u32_le(f, at + 32).to_u64() for at in parts]
+    assert whole.walked == f.len() - end_of[9]
+    let ways: Vec<Option<Reach>> = [.None, .Some(ON_DISK), .Some(Reach { tail: 0, back: 90, ahead: 90 })]
+    for i in 0..10 {
+        for place in [0u64, 9, 30, HEADER, HEADER + 8, HEADER + PART_FIXED + 1, HEADER + PART_FIXED + 9] {
+            let g: Vec<u8> = f.clone()
+            g[parts[i] + place] ^= 3
+            for r in ways {
+                let o: Opened = shown(g, r, LOOK_BACK)?
+                assert o.blocks.len() == 30 && o.id == 5 && !o.clean
+                for k in 0u64..30 { assert o.blocks[k].at == whole.blocks[k].at && o.blocks[k].rows == whole.blocks[k].rows }
+                // The parts before the damaged one still work. Before the first, there are none.
+                assert o.walked == f.len() - if i == 0 { FILE_HEADER } else { end_of[i - 1] }
+                // With only its own list damaged, every byte still belongs to something.
+                assert (o.lost > 0) == (place < HEADER + PART_FIXED + 4)
+            }
+        }
+    }
+    // How far back it looks: up to the last part, and not one byte less.
+    let back: u64 = f.len() - parts[9]
+    assert shown(f, .None, back)?.walked == whole.walked && shown(f, .None, back - 1)?.walked == f.len() - FILE_HEADER
+}
+
+test "a list of index parts that leaves one out isn't believed" {
+    let (whole, _) = sample(5, 30, true)?
+    // The last one too, and all of them.
+    for drop in [1u64, 2, 11] {
+        let (w, seed): (Writer, u64) = (Writer.new(5, 3), 12)
+        two_channels(mut w)?
+        for b in 0u64..30 { let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, 12, mut seed))? }
+        if w.pending_n > 0 { w.write_index()? }
+        assert w.parts.len() == 11 * LISTED
+        w.parts.truncate(w.parts.len() - drop * LISTED)
+        w.close()?
+        let f: Vec<u8> = w.take()
+        assert open(whole)?.clean && f.len() == whole.len() - drop * LISTED
+        let o: Opened = open(f)?
+        // The parts are still there, and lead to each other.
+        assert !o.clean && o.blocks.len() == 30 && o.lost == 0 && o.walked < f.len() / 10
+    }
+}
+
+test "a block that went missing after the last index part is missed, though the file was finished" {
+    let (w, seed): (Writer, u64) = (Writer.new(5, 3), 12)
+    two_channels(mut w)?
+    for b in 0u64..30 { let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, 12, mut seed))? }
+    if w.pending_n > 0 { w.write_index()? }
+    w.seq += 1
+    w.close()?
+    let o: Opened = open(w.take())?
+    assert !o.clean && o.blocks.len() == 30 && o.lost == 0 && o.lost_blocks == 1
+}
+
+test "opened from the disk it's the same, wherever the pieces it's read in end" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("s.bin")?
+        let seed: u64 = 4711
+        for go in 0u64..250 {
+            let f: Vec<u8> = any_file(5, 25, 4000, mut seed)?
+            for _ in 0..go % 4 { harm(mut f, 5, mut seed)? }
+            std.sys.Fs.write(path, f)?
+            assert as_loaded(path)?.same(as_shown(f, .None, LOOK_BACK))
+        }
+        // The last index part starts `back` before the end, give or take, so its header or its list is in two pieces.
+        let w: Writer = Writer.new(5, 3)
+        two_channels(mut w)?
+        for b in 0u64..30 { let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, 1500, mut seed))? }
+        let f: Vec<u8> = w.take()
+        let (last, _) = [k for k in starts(f) if k.1 == INDEX][9]
+        for back in [ON_DISK.back, 2 * ON_DISK.back, ON_DISK.back - HEADER, ON_DISK.ahead, 4096] {
+            for off in 0u64..84 {
+                let g: Vec<u8> = f.clone()
+                g.resize_u8(last + back + off - 42, 0)
+                std.sys.Fs.write(path, g)?
+                let a: OpenedAs = as_loaded(path)?
+                assert a.same(as_shown(g, .None, LOOK_BACK))
+                if a.o is .Some(o) { if g.len() >= f.len() { assert o.walked < g.len() - last && o.blocks.len() == 30 } } else { assert false }
+            }
+        }
+    }
+}
+
+test "a file that grows while it's read stays what it was when it was opened" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("s.bin")?
+        let (f, _) = sample(5, 60, true)?
+        for to in [f.len() / 3, f.len() / 2, f.len() - END_SIZE - 5] {
+            std.sys.Fs.write(path, f[0..to].to_vec())?
+            let p: Part = Part.load(path)?
+            defer Part.close(move p)
+            let r: Remains = Remains.open(path)?
+            defer Remains.close(move r)
+            let early: Remains = Remains.open(path)?
+            let added = try add_to(path, f[to..f.len()])
+            let e: Part = Remains.part(move early)
+            defer Part.close(move e)
+            added?
+            let was: Opened = open(f[0..to])?
+            assert p.size()? == to && r.size == to && same_open(p.o, was) && same_open(r.o, was)
+            for k in p.o.blocks { assert p.everything(k)?.len() > 0 }
+            let (a, b) = (r.check()?, check(f[0..to])?)
+            assert a.rows == b.rows && a.lost == b.lost && a.blocks == b.blocks && a.bad_columns == 0
+            assert e.size()? == to && same_open(e.o, was)
+            let q: Part = Remains.part(Remains.open(path)?)
+            defer Part.close(move q)
+            assert q.size()? == f.len()
+            // Opened again, there's more.
+            assert as_loaded(path)?.same(as_shown(f, .None, LOOK_BACK))
+        }
+    }
+}
+
+test "checked, repaired and tidied a piece at a time, it's the same as in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, one, two): (str, str, str) = (d.join("s.bin")?, d.join("one.slab")?, d.join("two.slab")?)
+        let (faults, bad_index, left_out, cut, perfect, refused) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let shelf: Shelf = Shelf.new()
+        for go in 0u64..500 {
+            let seed: u64 = go * 2654435761 + 77
+            for _ in 0..5 { let _ = next_rand(mut seed) }
+            let f: Vec<u8> = any_file(5, 25, if go % 5 == 0 { 3000 } else { 300 }, mut seed)?
+            let sealed: bool = (go % 2 == 0) && open(f)?.clean
+            if sealed { f = seal_front(f)? }
+            for _ in 0..next_rand(mut seed) % 3 {
+                if !sealed { harm(mut f, 5, mut seed)? }
+                else if next_rand(mut seed) % 4 == 0 { f.truncate(f.len() - next_rand(mut seed) % (f.len() / 2)) }
+                else { let n: u64 = [f.len(), 900, 200][next_rand(mut seed) % 3]; let at: u64 = next_rand(mut seed) % std.num.min(n, f.len()); f[if n == 200 { f.len() - 1 - at } else { at }] ^= 9 }
+            }
+            std.sys.Fs.write(path, f)?
+            let t: OpenedAs = as_any(f)
+            let .Some(o) = t.o else { assert refusal(path)? == t.why; continue }
+            let (a, b) = (check_file(f.clone())?, checked_by(path, 60 + next_rand(mut seed) % (if go % 2 == 0 { 300 } else { 200_000 }))?)
+            assert a.blocks == b.blocks && a.rows == b.rows && a.bad_columns == b.bad_columns && a.bad_blocks == b.bad_blocks && a.lost == b.lost && a.good_index == b.good_index && a.good_header == b.good_header && a.faults == b.faults && a.bad_index == b.bad_index
+            if a.faults > 0 { faults += 1 }
+            if a.bad_index > 0 { bad_index += 1 }
+            if a.perfect() { perfect += 1 }
+            let p: Part = Remains.part(Remains.open(path)?)
+            defer Part.close(move p)
+            assert same_open(p.o, o)
+            // What's left out is what `health` says about the bytes in memory.
+            let m: Part = Part.new(f.clone())?
+            defer Part.close(move m)
+            let kept: Vec<u64> = [k.at for k in m.o.blocks if health(m.data, 0, m.o, k) is .Some(h) && h.is_empty()]
+            let left: Left = p.leave_bad_by(if go % 3 == 0 { AT_A_TIME } else { next_rand(mut seed) % 9000 })?
+            assert left.damaged == m.o.blocks.len() - kept.len() && [k.at for k in p.o.blocks if !p.cut.contains(k.at)] == kept
+            assert left.gone + p.o.blocks.len() == m.o.blocks.len() && p.cut.len() == left.damaged - left.gone
+            // What stayed of the others is as it was.
+            for k in p.o.blocks {
+                let .Some(c) = p.cut.lookup(k.at) else { continue }
+                let was: Vec<ColumnInfo> = m.o.columns(m.data, Block { channel: c.channel, ..k })?
+                let now: Vec<Column> = p.columns(k, 0, c.stay.len(), mut shelf)?
+                for i in 0..now.len() {
+                    assert now[i].same(read_column(m.data, was[c.stay[i]])?) && p.o.schemas[k.channel.to_u64()].fields[i] == m.o.schemas[c.channel.to_u64()].fields[c.stay[i]]
+                    let there: Vec<Block> = [x for x in m.o.blocks if x.at == k.at]
+                    let (a, b) = (p.o.range(k, i), m.o.range(there[0], c.stay[i]))
+                    assert if a is .Some(x) { if b is .Some(y) { x.0 == y.0 && x.1 == y.1 && x.2 == y.2 } else { false } } else { b.is_none() }
+                }
+                cut += 1
+            }
+            assert p.by_channel == p.o.by_channel()
+            if kept.len() < m.o.blocks.len() { left_out += 1 }
+            // By way of a draft on the disk, in bits, or all in memory.
+            let x: str = try { p.tidy_by(one, 2, false, 0, 1 + next_rand(mut seed) % 3000)?; "" } catch { Refused { why } => why, _ => ? }
+            let y: str = try { p.tidy_by(two, 2, false, SMALL, PUT_AT)?; "" } catch { Refused { why } => why, _ => ? }
+            assert x == y
+            // With a schema that nobody but a hand could have made.
+            if x != "" { refused += 1; continue }
+            assert std.sys.Fs.read(one)? == std.sys.Fs.read(two)? && check_file(std.sys.Fs.read(one)?)?.perfect()
+            // Every row is still there.
+            let q: Part = Part.load(one)?
+            defer Part.close(move q)
+            let (rows, now) = (0u64, 0u64)
+            for k in p.o.blocks { rows += k.rows.to_u64() }
+            for k in q.o.blocks { now += k.rows.to_u64() }
+            assert rows == now
+        }
+        assert faults > 20 && bad_index > 3 && left_out > 20 && cut > 20 && perfect > 50 && refused < 5
+    }
+}
+
+test "a seal with something wrong at the front" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("s.slab")?
+        let (f, _) = sample(5, 30, true)?
+        let g: Vec<u8> = seal_front(f)?
+        let x: Front = front_of(g)?
+        // There's a spare of the index. The packs have none.
+        for i in 0u64..FILE_HEADER {
+            let (a, b): (Vec<u8>, Vec<u8>) = (g.clone(), g.clone())
+            a[40 + i] ^= 1
+            std.sys.Fs.write(path, a)?
+            let p: Part = Part.load(path)?
+            defer Part.close(move p)
+            assert !p.o.good_header && p.o.says(open(f)?) && refusal(path)? == "" && checked_by(path, 5000)?.faults == 1
+            b[x.packs[0].at + i] ^= 1
+            std.sys.Fs.write(path, b)?
+            assert refusal(path)? == as_any(b).why
+        }
+        // A head that belongs to another recording.
+        g[16] ^= 1
+        let sum: u32 = std.hash.crc32c(g[0..28])
+        g.put_u32_le(28, sum)
+        std.sys.Fs.write(path, g)?
+        let (_, o) = open_any(g)?
+        assert !o.good_header && o.says(open(f)?) && refusal(path)? == "" && checked_by(path, 5000)?.faults == 1
+    }
+}
+
+test "damage that loses nothing is still noticed" {
+    provide { std.tasks.PoolTasks } {
+        let (f, _) = sample(5, 30, false)?
+        assert check(f)?.bad_index == 0 && check(f)?.lost == 0
+        // The list in an index part in the middle. Nothing is lost, but every block has to be gone over.
+        let at: u64 = [k.0 for k in starts(f) if k.1 == INDEX][4]
+        let g: Vec<u8> = f.clone()
+        g[at + HEADER + PART_FIXED + 9] ^= 3
+        let r: Report = check(g)?
+        assert r.bad_index == 1 && r.blocks == 30 && r.lost == 0 && r.bad_blocks == 0 && r.bad_columns == 0
+        // In a finished one that makes it less than perfect.
+        let (f, _) = sample(5, 30, true)?
+        let at: u64 = [k.0 for k in starts(f) if k.1 == INDEX][4]
+        assert check(f)?.perfect()
+        f[at + HEADER + PART_FIXED + 9] ^= 3
+        assert check(f)?.bad_index == 1 && !check(f)?.perfect()
+        // The zeros between a block's small runs and its big ones.
+        let w: Writer = Writer.new(5, 3)
+        two_channels(mut w)?
+        let seed: u64 = 3
+        let _ = w.add(0, chunk(0, 0, 20_001, mut seed))?
+        w.close()?
+        let f: Vec<u8> = w.take()
+        let k: Block = open(f)?.blocks[0]
+        let from: u64 = k.at + HEADER + k.dir.to_u64() + k.small.to_u64()
+        let to: u64 = round_up(from, LINE)
+        assert to > from && k.body > k.small && check(f)?.perfect()
+        for i in from..to {
+            assert f[i] == 0
+            let g: Vec<u8> = f.clone()
+            g[i] = 1
+            assert check(g)?.lost == 1 && !check(g)?.perfect()
+        }
+    }
+}
+
+test "sealing a recording that's on the disk, or that comes through a pipe" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, to): (str, str) = (d.join("s.bin")?, d.join("s.slab")?)
+        let w: Writer = Writer.new(5, 6)
+        two_channels(mut w)?
+        let seed: u64 = 3
+        for b in 0u64..24 { let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, 100 + b * 90, mut seed))? }
+        w.close()?
+        let f: Vec<u8> = w.take()
+        std.sys.Fs.write(path, f)?
+        let r: Remains = Remains.open(path)?
+        defer Remains.close(move r)
+        assert r.seal(to)? == std.sys.Fs.read(to)?.len() && std.sys.Fs.read(to)? == seal_front(f)?
+        // Not if anything is wrong with it. What was there stays.
+        let g: Vec<u8> = f.clone()
+        g[f.len() / 2] ^= 1
+        std.sys.Fs.write(path, g)?
+        let r: Remains = Remains.open(path)?
+        defer Remains.close(move r)
+        let sealed: Option<u64> = try r.seal(to)
+        assert sealed.is_none() && std.sys.Fs.read(to)? == seal_front(f)? && std.sys.Fs.list(d.path())?.len() == 2
+
+        // A pipe has no end to look at first, so it's read whole.
+        for from in [path.clone(), to.clone()] {
+            let sh: std.sys.Command = std.sys.command("sh")
+            let pipe: str = d.join("pipe")?
+            sh.args = ["-c", "rm -f '$pipe'; mkfifo '$pipe'; cat '$from' > '$pipe' 2>/dev/null &"]
+            let _ = std.sys.run_bytes(sh, 1000)?
+            let (a, b) = (checked_by(pipe, 1000)?, check_file(std.sys.Fs.read(from)?)?)
+            assert a.blocks == b.blocks && a.rows == b.rows && a.bad_columns == b.bad_columns && a.lost == b.lost && a.perfect() == (from == to)
+        }
+    }
+}
+
+test "tidying video goes the same way from the disk" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, one, two): (str, str, str) = (d.join("s.bin")?, d.join("one.slab")?, d.join("two.slab")?)
+        for ids in [false, true] { for marks in [std.Vec.new<u64>(), [0, 3], [0, 1, 4]] {
+            let f: Vec<u8> = a_film([true, false, false, true, false, false], marks, ids)?
+            std.sys.Fs.write(path, f)?
+            let p: Part = Part.load(path)?
+            defer Part.close(move p)
+            assert p.wrong_marks()? == wrong_marks(f, open(f)?)? && (p.wrong_marks()? > 0) == (marks == [0, 1, 4])
+            for remark in [false, true] {
+                let _ = p.tidy_by(one, 2, remark, 0, 50)?
+                let _ = p.tidy_by(two, 2, remark, SMALL, PUT_AT)?
+                assert std.sys.Fs.read(one)? == std.sys.Fs.read(two)?
+                for t in [5i64, 10, 25, 39, 40, 65] { assert clip_at(unseal(std.sys.Fs.read(one)?)?, t)? == clip_at(tidied(f, remark)?, t)? }
+            }
+        } }
+    }
+}
+
+/// How long a channel of measurements gets if chunk number `odd` has only a few rows, added one by one or `at_once`.
+fn long_channel(odd: u64, at_once: bool) -> u64 needs { std.tasks.Tasks } fails { Refused } {
+    let w: Writer = Writer.new(5, 1000)
+    let s: Schema = Schema.new("/m")
+    s.clock("t"); s.field("x", "", .F64)
+    let _ = w.describe(s)?
+    let (q, seed): (Queue, u64) = (Queue.new(), 9)
+    for b in 0u64..100 {
+        let (t, x): (Vec<u64>, Vec<u64>) = ([], [])
+        let rows: u64 = if b == odd { 5 } else { 2000 }
+        for i in 0..rows { t.push(b * 100_000 + i * 10); x.push(((next_rand(mut seed) % 900).to_f64() / 10.0).to_bits()) }
+        if at_once { q.add(mut w, 0, [col(.I64, t), col(.F64, x)])? } else { let _ = w.add(0, [col(.I64, t), col(.F64, x)])? }
+    }
+    q.finish(mut w)?
+    w.take().len()
+}
+
+test "the writer goes on packing as it did for a big chunk after one of a few rows" {
+    let (w, seed): (Writer, u64) = (Writer.new(5, 1000), 9)
+    two_channels(mut w)?
+    for rows in [2000u64, 5, 1, 2000, 100, 3000] {
+        let _ = w.add(0, chunk(0, 1, rows, mut seed))?
+        assert w.taught.lookup(0) == .Some(if rows < 1000 { 2000 } else { rows.to_u32() })
+    }
+}
+
+test "a chunk of a few rows doesn't say how the big ones after it are packed" {
+    provide { std.tasks.PoolTasks } {
+        // Every so often a chunk is looked at afresh, and those after it are packed like it.
+        for at_once in [false, true] {
+            let usual: u64 = long_channel(70, at_once)?
+            for odd in [0u64, 63, 64, 65] { assert long_channel(odd, at_once)? < usual + usual / 50 }
+        }
+    }
+}
+
+/// One of about 12 MB, which takes three threads to read.
+fn wide_file() -> Vec<u8> fails { Refused } {
+    let (w, seed): (Writer, u64) = (Writer.new(78, 4), 6)
+    let s: Schema = on_t("/wide")
+    s.field("v", "", .U64)
+    let c: u32 = w.describe(s)?
+    for i in 0u64..24 {
+        let (t, v): (Vec<u8>, Vec<u8>) = ([], [])
+        for j in 0..60_000u64 { t.push_u64_le(i * 60_000 + j); v.push_u64_le(next_rand(mut seed)) }
+        let _ = w.add(c, [Column.of(.I64, move t), Column.of(.U64, move v)])?
+    }
+    w.close()?
+    w.take()
+}
+
+test "a recording that takes several threads to read is the same as in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, to): (str, str) = (d.join("s.bin")?, d.join("s.slab")?)
+        let f: Vec<u8> = wide_file()?
+        assert f.len() > 9_000_000
+        // The end is gone, and one value near the middle is wrong.
+        f.truncate(f.len() - 700_000)
+        let hurt: Block = open(f)?.blocks[19]
+        let whole: Vec<u8> = seal_front(wide_file()?)?
+        for way in 0..3 {
+            // Unfinished, then sealed, then sealed and cut off.
+            let g: Vec<u8> = if way == 0 { f.clone() } else { whole.clone() }
+            if way == 0 { g[hurt.end() - 1] ^= 1 }
+            if way == 2 { g.truncate(g.len() - 700_000) }
+            std.sys.Fs.write(path, g)?
+            for most in [AT_A_TIME, 9_000_000, 100_000] {
+                let (a, b) = (checked_by(path, most)?, check_file(g.clone())?)
+                assert a.rows == b.rows && a.blocks == b.blocks && a.lost == b.lost && a.bad_columns == b.bad_columns && a.perfect() == (way == 1) && b.perfect() == (way == 1) && (a.bad_columns == 1) == (way == 0)
+            }
+            let r: Remains = Remains.open(path)?
+            defer Remains.close(move r)
+            let was: Recovered = recover(g.clone())?
+            if way == 0 { let all: Vec<u8> = Vec.zeroed_u8(r.size - 5); r.fill(mut all.view_of_mut(), 5)?; assert all == was.data[5..r.size] }
+            for k in r.o.blocks { let all: Vec<u8> = Vec.zeroed_u8(k.end() - k.at); assert r.read(mut Shelf.new(), mut all.view_of_mut(), k.at) == 0 && all == was.data[k.at..k.end()].to_vec() }
+            if way == 1 { assert r.seal(to)? == g.len() && std.sys.Fs.read(to)? == g }
+        }
+    }
+}
+
+fn names_at(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { let out: Vec<str> = [x.name.clone() for x in std.sys.Fs.list(dir)?]; out.sort(); out }
+
+/// Writes `text` to a new file, and puts it in place if `finish`. Gives back what's in the folder before that.
+fn swap_in(path: str, text: str, finish: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let s: Swap = Swap.file(path)?
+    let fd: std.os.Fd = s.open()?
+    defer std.os.close_quiet(move fd)
+    s.write(fd, std.bytes.of_str(text))?
+    let there: Vec<str> = names_at(folder_of(path))?
+    if finish { s.place(fd)? }
+    there
+}
+
+test "a file has no name until it's whole, and then takes the place of what was there" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("a b.txt")?
+        assert swap_in(path, "one", false)?.len() == 0 && names_at(d.path())?.len() == 0
+        assert swap_in(path, "one", true)?.len() == 0 && std.sys.Fs.read_text(path)? == "one"
+        // Who may read it stays the same.
+        std.sys.Fs.remove(path)?
+        std.os.close_quiet(std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 0o600)?)
+        assert swap_in(path, "one", true)? == ["a b.txt"]
+        assert swap_in(path, "two", false)? == ["a b.txt"] && std.sys.Fs.read_text(path)? == "one"
+        assert swap_in(path, "two", true)? == ["a b.txt"] && std.sys.Fs.read_text(path)? == "two" && names_at(d.path())? == ["a b.txt"]
+        assert (stat_at(path)? catch { _ => .None }) is .Some(x) && x.mode & 0o777 == 0o600
+
+        // On a disk that can't do that, it has a name of its own from the start.
+        let name: str = d.join("a b.txt.7.part")?
+        let fd: std.os.Fd = std.os.open(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420)?
+        defer std.os.close_quiet(move fd)
+        std.os.write_all(fd, std.bytes.of_str("three"))?
+        put_file(fd, name, path)?
+        assert std.sys.Fs.read_text(path)? == "three" && names_at(d.path())? == ["a b.txt"]
+        assert folder_of("a.slab") == "." && folder_of("b/a.slab") == "b" && folder_of("/a.slab") == "/" && folder_of("./a.slab") == "."
+        // A folder in the way: nothing is left behind.
+        std.sys.Fs.make_dir_all(d.join("dir/x")?)?
+        let fd: std.os.Fd = new_file(name, 420)?
+        defer std.os.close_quiet(move fd)
+        assert (try put_file(fd, name, d.join("dir")?)).is_err() && names_at(d.path())? == ["a b.txt", "dir"]
+    }
+}
+
+test "folders that a killed export left behind are deleted, and nothing else" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        for x in ["out.1000000000017.part/a", "out.18446744073709551615.part", "out.1000000000018.part", "out..part", "out.x1000000000007.part", "out.1000000000017.part.old", "out2.1000000000017.part", "oux.1000000000017.part", "out.1000000000017", "out.17.part", "1000000000017.part", "out/b"] { std.sys.Fs.make_dir_all(d.join(x)?)? }
+        std.sys.write_text(d.join("out.1000000000017.part/a/table")?, "x")?
+        std.sys.write_text(d.join("out.1000000000019.part")?, "a file")?
+        let s: Swap = Swap.folder(d.join("out")?)?
+        let mine: std.os.Fd = s.hold()?
+        defer std.os.close_quiet(move mine)
+        // Another export to the same place that's still going.
+        let busy: Swap = Swap { draft: d.join("out.1000000000018.part")?, path: d.join("out")?, mode: .None }
+        let left: Vec<str> = ["1000000000017.part", "out", "out..part", "out.1000000000017", "out.17.part", "out.1000000000017.part.old", "out.1000000000018.part", "out.1000000000019.part", "out.x1000000000007.part", "out2.1000000000017.part", "oux.1000000000017.part", std.path.file_name(s.draft)?]
+        left.sort()
+        let other: std.os.Fd = busy.hold()?
+        s.clear_away()
+        std.os.close_quiet(move other)
+        assert names_at(d.path())? == left
+        // Now that one is gone, however it went, and so is its folder.
+        s.clear_away()
+        assert !std.sys.Fs.exists(busy.draft)? && std.sys.Fs.exists(s.draft)? && std.sys.Fs.exists(d.join("out/b")?)?
+        // What was replaced isn't unfinished. Someone may have put something in it at the last moment.
+        std.sys.write_text(d.join("out/notes")?, "mine")?
+        std.sys.write_text("${s.draft}/new", "x")?
+        let .Some(old) = s.place_folder()? else { assert false; return }
+        s.clear_away()
+        assert std.sys.Fs.read_text("$old/notes")? == "mine" && names_at(s.path)? == ["new"] && !std.sys.Fs.exists(s.draft)?
+    }
+}
+
+/// Runs one of the commands that go over a whole recording, and gives back its exit code and what it said.
+fn said(a: Vec<str>) -> (u8, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.Malformed, std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    provide { std.sys.Stdio.Capture } {
+        let code: Option<u8> = slab.bench.whole.command(a)?
+        (code ?? 99, std.sys.Stdio.Capture.stderr_text()?)
+    }
+}
+
+test "check, repair, tidy, front and info on a recording that was cut off and damaged" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (path, to, sealed): (str, str, str) = (d.join("s.bin")?, d.join("new.slab")?, d.join("sealed.slab")?)
+        let (f, _) = sample(5, 30, false)?
+        let blocks: Vec<Block> = open(f)?.blocks
+        f.truncate(blocks[25].at + 60)
+        std.sys.Fs.write(path, f)?
+        assert said(["check", "$path"])? == (1, "perfect=false blocks=25 rows=300 bad_blocks=0 bad_columns=0 lost_bytes=60 good_index=false good_header=true\n")
+        // One value in a block that an index part covers, and that part's own list.
+        f[blocks[4].end() - 1] ^= 1
+        f[[k.0 for k in starts(f) if k.1 == INDEX][1] + HEADER + PART_FIXED + 9] ^= 1
+        std.sys.Fs.write(path, f)?
+        assert said(["check", "$path"])? == (1, "perfect=false blocks=25 rows=300 bad_blocks=0 bad_columns=1 lost_bytes=60 good_index=false good_header=true bad_index_parts=1\n")
+        let info: str = "/arm/joint: 156 rows in 13 chunks\n    log Kind.I64 ns\n    sensor Kind.I64 ns\n    angle Kind.F64 rad\n    raw Kind.F32 \n    mode Kind.U8 \n/log: 144 rows in 12 chunks\n    log Kind.I64 ns\n    text Kind.Text \n    blob Kind.Bytes \n"
+        assert said(["info", "$path"])? == (0, info)
+        let (code, text) = said(["repair", "$path", "$to"])?
+        assert code == 0 && text.starts_with("0 blocks missing, 1 damaged, 25 saved\nlost 12 rows of /arm/joint, but only mode\n25 chunks, ${f.len()} bytes -> ") && text.ends_with(" bytes, 300 rows\n")
+        assert said(["check", "$to"])?.1.starts_with("perfect=true ") && names_at(d.path())?.len() == 2
+        // One block after the last index part is damaged too, and there's another one after it.
+        let (g, _) = sample(5, 30, false)?
+        g.truncate(blocks[27].end())
+        g[blocks[26].at + 9] ^= 1
+        std.sys.Fs.write(path, g)?
+        assert said(["repair", "$path", "$to"])?.1.starts_with("1 blocks missing, 0 damaged, 27 saved\n")
+        // Finished but not sealed yet.
+        let (g, _) = sample(6, 30, true)?
+        std.sys.Fs.write(path, g)?
+        assert said(["front", "$path", "$sealed"])? == (0, "") && std.sys.Fs.read(sealed)? == seal_front(g)?
+        assert said(["tidy", "$sealed", "$to"])?.0 == 0 && said(["check", "$to"])?.1.contains(" rows=360 ") && said(["dump", "$path"])?.0 == 99
+        // The place it names is where the damage is in the file.
+        let (w, seed): (Writer, u64) = (Writer.new(7, 3), 3)
+        two_channels(mut w)?
+        for b in 0u64..2 { let _ = w.add(0, chunk(0, b, 40_000, mut seed))? }
+        w.close()?
+        let g: Vec<u8> = w.take()
+        let o: Opened = open(g)?
+        let k: Block = o.blocks[1]
+        let c: Vec<ColumnInfo> = o.columns(g, k)?
+        assert c[3].big
+        g[c[3].from + 5] ^= 1
+        std.sys.Fs.write(path, g)?
+        let p: Part = Part.load(path)?
+        defer Part.close(move p)
+        let shelf: Shelf = Shelf.new()
+        assert p.got(k, 3, 5, mut shelf) is .Bad(at) && at == c[3].from
+    }
+}
+
+test "a browsable file with a damaged spare cannot promise a complete selection" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab-spare")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = d.join("signals.slab")?
+        let w = Writer.new(5, 6)
+        two_channels(mut w)?
+        let seed = 3u64
+        for b in 0u64..4 { let _ = w.add((b % 2).to_u32(), chunk(b % 2, b, 500, mut seed))? }
+        w.close()?
+        let original = seal_front(w.take())?
+        assert spare_in(original).is_some()
+        for i in 0..4 {
+            let bytes = original.clone()
+            if i == 1 { let _ = bytes.pop()? }
+            if i == 2 { bytes[bytes.len() - 17] ^= 1 }
+            if i == 3 { bytes.push(42) }
+            std.sys.Fs.write(path, bytes)?
+            let p = Part.load(path)?
+            defer Part.close(move p)
+            assert p.o.clean && p.o.good_header
+            assert p.intact_end() == (i == 0)
+            assert p.intact_end() == check_file(bytes)?.perfect()
+            let r = Remains.open(path)?
+            defer Remains.close(move r)
+            let reason = try { r.require_verified()?; "" } catch { Refused { why } => why, _ => ? }
+            if i == 0 { assert reason == "" } else { assert reason.contains("damaged seal") }
+        }
+    }
+}

@@ -1,0 +1,344 @@
+/// The index of a finished file: a catalog that says which channels there are, and an index for each of them.
+///
+///     catalog    what's needed to find the rest: recordings, channels, how long everything is, and the packs
+///     indexes    a channel's fields, its blocks, where the pieces of those are, and their smallest and largest values
+///
+/// A question about one path only needs the catalog and that path's index. Unpacking has a fixed cost, so small
+/// indexes share a frame. Nothing in here says what the file looked like before it was finished, except where each
+/// block was: that's in the block's own header, and tells a block of this file from a leftover.
+namespace slab
+
+/// Where the catalog starts. Before it are the file header, a check value and how long the catalog is.
+priv const CATALOG: u64 = 44
+/// Indexes smaller than this share a frame.
+priv const SHARE_UP_TO: u64 = 16_384
+/// The most a frame or the catalog unpacks to.
+priv const LONG_FRAME: u64 = 1_073_741_824
+
+/// What the catalog says about a channel, which its index has to agree with. `counts` is what `counts_for` says plus
+/// 1, or 0. `ends` holds for its own, that some of its rows clear earlier ones.
+@derive(Copy, Eq)
+struct Tallied { recording: u32, role: u8, ends: bool, counts: u64, blocks: u64, rows: u64, first: i64, last: i64 }
+
+/// Indexes that are packed together: those of `many` channels, from number `from` on.
+@derive(Copy)
+struct Folded { from: u64, many: u64, full: u64, at: u64, len: u64, crc: u32 }
+
+/// `lens` is how long each channel's index is.
+struct Catalog { front: Front, recordings: Vec<Recording>, paths: Vec<str>, channels: Vec<Tallied>, lens: Vec<u64>, folded: Vec<Folded> }
+
+// Making one.
+
+fn Opened.tallied(o: Opened, s: Schema, mine: Vec<u64>) -> Tallied {
+    let t: Tallied = Tallied { recording: s.recording, role: s.role, ends: s.find(CLEAR).is_some(), counts: if s.counts_for() is .Some(n) { n + 1 } else { 0 }, blocks: mine.len(), rows: 0, first: 0, last: 0 }
+    for j in 0..mine.len() {
+        let k: Block = o.blocks[mine[j]]
+        t.rows += k.rows.to_u64()
+        if j == 0 { t.first = k.first_time; t.last = k.last_time } else { t.first = std.num.min(t.first, k.first_time); t.last = std.num.max(t.last, k.last_time) }
+    }
+    t
+}
+
+/// A channel's index. Its numbers go together by what they are, because then they pack better. `places` is where the
+/// pieces of its blocks are, in the order they had.
+fn Opened.channel_index(o: Opened, s: Schema, mine: Vec<u64>, places: Vec<Extent>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let about: Vec<u8> = s.packed()
+    push_varint(mut out, about.len())
+    out.push_bytes(about)
+    let was: u64 = 0
+    for i in mine { push_varint(mut out, o.blocks[i].seq - was); was = o.blocks[i].seq }
+    for i in mine { push_varint(mut out, o.blocks[i].rows.to_u64()) }
+    for i in mine { push_varint(mut out, o.blocks[i].dir.to_u64()) }
+    for i in mine { push_varint(mut out, o.blocks[i].body.to_u64()) }
+    for i in mine { push_varint(mut out, o.blocks[i].small.to_u64()) }
+    // How far each is after the end of the last one, which is often the same.
+    was = 0
+    for i in mine { push_varint(mut out, o.blocks[i].at - was); was = o.blocks[i].end() }
+    was = 0
+    for i in mine { push_varint(mut out, zigzag(less(o.blocks[i].first_time.to_u64(), was))); was = o.blocks[i].last_time.to_u64() }
+    for i in mine { push_varint(mut out, less(o.blocks[i].last_time.to_u64(), o.blocks[i].first_time.to_u64())) }
+    // A code for each column of each block, then the ranges of those that have one.
+    let ranges: Vec<u8> = []
+    for i in mine {
+        for x in o.briefs(o.blocks[i]) { out.push(o.ranges[x.0]); ranges.push_bytes(o.ranges[x.0 + 1..x.1]) }
+    }
+    out.push_bytes(ranges)
+    push_varint(mut out, places.len())
+    was = 0
+    for x in places { push_varint(mut out, x.lo - was); was = x.hi }
+    for x in places { push_varint(mut out, x.hi - x.lo) }
+    was = 0
+    for x in places { push_varint(mut out, zigzag(less(x.at, was))); was = x.at + x.hi - x.lo }
+    out
+}
+
+@overflow(wrap) fn less(a: u64, b: u64) -> u64 { a - b }
+@overflow(wrap) fn plus(a: u64, b: u64) -> u64 { a + b }
+
+/// Every channel's index, packed. `places` has where the pieces are, by channel.
+struct Bound { lens: Vec<u64>, folded: Vec<Folded>, bytes: Vec<u8> }
+
+fn Opened.bind(o: Opened, by: Vec<Vec<u64>>, places: Vec<Vec<Extent>>) -> Bound needs { std.tasks.Tasks } fails { Refused } {
+    let which: Vec<u64> = [c for c in 0..o.schemas.len()]
+    let made: Vec<Vec<u8>> = std.tasks.par_map_dynamic(which, 1) { c => o.channel_index(o.schemas[c], by[c], places[c]) }
+    let out: Bound = Bound { lens: [], folded: [], bytes: [] }
+    let c: u64 = 0
+    while c < made.len() {
+        let x: Folded = Folded { from: c, many: 0, full: 0, at: 0, len: 0, crc: 0 }
+        while c < made.len() && (x.many == 0 || x.full + made[c].len() <= SHARE_UP_TO) { x.many += 1; x.full += made[c].len(); out.lens.push(made[c].len()); c += 1 }
+        if x.full > LONG_FRAME { fail Refused { why: "too many blocks on one channel to seal, keep it as it is" } }
+        out.folded.push(x)
+    }
+    let packed: Vec<Vec<u8>> = std.tasks.par_map_dynamic(out.folded, 1) { x =>
+        let all: Vec<u8> = Vec.with_capacity<u8>(x.full)
+        for i in x.from..x.from + x.many { all.push_bytes(made[i]) }
+        std.compress.zstd.compress(all)
+    }
+    for i in 0..packed.len() {
+        out.folded[i].len = packed[i].len()
+        out.folded[i].crc = std.hash.crc32c(packed[i])
+        out.bytes.push_bytes(packed[i])
+    }
+    out
+}
+
+/// The file header, the catalog and the indexes. `packs` are the packs, `soft` how long those are unpacked, and `bulk`
+/// how long everything after them is.
+fn Opened.whole_index(o: Opened, by: Vec<Vec<u64>>, b: Bound, packs: Vec<Pack>, soft: u64, bulk: u64) -> Vec<u8> fails { Refused } {
+    let cat: Vec<u8> = []
+    push_varint(mut cat, o.recordings.len())
+    for i in 0..o.recordings.len() { let x: Vec<u8> = o.recordings[i].packed(i.to_u32()); push_varint(mut cat, x.len()); cat.push_bytes(x) }
+    push_varint(mut cat, o.schemas.len())
+    for c in 0..o.schemas.len() {
+        let s: view Schema = o.schemas[c]
+        let t: Tallied = o.tallied(s, by[c])
+        push_varint(mut cat, s.path.len())
+        cat.push_str(s.path)
+        push_varint(mut cat, t.recording.to_u64())
+        cat.push(t.role)
+        cat.push(if t.ends { 1 } else { 0 })
+        for x in [t.counts, t.blocks, t.rows, zigzag(t.first.to_u64()), less(t.last.to_u64(), t.first.to_u64()), b.lens[c]] { push_varint(mut cat, x) }
+    }
+    push_varint(mut cat, b.folded.len())
+    for x in b.folded { push_varint(mut cat, x.many); push_varint(mut cat, x.len); cat.push_u32_le(x.crc) }
+    push_varint(mut cat, soft)
+    for p in packs { cat.push_u32_le(p.len.to_u32() | (if p.packed { PACKED } else { 0 })); cat.push_u32_le(p.crc) }
+    push_varint(mut cat, bulk)
+    if cat.len() > LONG_FRAME { fail Refused { why: "too many channels to seal, keep it as it is" } }
+    let z: Vec<u8> = std.compress.zstd.compress(cat)
+    let out: Vec<u8> = Vec.with_capacity<u8>(CATALOG + z.len() + b.bytes.len())
+    out.push_bytes(MAGIC[0..8])
+    out.push_u16_le(MAJOR)
+    out.push_u16_le(0)
+    out.push_u32_le(IS_SEALED)
+    out.push_u64_le(o.id)
+    out.push_u32_le(0)
+    out.push_u32_le(std.hash.crc32c(out))
+    // The catalog's check value is for the header too, so a header from another file doesn't go with it. Not for the
+    // header's own: with that included, any header would come to the same.
+    let sizes: Vec<u8> = out[0..28].to_vec()
+    sizes.push_u32_le(z.len().to_u32())
+    sizes.push_u32_le(cat.len().to_u32())
+    sizes.push_bytes(z)
+    out.push_u32_le(std.hash.crc32c(sizes))
+    out.push_bytes(sizes[28..sizes.len()])
+    out.push_bytes(b.bytes)
+    out
+}
+
+// Reading one.
+
+/// The catalog of a finished file that's `size` bytes long. `get` gives its bytes from the first to the second.
+fn read_catalog(size: u64, get: (u64, u64) -> Vec<u8> fails E) -> Catalog fails { Damaged, Unsupported, E } {
+    if size < CATALOG { fail Damaged { at: 0 } }
+    let h: Vec<u8> = get(0, CATALOG)?
+    if h[0..8] != MAGIC[0..8] || std.hash.crc32c(h[0..28]) != std.bytes.load_u32_le(h, 28) { fail Damaged { at: 0 } }
+    let (major, features) = (std.bytes.load_u16_le(h, 8), std.bytes.load_u32_le(h, 12))
+    if major != MAJOR || features != IS_SEALED { fail Unsupported { major, features } }
+    let end: u64 = CATALOG + std.bytes.load_u32_le(h, 36).to_u64()
+    let full: u64 = std.bytes.load_u32_le(h, 40).to_u64()
+    if end > size || full > LONG_FRAME { fail Damaged { at: 36 } }
+    let z: Vec<u8> = h[0..28].to_vec()
+    z.push_bytes(get(36, end)?)
+    if std.hash.crc32c(z) != std.bytes.load_u32_le(h, 32) { fail Damaged { at: 32 } }
+    let b: Vec<u8> = unzip(z[CATALOG - 8..z.len()], full)?
+    let c: Cursor = Cursor { at: 0, end: b.len() }
+    let out: Catalog = Catalog { front: Front.empty(), recordings: [], paths: [], channels: [], lens: [], folded: [] }
+    for i in 0..c.varint(b)? {
+        let n: u64 = c.varint(b)?
+        let at: u64 = c.skip(n)?
+        let (number, r) = read_recording(b[at..at + n])?
+        if number.to_u64() != i { fail Damaged { at: CATALOG } }
+        out.recordings.push(move r)
+    }
+    for _ in 0..c.varint(b)? {
+        let n: u64 = c.varint(b)?
+        let at: u64 = c.skip(n)?
+        out.paths.push(std.text.from_utf8_slice(b[at..at + n]) catch { _ => { fail Damaged { at: CATALOG } } })
+        let recording: u64 = c.varint(b)?
+        if recording >= out.recordings.len() { fail Damaged { at: CATALOG } }
+        let t: Tallied = Tallied { recording: recording.to_u32(), role: c.u8(b)?, ends: c.u8(b)? != 0, counts: c.varint(b)?, blocks: c.varint(b)?, rows: c.varint(b)?, first: unzigzag(c.varint(b)?).to_i64(), last: 0 }
+        t.last = plus(t.first.to_u64(), c.varint(b)?).to_i64()
+        out.channels.push(t)
+        out.lens.push(c.varint(b)?)
+    }
+    let (at, next) = (end, 0u64)
+    for _ in 0..c.varint(b)? {
+        let x: Folded = Folded { from: next, many: c.varint(b)?, full: 0, at, len: c.varint(b)?, crc: c.u32(b)? }
+        if x.many > out.lens.len() - next || x.len > size { fail Damaged { at } }
+        for i in next..next + x.many { if out.lens[i] > LONG_FRAME { fail Damaged { at } }; x.full += out.lens[i]; if x.full > LONG_FRAME { fail Damaged { at } } }
+        next += x.many
+        at += x.len
+        if at > size { fail Damaged { at: size } }
+        out.folded.push(x)
+    }
+    if next != out.lens.len() { fail Damaged { at: CATALOG } }
+    out.front.id = std.bytes.load_u64_le(h, 16)
+    out.front.index = at
+    let soft: u64 = c.varint(b)?
+    if soft > LIMIT_SOFT { fail Damaged { at: CATALOG } }
+    for i in 0..(soft + PACK - 1) / PACK {
+        let x: u32 = c.u32(b)?
+        let p: Pack = Pack { at, len: (x & ~PACKED).to_u64(), packed: x & PACKED != 0, crc: c.u32(b)? }
+        let whole: u64 = std.num.min(PACK, soft - i * PACK)
+        if p.len == 0 || p.len > whole || (!p.packed && p.len != whole) { fail Damaged { at: CATALOG } }
+        out.front.packs.push(p)
+        at += p.len
+    }
+    let bulk: u64 = c.varint(b)?
+    if c.at != b.len() || bulk > std.i64.MAX.to_u64() { fail Damaged { at: CATALOG } }
+    out.front.soft = soft
+    out.front.end = at
+    out.front.have = std.num.min(size, PREVIEW)
+    out.front.stop = at + bulk
+    out
+}
+
+/// Which channels to open for questions about these paths. A clear reaches down from the paths above. Channels that
+/// aren't readings can matter to any path.
+fn Catalog.wanted(c: Catalog, paths: Vec<str>) -> Vec<bool> {
+    let above: Set<str> = Set.new()
+    let these: Set<str> = Set.new()
+    for p in paths {
+        let _ = these.insert(p.clone())
+        let at: str = p.clone()
+        while parent(at) is .Some(up) { if !above.insert(up.clone()) { break }; at = up }
+    }
+    [c.channels[i].role != READINGS || these.contains(c.paths[i]) || (c.channels[i].ends && above.contains(c.paths[i])) for i in 0..c.paths.len()]
+}
+
+/// The indexes that have any of those.
+fn Catalog.frames(c: Catalog, take: Vec<bool>) -> Vec<Folded> {
+    let out: Vec<Folded> = []
+    for x in c.folded { for i in x.from..x.from + x.many { if take[i] { out.push(x); break } } }
+    out
+}
+
+/// Opens the channels to `take`. The others have a number, but no path or fields, so no question finds them.
+fn Catalog.open(mut c: Catalog, take: Vec<bool>, get: (u64, u64) -> Vec<u8> fails E) -> Opened fails { Damaged, E } {
+    let o: Opened = Opened { id: c.front.id, schemas: [], recordings: c.recordings.clone(), blocks: [], ranges: [], clean: true, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
+    for i in 0..take.len() { let s: Schema = Schema.new(""); s.channel = i.to_u32(); s.recording = c.channels[i].recording; s.role = NOT_OPEN; o.schemas.push(move s) }
+    let some: u64 = 0
+    for x in c.frames(take) {
+        let z: Vec<u8> = get(x.at, x.at + x.len)?
+        if std.hash.crc32c(z) != x.crc { fail Damaged { at: x.at } }
+        let b: Vec<u8> = unzip(z, x.full)?
+        if b.len() != x.full { fail Damaged { at: x.at } }
+        let at: u64 = 0
+        for i in x.from..x.from + x.many {
+            if take[i] {
+                o.open_channel(b[at..at + c.lens[i]], i, c.channels[i], mut c.front) catch { Damaged { .. } => { fail Damaged { at: x.at } } }
+                if o.schemas[i].path != c.paths[i] { fail Damaged { at: x.at } }
+                some += 1
+            }
+            at += c.lens[i]
+        }
+    }
+    if some > 1 {
+        o.blocks.sort_by { x, y => x.at.cmp(y.at) }
+        c.front.spans.sort_by { x, y => x.lo.cmp(y.lo) }
+    }
+    let past: u64 = FILE_HEADER
+    for k in o.blocks { if k.at < past || k.end() < k.at || k.at + k.head() > k.end() { fail Damaged { at: CATALOG } }; past = k.end() }
+    past = 0
+    for h in c.front.spans { if h.lo < past { fail Damaged { at: CATALOG } }; past = h.hi }
+    o
+}
+
+/// Reads the index of channel `ch`, which has to agree with what the catalog says.
+fn Opened.open_channel(mut o: Opened, b: [u8], ch: u64, told: Tallied, mut f: Front) fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: b.len }
+    let len: u64 = c.varint(b)?
+    let from: u64 = c.skip(len)?
+    let s: Schema = read_schema(b[from..from + len])?
+    let (n, first, fields) = (told.blocks, o.blocks.len(), s.fields.len())
+    // Every block takes a few bytes at least, so this can't be made to ask for a lot of memory.
+    if s.channel.to_u64() != ch || n > b.len { fail Damaged { at: 0 } }
+    let was: u64 = 0
+    for _ in 0..n { was = plus(was, c.varint(b)?); o.blocks.push(Block { at: 0, seq: was, first_time: 0, last_time: 0, still: s.clocks == 0, channel: ch.to_u32(), rows: 0, dir: 0, body: 0, small: 0, ranges: 0 }) }
+    for i in first..first + n { o.blocks[i].rows = c.small_varint(b)?; if o.blocks[i].rows == 0 || o.blocks[i].rows.to_u64() > MAX_ROWS { fail Damaged { at: c.at } } }
+    for i in first..first + n { o.blocks[i].dir = c.small_varint(b)? }
+    for i in first..first + n { o.blocks[i].body = c.small_varint(b)? }
+    for i in first..first + n { o.blocks[i].small = c.small_varint(b)? }
+    was = 0
+    for i in first..first + n { let at: u64 = plus(was, c.varint(b)?); if at < was || at > std.i64.MAX.to_u64() { fail Damaged { at: c.at } }; o.blocks[i].at = at; was = o.blocks[i].end() }
+    // How long a block takes goes after how long it is after the last one.
+    let gaps: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { gaps.push(unzigzag(c.varint(b)?)) }
+    was = 0
+    for i in 0..n {
+        let t: u64 = plus(was, gaps[i])
+        was = plus(t, c.varint(b)?)
+        o.blocks[first + i].first_time = t.to_i64()
+        o.blocks[first + i].last_time = was.to_i64()
+        if was.to_i64() < t.to_i64() { fail Damaged { at: c.at } }
+    }
+    let codes: u64 = c.skip(n * fields)?
+    let kinds: Vec<(u8, u64)> = [(x.plots().code(), x.plots().width() * 2) for x in s.fields]
+    for i in 0..n {
+        o.blocks[first + i].ranges = o.ranges.len()
+        for j in 0..fields {
+            let code: u8 = b[codes + i * fields + j]
+            if code & 63 != kinds[j].0 || (code & 128 != 0 && kinds[j].1 == 0) { fail Damaged { at: codes } }
+            o.ranges.push(code)
+            if code & 128 != 0 && (j > 0 || s.clocks == 0) { let at: u64 = c.skip(kinds[j].1)?; o.ranges.push_bytes(b[at..at + kinds[j].1]) }
+        }
+    }
+    let m: u64 = c.varint(b)?
+    if m > b.len { fail Damaged { at: c.at } }
+    let lows: Vec<u64> = Vec.with_capacity<u64>(m)
+    for _ in 0..m { lows.push(c.varint(b)?) }
+    was = 0
+    let start: u64 = f.spans.len()
+    for i in 0..m {
+        let lo: u64 = plus(was, lows[i])
+        was = plus(lo, c.varint(b)?)
+        if lo > was { fail Damaged { at: c.at } }
+        f.spans.push(Extent { lo, hi: was, at: 0 })
+    }
+    was = 0
+    let bulk: u64 = f.stop - f.end
+    for i in start..start + m {
+        let h: Extent = f.spans[i]
+        h.at = plus(was, unzigzag(c.varint(b)?))
+        was = plus(h.at, h.hi - h.lo)
+        if h.hi - h.lo > f.soft + bulk || h.at > f.soft + bulk || was > f.soft + bulk || (h.at < f.soft && was > f.soft) { fail Damaged { at: c.at } }
+        f.spans[i] = h
+    }
+    if c.at != b.len { fail Damaged { at: c.at } }
+    o.schemas[ch] = move s
+    if o.tallied(o.schemas[ch], [i for i in first..first + n]) != told { fail Damaged { at: 0 } }
+}
+
+/// What a channel is when its index wasn't read.
+priv const NOT_OPEN: u8 = 255
+
+fn Cursor.small_varint(mut c: Cursor, b: [u8]) -> u32 fails { Damaged } { let x: u64 = c.varint(b)?; if x > std.u32.MAX.to_u64() { fail Damaged { at: c.at } }; x.to_u32() }
+
+/// What `Opened.delivered` would say with every channel open.
+fn Catalog.delivered(c: Catalog) -> Counts {
+    let out: Counts = Counts { all: Map.new() }
+    for t in c.channels { if t.counts > 0 && t.blocks > 0 { out.add(t.recording.to_u64(), t.counts - 1, t.rows) } }
+    out
+}

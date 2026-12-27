@@ -1,0 +1,231 @@
+/// A second look at `once.blood`: what goes through a cut, a trip through another format or an older version, and back.
+namespace slab
+
+/// Joins files as `slab combine` does, or with a choice, as `slab filter` does. Neither says which clock to cut.
+fn join_as_told(from: Vec<str>, to: str, w: Option<Choice>) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    for p in from { parts.push(Part.load(p)?) }
+    let (names, lanes) = everything_to_copy(parts)
+    if w is .Some(x) { let _ = sift(parts, mut names, mut lanes, x)? }
+    let _ = make_files(mut parts, lanes, "", [Make { path: to.clone(), names: move names, spans: [] }], false, false)?
+}
+
+fn run_with(id: u64, all: [(Schema, Vec<Column>)]) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 2)
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    for x in all { let _ = w.add(w.describe(x.0)?, x.1)? }
+    w.close()?
+    w.take()
+}
+
+fn value_on(path: str, clocks: Vec<str>) -> Schema {
+    let s: Schema = Schema.new(path)
+    for c in clocks { s.clock(c) }
+    s.field("v", "", .U64)
+    s
+}
+
+/// The same rows and marks, as a version wrote them that knew nothing of `FROM`.
+fn as_older(from: str, to: str, id: u64) needs { std.os.Libc, std.sys.Fs, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let p: Vec<Part> = [Part.load(from)?]
+    defer close_all(move p)
+    let w: Writer = Writer.new(id, 4)
+    for r in p[0].o.recordings { let _ = w.record(r, .None)? }
+    let known: Vec<Option<u32>> = Vec.filled(p[0].o.schemas.len(), Option<u32>.None)
+    for k in p[0].o.blocks {
+        let c: u64 = k.channel.to_u64()
+        if known[c].is_none() { let s: Schema = p[0].o.schemas[c].clone(); s.forget_origin(); known[c] = .Some(w.describe(s)?) }
+        let _ = w.add(known[c] ?? 0, p[0].everything(k)?)?
+    }
+    w.close()?
+    std.sys.Fs.write(to, w.take())?
+}
+
+fn rows_said_at(path: str, place: str) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { [l.chan for l in lines_at(path)? if l.place.ends_with(place)].len() }
+
+/// How many records of one kind an MCAP has.
+fn records_of(f: [u8], op: u8) -> u64 {
+    let (n, at): (u64, u64) = (0, 8)
+    while at + 8 < f.len { if f[at] == op { n += 1 }; at += 9 + std.bytes.load_u64_le(f, at + 1) }
+    n
+}
+
+test "once review: an attachment is still one in the MCAP of a copy, a cut or pieces" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        let s: Schema = slab.mcap.attached_schema()
+        let c: Vec<Column> = [Column.blank(f) for f in s.fields]
+        for i in 0..4u64 { c[0].push_bits(1 + i); c[1].push_bits(0); c[2].push_text("a$i"); c[3].push_text("x"); c[4].push_blob([1, 2]) }
+        std.sys.Fs.write(whole, run_with(3, [(s, c)])?)?
+        assert records_of(wire([whole.clone()], to)?.0, 9) == 4
+        let copy: str = d.join("copy")?
+        join_as_told([whole.clone()], copy, .None)?
+        assert records_of(wire([copy], to)?.0, 9) == 4
+        let p: Vec<str> = cut_up(whole, d.join("p")?, LOGGED, [(std.i64.MIN, 3), (2, std.i64.MAX)])?
+        assert records_of(wire([p[0].clone()], to)?.0, 9) == 3
+        assert records_of(wire(p, to)?.0, 9) == 4
+    }
+}
+
+test "once review: a piece from an older version and one from this one don't say the film before the cut twice" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        let seed: u64 = 5
+        std.sys.Fs.write(whole, a_rig(mut seed)?)?
+        // In the middle of the film, away from a keyframe.
+        let p: Vec<str> = cut_up(whole, d.join("p")?, LOGGED, parts_at([1205]))?
+        let old: Vec<str> = [d.join("old0")?, d.join("old1")?]
+        for i in 0..2u64 { as_older(p[i], old[i], 50 + i)? }
+        let sets: Vec<Vec<str>> = [p.clone(), old.clone(), [p[0].clone(), old[1].clone()], [old[0].clone(), p[1].clone()]]
+        for files in sets {
+            join_as_told(files, to, .None)?
+            assert rows_said_at(to, "/film")? == 60
+            assert [w.data for w in wired(wire(files, to)?.0).0 if w.topic == "/film"].len() == 60
+        }
+    }
+}
+
+test "once review: pieces that lost their only clock keep every row" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        std.sys.Fs.write(whole, run_with(1, [(value_on("/a", ["t"]), [col(.I64, [1, 2, 3, 4, 5, 6, 7]), col(.U64, [5, 5, 5, 5, 5, 5, 6])])])?)?
+        let some: Choice = Choice.new()
+        some.drop_clocks = ["t"]
+        some.still = true
+        let p: Vec<str> = cut_up(whole, d.join("p")?, "t", parts_at([4]))?
+        join_as_told(p, to, .Some(some.clone()))?
+        assert lines_at(to)?.len() == 7
+        let still: Vec<str> = []
+        for x in p { join_as_told([x.clone()], "$x.still", .Some(some.clone()))?; still.push("$x.still") }
+        join_as_told(still, to, .None)?
+        assert lines_at(to)?.len() == 7
+    }
+}
+
+test "once review: a piece that went through `.rrd` fits one that didn't" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        std.sys.Fs.write(whole, run_with(1, [(value_on("/a", ["t"]), [col(.I64, [1, 2, 3, 3, 4, 5]), col(.U64, [5, 5, 5, 5, 5, 5])])])?)?
+        let p: Vec<str> = cut_up(whole, d.join("p")?, "t", [(std.i64.MIN, 4), (3, std.i64.MAX)])?
+        let q: Vec<Part> = [Part.load(p[0])?]
+        defer close_all(move q)
+        let _ = slab.rrd.export(q, d.join("x.rrd")?)?
+        let _ = slab.rrd.import_file(d.join("x.rrd")?, d.join("back")?, 901)?
+        join_as_told([d.join("back")?, p[1].clone()], to, .None)?
+        assert lines_at(to)?.len() == 6
+    }
+}
+
+test "once review: pieces of plain messages that went through MCAPs with names of their own are one recording again" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("to")?
+        let w: Writer = Writer.new(8, 4)
+        let rec: u32 = w.record(Recording { app: "", name: "drive.mcap", is_layout: false, notes: [] }, .None)?
+        let m: Messages = Messages.new("/m", rec, "json", .None, [])
+        for i in 1..7i64 { m.push(i, i, 0, std.bytes.of_str("{}")) }
+        m.flush(mut w)?
+        w.close()?
+        std.sys.Fs.write(d.join("whole")?, w.take())?
+        let back: Vec<str> = []
+        for x in cut_up(d.join("whole")?, d.join("p")?, LOGGED, [(std.i64.MIN, 4), (3, std.i64.MAX)])? {
+            let _ = wire([x.clone()], "$x.mcap")?
+            let _ = slab.mcap.import_file("$x.mcap", "$x.back", 20 + back.len())?
+            back.push("$x.back")
+        }
+        join_as_told(back, to, .None)?
+        let all: Vec<SaidRow> = lines_at(to)?
+        assert all.len() == 6 && !all.any({ l => l.place != all[0].place })
+    }
+}
+
+test "once review: giving a file twice to an MCAP means the same with a piece of it beside them" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        std.sys.Fs.write(whole, run_with(5, [(value_on("/a", ["t"]), [col(.I64, [1, 6]), col(.U64, [5, 5])])])?)?
+        let piece: str = cut_up(whole, d.join("p")?, "t", [(6, std.i64.MAX)])?[0].clone()
+        let twice: u64 = wire([whole.clone(), whole.clone()], to)?.1.rows
+        assert wire([whole.clone(), whole.clone(), piece], to)?.1.rows == twice
+    }
+}
+
+test "once review: units, nulls, lists and how a block is packed never make two rows one, or one two" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (whole, to): (str, str) = (d.join("whole")?, d.join("to")?)
+        let all: Vec<(Schema, Vec<Column>)> = []
+        // One path that says the same numbers in two units.
+        for unit in ["V", "mV"] {
+            let s: Schema = on_t("/volts")
+            s.field("v", unit, .F64)
+            all.push((s, [col(.I64, [1, 2, 3, 3, 4]), col(.F64, [0, 0x8000000000000000, 0x7ff8000000000001, 0x7ff8000000000001, 0])]))
+        }
+        // Nothing, an empty list, a list of nothing, and lists that only differ in where one ends.
+        let s: Schema = on_t("/lists")
+        for name in ["x", "y"] { let l: Field = Field.new(name, "", .List); l.kids.push(Field.new("item", "", .U64)); s.fields.push(move l) }
+        let c: Vec<Column> = [Column.blank(f) for f in s.fields]
+        for i in 0..8u64 { c[0].push_bits(3) }
+        for k in 1..3u64 { for i in 0..8u64 { let n: u64 = if i % 2 == 0 { k - 1 } else { 2 - k }; for _ in 0..n { c[k].kids[0].push_bits(0) }; c[k].ends.push_u32_le(c[k].kids[0].len().to_u32()) } }
+        all.push((s, c))
+        let t: Schema = on_t("/text")
+        t.field("a", "", .Text)
+        t.field("b", "", .Text)
+        let (a, b): (Column, Column) = (Column.new(.Text), Column.new(.Text))
+        for x in ["", "a", "ab", "ab"] { a.push_text(x) }
+        for x in ["ab", "b", "", ""] { b.push_text(x) }
+        a.push_null(); b.push_text(""); a.push_text(""); b.push_null()
+        all.push((t, [col(.I64, [3, 3, 3, 3, 3, 3]), move a, move b]))
+        std.sys.Fs.write(whole, run_with(9, all)?)?
+        let p: Vec<str> = cut_up(whole, d.join("p")?, "t", [(std.i64.MIN, 3), (3, std.i64.MAX), (2, 3)])?
+        // The same rows, packed another way.
+        let q: Part = Part.load(p[1])?
+        defer Part.close(move q)
+        let _ = q.tidy(d.join("tidy")?, 44, false)?
+        let sets: Vec<Vec<str>> = [p.clone(), [p[2].clone(), p[1].clone(), p[0].clone()], [p[0].clone(), d.join("tidy")?], [d.join("tidy")?, p[0].clone(), whole.clone()]]
+        for files in sets {
+            join_as_told(files, to, .None)?
+            assert texts(lines_at(to)?) == texts(lines_at(whole)?)
+        }
+    }
+}
+
+test "once review: copies of a recording that's still being written, and cuts of them, come to the longest" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("once-review")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("to")?
+        let w: Writer = Writer.new(12, 1)
+        let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+        let c: u32 = w.describe(value_on("/a", ["t"]))?
+        let b: Vec<u8> = []
+        // The reading at 3 is there three times, and the copies are made in between.
+        let parts: Vec<Vec<u64>> = [[1, 2, 3], [3], [3, 4, 5]]
+        for i in 0..3u64 {
+            let _ = w.add(c, [col(.I64, parts[i]), col(.U64, [7 for _ in parts[i]])])?
+            if i == 2 { w.close()? }
+            b.push_bytes(w.take())
+            std.sys.Fs.write(d.join("$i")?, b.clone())?
+        }
+        let cut: str = cut_up(d.join("1")?, d.join("cut")?, "t", [(2, std.i64.MAX)])?[0].clone()
+        let sets: Vec<Vec<str>> = [[d.join("0")?, d.join("1")?, d.join("2")?], [d.join("2")?, d.join("0")?], [cut.clone(), d.join("2")?], [d.join("2")?, cut.clone(), d.join("0")?]]
+        for files in sets {
+            join_as_told(files, to, .None)?
+            assert texts(lines_at(to)?) == texts(lines_at(d.join("2")?)?)
+            // One of them was never finished, so the copy can't say that it has everything.
+            assert said_by(to)?.loss != ""
+        }
+    }
+}

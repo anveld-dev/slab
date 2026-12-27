@@ -1,0 +1,833 @@
+/// Writes our recordings as Rerun `.rrd` files, the other way round from `rrd.blood`.
+///
+/// What came from an `.rrd` goes back as it was: the same rows, row IDs, timelines, names, types and
+/// notes. The rest is made up to fit. Every value becomes a list of one, because that's what Rerun
+/// expects, and rows without an ID get one that keeps them in order. Those say which file made the ID up, with
+/// `slab:numbered`, because next to rows from elsewhere it means nothing.
+///
+/// The file ends with Rerun's own kind of index, so it can open the file without reading all of it.
+namespace slab.rrd
+
+/// The version of Rerun these files are written for.
+priv const RERUN: [u8; 4] = [0, 47, 0, 0]
+const SORBET: str = "sorbet:version"
+priv const SORBET_NOW: str = "0.1.6"
+
+// ---- Protobuf ----
+
+fn put_varint(mut b: Vec<u8>, v: u64) { let x: u64 = v; while x >= 128 { b.push(((x & 127) | 128).to_u8()); x = x >> 7 }; b.push(x.to_u8()) }
+fn put_number(mut b: Vec<u8>, id: u64, v: u64) { put_varint(mut b, id << 3); put_varint(mut b, v) }
+fn put_inside(mut b: Vec<u8>, id: u64, x: [u8]) { put_varint(mut b, (id << 3) | 2); put_varint(mut b, x.len); b.push_bytes(x) }
+
+fn tuid(hi: u64, lo: u64) -> Vec<u8> { let b: Vec<u8> = [9]; b.push_u64_le(hi); b.push(17); b.push_u64_le(lo); b }
+
+/// The short hash Rerun checks its index with.
+fn xxh32(b: [u8], seed: u32) -> u32 {
+    let (p1, p2, p3, p4, p5) = (2654435761u32, 2246822519u32, 3266489917u32, 668265263u32, 374761393u32)
+    let i: u64 = 0
+    let h: u32 = seed.wrapping_add(p5)
+    if b.len >= 16 {
+        let v: [u32; 4] = [seed.wrapping_add(p1).wrapping_add(p2), seed.wrapping_add(p2), seed, seed.wrapping_sub(p1)]
+        while b.len - i >= 16 {
+            for k in 0..4 { v[k] = turn(v[k].wrapping_add(std.bytes.load_u32_le(b, i + k * 4).wrapping_mul(p2)), 13).wrapping_mul(p1) }
+            i += 16
+        }
+        h = turn(v[0], 1).wrapping_add(turn(v[1], 7)).wrapping_add(turn(v[2], 12)).wrapping_add(turn(v[3], 18))
+    }
+    h = h.wrapping_add((b.len & 0xFFFF_FFFF).to_u32())
+    while b.len - i >= 4 { h = turn(h.wrapping_add(std.bytes.load_u32_le(b, i).wrapping_mul(p3)), 17).wrapping_mul(p4); i += 4 }
+    while i < b.len { h = turn(h.wrapping_add(b[i].to_u32().wrapping_mul(p5)), 11).wrapping_mul(p1); i += 1 }
+    h = (h ^ (h >> 15)).wrapping_mul(p2)
+    h = (h ^ (h >> 13)).wrapping_mul(p3)
+    h ^ (h >> 16)
+}
+
+fn turn(v: u32, n: u32) -> u32 { (v << n) | (v >> (32 - n)) }
+
+fn store_bytes(r: slab.Recording) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put_number(mut b, 1, if r.is_layout { 2 } else { 1 })
+    put_inside(mut b, 2, std.bytes.of_str(r.name))
+    let app: Vec<u8> = []
+    put_inside(mut app, 1, std.bytes.of_str(r.app))
+    put_inside(mut b, 3, app)
+    b
+}
+
+fn put_message(mut out: Vec<u8>, kind: u64, b: [u8]) { out.push_u64_le(kind); out.push_u64_le(b.len); out.push_bytes(b) }
+
+// ---- FlatBuffers ----
+
+/// One field of a table: its number, how many bytes it takes, and its value. `w` is 0 for a link to
+/// something already in the buffer.
+@derive(Copy)
+struct Slot { k: u64, w: u64, v: u64 }
+
+/// Fills up with zeros until the length is a multiple of `size`.
+fn line_up(mut b: Vec<u8>, size: u64) { while b.len() % size != 0 { b.push(0) } }
+
+/// A buffer built from its end to its start, exactly as Arrow's Rust library does it. That way the
+/// same table gives the same bytes, which Rerun's fingerprint of a recording's columns relies on.
+///
+/// `b` is backwards until `finish`, and every place in it is counted from the end.
+struct Flat { b: Vec<u8>, lists: Vec<(Vec<u8>, u64)>, align: u64 }
+
+fn Flat.new() -> Flat { Flat { b: [], lists: [], align: 1 } }
+
+/// Makes what comes next, of `len` bytes, start on a multiple of `to`.
+fn Flat.pad(mut o: Flat, len: u64, to: u64) { o.align = std.num.max(o.align, to); while (o.b.len() + len) % to != 0 { o.b.push(0) } }
+
+fn Flat.put(mut o: Flat, v: u64, w: u64) -> u64 {
+    o.pad(w, w)
+    for k in 0..w { o.b.push(((v >> ((w - 1 - k) * 8)) & 255).to_u8()) }
+    o.b.len()
+}
+
+fn Flat.link(mut o: Flat, to: u64) -> u64 { o.pad(4, 4); let v: u64 = o.b.len() + 4 - to; o.put(v, 4) }
+
+fn Flat.text(mut o: Flat, s: str) -> u64 {
+    o.pad(s.len() + 1, 4)
+    o.b.push(0)
+    for i in 0..s.len() { o.b.push(s.byte(s.len() - 1 - i)) }
+    o.put(s.len(), 4)
+}
+
+fn Flat.links(mut o: Flat, to: Vec<u64>) -> u64 {
+    o.pad(to.len() * 4, 4)
+    for i in 0..to.len() { let _ = o.link(to[to.len() - 1 - i]) }
+    o.put(to.len(), 4)
+}
+
+/// A list of numbers of `w` bytes, `each` of them to an item.
+fn Flat.numbers(mut o: Flat, v: Vec<u64>, w: u64, each: u64) -> u64 {
+    o.pad(v.len() * w, w)
+    for i in 0..v.len() { let _ = o.put(v[v.len() - 1 - i], w) }
+    o.put(v.len() / each, 4)
+}
+
+fn Flat.table(mut o: Flat, slots: [Slot]) -> u64 {
+    let tail: u64 = o.b.len()
+    let most: u64 = 0
+    let at: Vec<(u64, u64)> = []
+    for s in slots {
+        most = std.num.max(most, s.k + 1)
+        at.push((s.k, if s.w == 0 { o.link(s.v) } else { o.put(s.v, s.w) }))
+    }
+    let t: u64 = o.put(0, 4)
+    // Which fields it has, and where. Tables that are alike share one of these.
+    let list: Vec<u8> = Vec.zeroed_u8(4 + 2 * most)
+    std.bytes.store_u16_le(mut list.items, 0, list.len().to_u16())
+    std.bytes.store_u16_le(mut list.items, 2, (t - tail).to_u16())
+    for x in at { std.bytes.store_u16_le(mut list.items, 4 + 2 * x.0, (t - x.1).to_u16()) }
+    let where: Option<u64> = .None
+    for x in o.lists { if x.0 == list { where = .Some(x.1) } }
+    if where.is_none() {
+        for i in 0..list.len() { o.b.push(list[list.len() - 1 - i]) }
+        where = .Some(o.b.len())
+        o.lists.push((move list, o.b.len()))
+    }
+    // How far back from the table it is, which is a negative number if it comes after.
+    let back: u64 = (where ?? 0).wrapping_sub(t)
+    for k in 0..4 { o.b[t - 1 - k] = ((back >> (k * 8)) & 255).to_u8() }
+    t
+}
+
+fn Flat.notes(mut o: Flat, notes: Vec<(str, str)>) -> u64 {
+    let all: Vec<(str, str)> = notes.clone()
+    all.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    let at: Vec<u64> = []
+    for n in all {
+        let k: u64 = o.text(n.0)
+        let v: u64 = o.text(n.1)
+        at.push(o.table([Slot { k: 0, w: 0, v: k }, Slot { k: 1, w: 0, v }]))
+    }
+    o.links(at)
+}
+
+/// Finishes an Arrow message: version 5, what kind it is, how much data follows, and `head`.
+fn Flat.finish(mut o: Flat, mut out: Vec<u8>, kind: u64, body: u64, head: u64) {
+    let slots: Vec<Slot> = [Slot { k: 0, w: 2, v: 4 }, Slot { k: 1, w: 1, v: kind }]
+    if body > 0 { slots.push(Slot { k: 3, w: 8, v: body }) }
+    slots.push(Slot { k: 2, w: 0, v: head })
+    let t: u64 = o.table(slots)
+    let whole: u64 = o.align
+    o.pad(4, whole)
+    let _ = o.link(t)
+    let n: u64 = o.b.len()
+    let size: u64 = (n + 8 + 63) / 64 * 64 - 8
+    out.push_u32_le(0xFFFF_FFFF); out.push_u32_le(size.to_u32())
+    for i in 0..n { out.push(o.b[n - 1 - i]) }
+    for _ in n..size { out.push(0) }
+}
+
+// ---- Arrow types ----
+
+/// How Arrow should have a field: its type's number, what goes in the type's own table, and how the
+/// bytes are laid out. What's in the table is in the order Arrow's library has it, without what it
+/// leaves out for being the usual.
+struct Form { code: u64, slots: Vec<Slot>, zone: str, layout: Layout, codes: Vec<u64> }
+
+fn unit_of(was: str) -> u64 fails { slab.Refused } {
+    for i in 0..4 { if was.contains("[${UNITS[i]}]") { return i } }
+    fail slab.Refused { why: "an unknown unit in $was" }
+}
+
+/// The whole numbers in a text.
+fn counts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let open: bool = false
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48 || c > 57 { open = false; continue }
+        if !open { out.push(0); open = true }
+        let k: u64 = out.len() - 1
+        out[k] = std.num.min(out[k], 1_000_000_000) * 10 + (c - 48).to_u64()
+    }
+    out
+}
+
+fn form(f: slab.Field) -> Form fails { slab.Refused } {
+    let x: Form = Form { code: 0, slots: [], zone: "", layout: .Plain, codes: [] }
+    let was: str = f.note(TYPE) ?? ""
+    let wide: u64 = f.kind.width() * 8
+    match f.kind {
+        .Bool => {
+            if was == "null" { x.code = 1; x.layout = .Nothing }
+            else if was == "struct with nothing in it" { x.code = 13; x.layout = .Void }
+            else if was == "vector with nothing in it" { x.code = 16; x.layout = .Void }
+            else { x.code = 6; x.layout = .Bits }
+        },
+        .F16 | .F32 | .F64 => { x.code = 3; if !(f.kind is .F16) { x.slots.push(Slot { k: 0, w: 2, v: if f.kind is .F32 { 1 } else { 2 } }) } },
+        .Text => {
+            if was == "large_string" { x.code = 20; x.layout = .Large } else if was == "string_view" { x.code = 24; x.layout = .View } else { x.code = 5; x.layout = .Small }
+        },
+        .Bytes => {
+            if was == "large_binary" { x.code = 19; x.layout = .Large } else if was == "binary_view" { x.code = 23; x.layout = .View } else if was.starts_with("list<uint8") { x.code = 12; x.layout = .ByteItems } else { x.code = 4; x.layout = .Small }
+        },
+        .List => {
+            x.layout = .Items
+            if was == "large_list" { x.code = 21; x.layout = .LargeItems } else if was == "map" { x.code = 17 } else { x.code = 12 }
+        },
+        .Struct => { x.code = 13; x.layout = .Group },
+        .Union => {
+            x.code = 14
+            let sparse: bool = was.starts_with("sparse")
+            x.layout = if sparse { .Sparse } else { .Dense }
+            if !sparse { x.slots.push(Slot { k: 0, w: 2, v: 1 }) }
+            x.codes = counts(was)
+            if x.codes.len() != f.kids.len() { x.codes = []; for i in 0..f.kids.len() { x.codes.push(i) } }
+        },
+        .Fixed => {
+            let bytes: bool = f.kids.len() == 1 && f.kids[0].kind is .U8
+            x.layout = .FixedBytes
+            if bytes && was == "fixed_size_binary" { x.code = 15; x.slots.push(Slot { k: 0, w: 4, v: f.size.to_u64() }) }
+            else if bytes && was.starts_with("interval") { x.code = 11; if f.size != 4 { x.slots.push(Slot { k: 0, w: 2, v: if f.size == 8 { 1 } else { 2 } }) } }
+            else if bytes && was.starts_with("decimal") && counts(was).len() == 3 {
+                let c: Vec<u64> = counts(was)
+                // The digits after the point can be a negative number of them.
+                let scale: u64 = if was.contains("-") { (0 - c[2].to_i64()).to_u64() & 0xFFFF_FFFF } else { c[2] }
+                x.code = 7
+                for i in 0..3 { let v: u64 = [c[1], scale, f.size.to_u64() * 8][i]; if v != [0u64, 0, 128][i] { x.slots.push(Slot { k: i, w: 4, v }) } }
+            } else { x.code = 16; x.slots.push(Slot { k: 0, w: 4, v: f.size.to_u64() }); x.layout = .Vector }
+        },
+        _ => {
+            let whole: bool = f.kind is .I64
+            let small: bool = f.kind is .I32
+            if small && was == "date32" { x.code = 8; x.slots.push(Slot { k: 0, w: 2, v: 0 }) }
+            else if whole && was == "date64" { x.code = 8 }
+            else if (whole || small) && was.starts_with("time[") { x.code = 9; if whole { x.slots.push(Slot { k: 1, w: 4, v: 64 }) }; if unit_of(was)? != 1 { x.slots.push(Slot { k: 0, w: 2, v: unit_of(was)? }) } }
+            else if whole && was.starts_with("timestamp[") {
+                x.code = 10; if unit_of(was)? != 0 { x.slots.push(Slot { k: 0, w: 2, v: unit_of(was)? }) }
+                let shut: u64 = was.find("]") catch { std.NotFound {} => was.len() - 1 }
+                x.zone = was[shut + 1..was.len()].clone()
+            }
+            else if whole && was.starts_with("duration[") { x.code = 18; if unit_of(was)? != 1 { x.slots.push(Slot { k: 0, w: 2, v: unit_of(was)? }) } }
+            else { x.code = 2; if f.kind.is_signed() { x.slots.push(Slot { k: 1, w: 1, v: 1 }) }; x.slots.push(Slot { k: 0, w: 4, v: wide }) }
+        },
+    }
+    x
+}
+
+/// Adds a field and everything in it.
+fn Flat.field(mut o: Flat, f: slab.Field) -> u64 fails { slab.Refused } {
+    let x: Form = form(f)?
+    let notes: Vec<(str, str)> = []
+    for n in f.notes { if n.0 != TYPE && n.0 != REQUIRED && n.0 != DICTIONARY { notes.push((n.0.clone(), n.1.clone())) } }
+    if f.unit != "" { notes.push((UNIT, f.unit.clone())) }
+    let about: u64 = if notes.len() > 0 { o.notes(notes) } else { 0 }
+    let name: u64 = o.text(f.name)
+    let at: Vec<u64> = []
+    if x.layout is .ByteItems {
+        let k: slab.Field = slab.Field.new("item", "", .U8)
+        if (f.note(TYPE) ?? "") == "list<uint8>" { k.notes.push((REQUIRED, "")) }
+        at.push(o.field(k)?)
+    } else if x.code == 16 && x.layout is .Void {
+        let k: slab.Field = slab.Field.new("item", "", .Bool)
+        k.notes.push((TYPE, "null"))
+        at.push(o.field(k)?)
+    } else if !(x.layout is .FixedBytes) {
+        for k in f.kids {
+            if k.name == "" && x.layout is .Items | .LargeItems | .Vector { let named: slab.Field = k.clone(); named.name = "item"; at.push(o.field(named)?) } else { at.push(o.field(k)?) }
+        }
+    }
+    let kids: u64 = if x.code == 2 || x.code == 3 { o.links(at) } else { 0 }
+    let zone: u64 = if x.code == 10 { o.text(x.zone) } else { 0 }
+    if x.zone != "" { x.slots.push(Slot { k: 1, w: 0, v: zone }) }
+    if x.code == 14 { let v: u64 = o.numbers(x.codes, 4, 1); x.slots.push(Slot { k: 1, w: 0, v }) }
+    let ty: u64 = o.table(x.slots)
+    if kids == 0 { kids = o.links(at) }
+    let slots: Vec<Slot> = [Slot { k: 0, w: 0, v: name }, Slot { k: 2, w: 1, v: x.code }]
+    if f.note(REQUIRED).is_none() { slots.push(Slot { k: 1, w: 1, v: 1 }) }
+    slots.push(Slot { k: 5, w: 0, v: kids }); slots.push(Slot { k: 3, w: 0, v: ty })
+    if about != 0 { slots.push(Slot { k: 6, w: 0, v: about }) }
+    o.table(slots)
+}
+
+/// Adds the message that says what a table's columns are.
+fn put_schema(mut out: Vec<u8>, fields: Vec<slab.Field>, about: Vec<(str, str)>) fails { slab.Refused } {
+    let o: Flat = Flat.new()
+    let at: Vec<u64> = []
+    for f in fields { at.push(o.field(f)?) }
+    let slots: Vec<Slot> = [Slot { k: 1, w: 0, v: o.links(at) }]
+    if about.len() > 0 { slots.push(Slot { k: 2, w: 0, v: o.notes(about) }) }
+    let t: u64 = o.table(slots)
+    o.finish(mut out, 1, 0, t)
+}
+
+const DONE: u64 = 0xFFFF_FFFF
+
+/// Adds the message with a table's values, and the end.
+fn put_values(mut out: Vec<u8>, rows: u64, move v: Body) {
+    line_up(mut v.data, 64)
+    let o: Flat = Flat.new()
+    let nodes: u64 = o.numbers(v.nodes, 8, 2)
+    let bufs: u64 = o.numbers(v.bufs, 8, 2)
+    let slots: Vec<Slot> = [Slot { k: 0, w: 8, v: rows }, Slot { k: 1, w: 0, v: nodes }, Slot { k: 2, w: 0, v: bufs }]
+    if v.extra.len() > 0 { slots.push(Slot { k: 4, w: 0, v: o.numbers(v.extra, 8, 1) }) }
+    let t: u64 = o.table(slots)
+    o.finish(mut out, 3, v.data.len(), t)
+    out.push_bytes(v.data)
+    out.push_u64_le(DONE)
+}
+
+// ---- Arrow values ----
+
+/// A table's values: for each column its length and nulls, where each buffer is, and the buffers.
+struct Body { nodes: Vec<u64>, bufs: Vec<u64>, extra: Vec<u64>, data: Vec<u8> }
+
+fn Body.new() -> Body { Body { nodes: [], bufs: [], extra: [], data: [] } }
+
+fn Body.put(mut o: Body, b: [u8]) { line_up(mut o.data, 64); o.bufs.push(o.data.len()); o.bufs.push(b.len); o.data.push_bytes(b) }
+
+/// One bit each, lowest first.
+fn squeeze(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8((b.len + 7) / 8)
+    for i in 0..b.len { if b[i] != 0 { out[i / 8] |= 1u8 << (i % 8).to_u8() } }
+    out
+}
+
+/// A column's length, its nulls, and which ones they are.
+fn Body.start(mut o: Body, n: u64, valid: Vec<u8>) {
+    let nulls: u64 = 0
+    for x in valid { if x == 0 { nulls += 1 } }
+    o.nodes.push(n); o.nodes.push(nulls)
+    if nulls == 0 { o.put([]) } else { o.put(squeeze(valid)) }
+}
+
+/// Where each value ends, as Arrow has it: starting from 0, in 32 or 64 bits.
+fn Body.put_ends(mut o: Body, ends: Vec<u8>, large: bool) fails { slab.Refused } {
+    let n: u64 = ends.len() / 4
+    let out: Vec<u8> = Vec.with_capacity<u8>((n + 1) * (if large { 8 } else { 4 }))
+    if large { out.push_u64_le(0); for i in 0..n { out.push_u64_le(std.bytes.load_u32_le(ends, i * 4).to_u64()) } }
+    else {
+        if n > 0 && std.bytes.load_u32_le(ends, n * 4 - 4) > 0x7FFF_FFFF { fail slab.Refused { why: "over 2 GB in one column of one chunk" } }
+        out.push_u32_le(0); out.push_bytes(ends)
+    }
+    o.put(out)
+}
+
+/// Adds a column. `c` has no shorthand left in it.
+fn Body.add(mut o: Body, f: slab.Field, c: slab.Column) fails { slab.Refused } {
+    let x: Form = form(f)?
+    let n: u64 = c.len()
+    match x.layout {
+        .Nothing => { o.nodes.push(n); o.nodes.push(n) },
+        .Void => { o.start(n, c.valid); if x.code == 16 { o.nodes.push(0); o.nodes.push(0) } },
+        .Plain | .Coded => { o.start(n, c.valid); o.put(c.data) },
+        .Bits => { o.start(n, c.valid); o.put(squeeze(c.data)) },
+        .Small | .Large => { o.start(n, c.valid); o.put_ends(c.ends, x.layout is .Large)?; o.put(c.data) },
+        .View => {
+            o.start(n, c.valid)
+            let views: Vec<u8> = Vec.with_capacity<u8>(n * 16)
+            let far: bool = false
+            for i in 0..n {
+                let (a, b) = c.range_at(i)
+                views.push_u32_le((b - a).to_u32())
+                if b - a <= 12 { views.push_bytes(c.data[a..b]); line_up(mut views, 16) }
+                else { views.push_bytes(c.data[a..a + 4]); views.push_u32_le(0); views.push_u32_le(a.to_u32()); far = true }
+            }
+            o.put(views)
+            o.extra.push(if far { 1 } else { 0 })
+            if far { if c.data.len() > 0x7FFF_FFFF { fail slab.Refused { why: "over 2 GB in one column of one chunk" } }; o.put(c.data) }
+        },
+        .FixedBytes => { o.start(n, c.valid); o.put(c.kids[0].data) },
+        .ByteItems => { o.start(n, c.valid); o.put_ends(c.ends, false)?; o.start(c.data.len(), []); o.put(c.data) },
+        .Items | .LargeItems => { o.start(n, c.valid); o.put_ends(c.ends, x.layout is .LargeItems)?; o.add(f.kids[0], c.kids[0])? },
+        .Vector => { o.start(n, c.valid); o.add(f.kids[0], c.kids[0])? },
+        .Group => { o.start(n, c.valid); for k in 0..f.kids.len() { o.add(f.kids[k], c.kids[k])? } },
+        .Sparse | .Dense => {
+            o.nodes.push(n); o.nodes.push(0)
+            let tags: Vec<u8> = Vec.with_capacity<u8>(n)
+            for i in 0..n { tags.push(x.codes[c.data[i].to_u64()].to_u8()) }
+            o.put(tags)
+            if x.layout is .Dense { o.put(c.ends); for k in 0..f.kids.len() { o.add(f.kids[k], c.kids[k])? }; return }
+            // Every kid is as long as the union, with nothing where another kid has the value.
+            for k in 0..f.kids.len() {
+                let all: slab.Column = c.kids[k].like()
+                for i in 0..n {
+                    let at: u64 = std.bytes.load_u32_le(c.ends, i * 4).to_u64()
+                    if c.data[i].to_u64() == k { all.append(c.kids[k], at, at + 1) } else { all.push_null() }
+                }
+                all.materialize()
+                if f.kids[k].note(REQUIRED).is_some() { all.valid.clear() }
+                o.add(f.kids[k], all)?
+            }
+        },
+    }
+}
+
+// ---- Chunks ----
+
+/// A path as Rerun writes them, with anything but letters, digits and `_-.` marked as meant.
+fn escaped(path: str) -> str {
+    let out: Vec<u8> = []
+    if !path.starts_with("/") { out.push('/') }
+    for i in 0..path.len() {
+        let c: u8 = path.byte(i)
+        let plain: bool = c >= 128 || c == '/' || c == '_' || c == '-' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if c == '\n' { out.push_str("\\n") } else if c == '\r' { out.push_str("\\r") } else if c == '\t' { out.push_str("\\t") } else if plain { out.push(c) } else if c < 32 || c == 127 { out.push('_') } else { out.push('\\'); out.push(c) }
+    }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => path }
+}
+
+/// The first `n` places filled with 1, 2, 3 and so on.
+fn ones(n: u64) -> Vec<u8> { let out: Vec<u8> = Vec.with_capacity<u8>(n * 4); for i in 0..n { out.push_u32_le((i + 1).to_u32()) }; out }
+
+/// A field as a list of its own, with one value in it for each it had.
+fn listed(f: slab.Field) -> slab.Field {
+    if f.kind is .List { return f.clone() }
+    let g: slab.Field = slab.Field.new(f.name, "", .List)
+    let k: slab.Field = f.clone()
+    k.name = "item"; k.notes = []
+    g.unit = std.mem.take(mut k.unit)
+    for n in f.notes { if n.0 == TYPE || n.0 == REQUIRED || n.0 == slab.UNTYPED { k.notes.push((n.0.clone(), n.1.clone())) } else { g.notes.push((n.0.clone(), n.1.clone())) } }
+    g.kids.push(move k)
+    g
+}
+
+/// Puts each value in a list of its own. A null becomes a list that isn't there.
+fn in_lists(f: slab.Field, move c: slab.Column) -> (slab.Field, slab.Column) {
+    let g: slab.Field = listed(f)
+    let n: u64 = c.len()
+    let out: slab.Column = slab.Column.new(.List)
+    if c.valid.len() == 0 { out.ends = ones(n); out.kids.push(move c); return (move g, move out) }
+    let kid: slab.Column = c.like()
+    for i in 0..n { if c.valid[i] != 0 { kid.append(c, i, i + 1) }; out.ends.push_u32_le(kid.len().to_u32()) }
+    kid.materialize()
+    out.valid = std.mem.take(mut c.valid)
+    out.kids.push(move kid)
+    (move g, move out)
+}
+
+fn rising(c: slab.Column) -> bool { for i in 1..c.len() { if c.bits(i).to_i64() < c.bits(i - 1).to_i64() { return false } }; true }
+
+fn big_endian(mut out: Vec<u8>, v: u64) { for k in 0..8 { out.push(((v >> ((7 - k) * 8)) & 255).to_u8()) } }
+
+/// What a chunk's own IDs are made of.
+@derive(Copy)
+struct Marks { hi: u64, lo: u64, first_row: u64 }
+
+/// One chunk as an Arrow table, ready to go in a message, and what to say of it in the index.
+fn arrow(s: slab.Schema, move cols: Vec<slab.Column>, m: Marks) -> (Vec<u8>, Look, Told) fails { slab.Refused } {
+    let theirs: bool = false
+    for n in s.notes { if n.0 == SORBET { theirs = true } }
+    let n: u64 = cols[0].len()
+    let clocks: u64 = s.clocks.to_u64()
+    let fields: Vec<slab.Field> = []
+    let o: Body = Body.new()
+    let look: Look = Look { path: path_of(s), still: clocks == 0, clocks: [], fields: [] }
+    let said: Told = Told { m, look: 0, rows: n, at: 0, size: 0, raw: 0, spans: [], parts: [] }
+    // Row IDs first.
+    let id: slab.Field = row_id()
+    let ids: slab.Column = slab.Column.blank(id)
+    let ordered: bool = true
+    let before: (u64, u64) = (0, 0)
+    for i in 0..n {
+        let v: (u64, u64) = if s.ids { (cols[clocks].bits(i), cols[clocks + 1].bits(i)) } else { (m.hi, m.first_row + i) }
+        if v.0 < before.0 || (v.0 == before.0 && v.1 < before.1) { ordered = false }
+        before = v
+        big_endian(mut ids.kids[0].data, v.0); big_endian(mut ids.kids[0].data, v.1)
+    }
+    if ordered { id.notes.push(("rerun:is_sorted", "true")) }
+    o.add(id, ids)?
+    fields.push(move id)
+    for i in 0..cols.len() {
+        if s.ids && (i == clocks || i == clocks + 1) { continue }
+        let f: slab.Field = s.fields[i].clone()
+        if i < clocks {
+            let c: view slab.Column = cols[i]
+            f.notes.push(("rerun:index_name", f.name.clone())); f.notes.push(("rerun:kind", "index"))
+            if rising(c) { f.notes.push(("rerun:is_sorted", "true")) }
+            if f.note(TYPE).is_none() && f.unit == slab.UNIX { f.notes.push((TYPE, "timestamp[ns]")) }
+            if f.note(TYPE).is_none() && f.unit == slab.ELAPSED { f.notes.push((TYPE, "duration[ns]")) }
+            f.unit = ""
+            o.add(f, c)?
+            look.clocks.push(f.clone())
+            said.spans.push(span(c, []))
+            fields.push(move f)
+            continue
+        }
+        // What a message needs to be put back together means nothing to Rerun, unless it's all there is.
+        if s.message.is_some() && f.name == slab.FIX { if slab.all_empty(cols[i]) { continue }; if s.message is .Some(x) { if x.rules == 0 { f.name = "message" } } }
+        let c: slab.Column = std.mem.replace(mut cols[i], slab.Column.new(.I64))
+        let (g, d) = if theirs || f.kind is .List { (move f, move c) } else { in_lists(f, move c) }
+        let kept: Vec<(str, str)> = []
+        let column: str = g.name.clone()
+        for x in g.notes { if x.0 == "arrow:column" { column = x.1.clone() } else { kept.push((x.0.clone(), x.1.clone())) } }
+        kept.push(("rerun:component", g.name.clone())); kept.push(("rerun:kind", "data"))
+        g.notes = move kept
+        g.name = move column
+        o.add(g, d)?
+        let part: Part = Part { f: look.fields.len(), rows: n, empty: d.kids.len() > 0 && d.kids[0].len() == 0, spans: [] }
+        for x in d.valid { if x == 0 { part.rows -= 1 } }
+        if d.valid.len() > 0 { for k in 0..clocks { part.spans.push(span(cols[k], d.valid)) } }
+        said.parts.push(move part)
+        look.fields.push(g.clone())
+        fields.push(move g)
+    }
+    let about: Vec<(str, str)> = [("rerun:entity_path", look.path.clone()), ("rerun:id", "chunk_${hex_number(m.hi)}${hex_number(m.lo)}")]
+    if !theirs { about.push((SORBET, SORBET_NOW)) }
+    for x in s.notes { about.push((x.0.clone(), x.1.clone())) }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(o.data.len() + 4096)
+    put_schema(mut out, fields, about)?
+    put_values(mut out, n, move o)
+    said.raw = out.len()
+    (move out, move look, move said)
+}
+
+fn hex_number(v: u64) -> str { let b: Vec<u8> = []; big_endian(mut b, v); hex(b) }
+
+/// Packs it with LZ4, and says whether that saved enough to bother.
+fn squeezed(raw: Vec<u8>) -> (bool, Vec<u8>) {
+    let small: Vec<u8> = Vec.zeroed_u8(raw.len() + raw.len() / 255 + 16)
+    let work: slab.lz4.CompressScratch = slab.lz4.CompressScratch.new()
+    let size: u64 = slab.lz4.compress_block_slice_accel(raw, mut small, 1, mut work) catch { _ => raw.len() }
+    if size >= raw.len() - raw.len() / 16 { return (false, []) }
+    small.truncate(size)
+    (true, move small)
+}
+
+fn arrow_message(s: slab.Schema, move cols: Vec<slab.Column>, store: Vec<u8>, m: Marks) -> (Vec<u8>, Look, Told) fails { slab.Refused } {
+    let (raw, look, said) = arrow(s, move cols, m)?
+    let (packed, small) = squeezed(raw)
+    let load: [u8] = if packed { small[0..small.len()] } else { raw[0..raw.len()] }
+    let b: Vec<u8> = []
+    put_inside(mut b, 1, store)
+    put_inside(mut b, 6, tuid(m.hi, m.lo))
+    put_number(mut b, 2, if packed { 2 } else { 1 })
+    put_number(mut b, 3, raw.len())
+    put_number(mut b, 4, 1)
+    put_number(mut b, 7, if s.clocks == 0 { 1 } else { 0 })
+    // `put_inside`, but the data goes straight to where it's going to stay.
+    put_varint(mut b, (5 << 3) | 2); put_varint(mut b, load.len)
+    said.size = b.len() + load.len
+    let out: Vec<u8> = Vec.with_capacity<u8>(said.size + 16)
+    out.push_u64_le(2); out.push_u64_le(said.size); out.push_bytes(b); out.push_bytes(load)
+    (move out, move look, move said)
+}
+
+fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let v: u8 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        v = (v << 4) | (if c >= 'a' { c - 'a' + 10 } else { c - '0' })
+        if i % 2 == 1 { out.push(v); v = 0 }
+    }
+    out
+}
+
+/// What went into an `.rrd`.
+pub struct Exported {
+    pub chunks: u64
+    pub rows: u64
+    /// Chunks that `.rrd` has no place for: message definitions, and anything a later version adds.
+    pub left_out: u64
+    pub size: u64
+}
+
+fn Exported.none() -> Exported { Exported { chunks: 0, rows: 0, left_out: 0, size: 0 } }
+
+/// An `.rrd` being put together, in a file with no name until it's all there.
+struct Export {
+    d: slab.Draft
+    /// What's finished but hasn't been written yet. `told.size` is where the next piece goes.
+    done: Vec<Vec<u8>>
+    /// The recordings so far, and what the index will say of their chunks.
+    stores: Vec<(Vec<u8>, Vec<Told>)>
+    looks: Vec<Look>
+    /// Which layouts to show. They come last, once everything in them is there.
+    shows: Vec<u8>
+    /// What has been said against which recording.
+    warned: Vec<(u64, Claim)>
+    doubts: slab.Doubts
+    told: Exported
+}
+
+fn Export.new(to: str, move doubts: slab.Doubts) -> Export needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let e: Export = Export { d: slab.Draft.new(to)?, done: [], stores: [], looks: [], shows: [], warned: [], doubts: move doubts, told: Exported.none() }
+    let head: Vec<u8> = std.bytes.of_str(RRF2)
+    head.push_bytes(RERUN); head.push_bytes([1, 2, 0, 0])
+    e.push(move head)
+    e
+}
+
+fn Export.close(move e: Export) needs { std.os.Libc } { let Export { d, .. } = move e; slab.Draft.close(move d) }
+
+fn Export.push(mut e: Export, move b: Vec<u8>) {
+    e.told.size += b.len()
+    // Many small ones would each be written on their own.
+    let n: u64 = e.done.len()
+    if n > 0 && e.done[n - 1].len() < 65_536 { e.done[n - 1].push_bytes(b) } else { e.done.push(move b) }
+}
+
+/// Adds the recordings a file is about. Returns which number each of them has here.
+fn Export.name(mut e: Export, o: slab.Opened, hi: u64) -> Vec<u64> fails { slab.Refused } {
+    let out: Vec<u64> = []
+    for i in 0..o.recordings.len() {
+        let r: slab.Recording = o.recordings[i].for_copy(e.doubts.about(o.recordings[i]))
+        if r.name == "" { r.name = "${hex_number(o.id)}-$i" }
+        if r.app == "" { r.app = "slab" }
+        let store: Vec<u8> = store_bytes(r)
+        for n in r.notes {
+            if n.0 != "rerun show" { continue }
+            let b: Vec<u8> = []
+            put_inside(mut b, 1, store)
+            put_number(mut b, 2, if n.1.contains("active=true") { 1 } else { 0 }); put_number(mut b, 3, if n.1.contains("default=true") { 1 } else { 0 })
+            put_message(mut e.shows, 3, b)
+        }
+        let known: Option<u64> = .None
+        for k in 0..e.stores.len() { if e.stores[k].0 == store { known = .Some(k) } }
+        out.push(known ?? e.stores.len())
+        if known is .Some(k) { e.warn(k, hi, o.id, r)?; continue }
+        let info: Vec<u8> = []
+        for n in r.notes { if n.0 == "rerun store info" { info = unhex(n.1) } }
+        if info.len() == 0 {
+            // What made it: something other than Rerun, by the name of slab.
+            let extra: Vec<u8> = []
+            put_inside(mut extra, 1, std.bytes.of_str("slab"))
+            let of: Vec<u8> = []
+            put_number(mut of, 1, 6); put_inside(mut of, 2, extra)
+            put_inside(mut info, 2, store); put_inside(mut info, 5, of)
+        }
+        let b: Vec<u8> = []
+        put_inside(mut b, 1, tuid(hi, o.id.wrapping_add(i)))
+        put_inside(mut b, 2, info)
+        let whole: Vec<u8> = []
+        put_message(mut whole, 1, b)
+        e.push(move whole)
+        e.stores.push((move store, []))
+        e.warn(e.stores.len() - 1, hi, o.id, r)?
+    }
+    out
+}
+
+/// Adds a chunk. `look` is which look its channel's chunks have, once there is one.
+fn Export.put(mut e: Export, store: u64, move b: Vec<u8>, move l: Look, move said: Told, mut look: Option<u64>) {
+    // Past the 16 bytes that say what it is and how long.
+    said.at = e.told.size + 16
+    said.look = look ?? e.looks.len()
+    if look.is_none() { look = .Some(said.look); e.looks.push(move l) }
+    else {
+        // Some fields aren't in every chunk of a channel.
+        let known: view Look = e.looks[said.look]
+        let more: Vec<slab.Field> = []
+        for p in mut said.parts {
+            let f: view slab.Field = l.fields[p.f]
+            let k: u64 = 0
+            while k < known.fields.len() && known.fields[k].name != f.name { k += 1 }
+            if k == known.fields.len() { k += more.len(); more.push(l.fields[p.f].clone()) }
+            p.f = k
+        }
+        for f in move more { e.looks[said.look].fields.push(move f) }
+    }
+    e.push(move b)
+    e.stores[store].1.push(move said)
+}
+
+enum Done { Yes(Vec<u8>, Look, Told), No(str), Bad(u64), Failed(i32), Not }
+
+/// `all` are the file's channels as they go in.
+fn one_chunk(p: slab.Part, all: Vec<slab.Schema>, i: u64, store: Vec<u8>, m: Marks) -> Done needs { std.os.Libc, slab.Mem } {
+    let k: slab.Block = p.o.blocks[i]
+    let s: view slab.Schema = all[k.channel.to_u64()]
+    if s.role != slab.READINGS { return .Not }
+    try {
+        let shelf: slab.Shelf = slab.Shelf.new()
+        let cols: Vec<slab.Column> = p.columns(k, 0, s.fields.len(), mut shelf)?
+        for c in mut cols { c.materialize() }
+        let (b, look, said) = arrow_message(s, move cols, store, m)?
+        .Yes(move b, move look, move said)
+    } catch { slab.Refused { why } => .No(why), slab.Damaged { at } => .Bad(at), std.os.Errno { code } => .Failed(code) }
+}
+
+/// Blocks are done in rounds of about this many bytes, unpacked. The result doesn't depend on it.
+priv const TURN: u64 = 20_000_000
+
+/// How many bytes a row takes at the very least, once it's unpacked.
+fn least(f: slab.Field) -> u64 {
+    let n: u64 = f.kind.width()
+    for k in f.kids { if f.kind is .Struct { n += least(k) } else if f.kind is .Fixed { n += least(k) * f.size.to_u64() } }
+    n
+}
+
+/// Writes some pieces, and gives back what went wrong, or 0.
+fn write_all(d: slab.Draft, all: Vec<Vec<u8>>) -> i32 needs { std.os.Libc } {
+    for b in all { std.os.write_all(d.fd, b) catch { std.os.Errno { code } => { return code } } }
+    0
+}
+
+/// The channels of a file as they go in an `.rrd`. `lost` has the clocks on which an order is lost, by channel.
+fn numbered_in(o: slab.Opened, lost: Vec<Vec<str>>) -> Vec<slab.Schema> {
+    let out: Vec<slab.Schema> = []
+    for i in 0..o.schemas.len() {
+        let s: slab.Schema = o.schemas[i].clone()
+        if s.role == slab.READINGS && !o.recordings[s.recording.to_u64()].is_layout {
+            if !s.ids { s.notes.retain { n => n.0 != slab.NUMBERED }; s.notes.push((slab.NUMBERED, "${o.id}")) }
+            if !lost[i].is_empty() {
+                let all: Vec<str> = s.in_doubt()
+                for x in lost[i] { slab.add_name(mut all, x) }
+                s.note_doubt(all)
+            }
+        }
+        out.push(move s)
+    }
+    out
+}
+
+/// For every channel of every file, the clocks on which it has a moment in common with one whose IDs are from somewhere
+/// else. Which of those rows was last won't show from the IDs.
+fn numbers_clash(parts: Vec<slab.Part>) -> Vec<Vec<Vec<str>>> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let some: Vec<(u64, u64)> = []
+    for p in 0..parts.len() { for s in parts[p].o.schemas { if s.role == slab.READINGS { some.push((p, s.channel.to_u64())) } } }
+    let books: Vec<str> = [if parts[x.0].o.schemas[x.1].ids { parts[x.0].o.schemas[x.1].book() } else { "file ${x.0}" } for x in some]
+    let out: Vec<Vec<Vec<str>>> = [[[] for _ in p.o.schemas] for p in parts]
+    for x in slab.clashes_in(parts, some, std.Map.new(), { a, b => if books[a] == books[b] && books[a] != "" { .Never } else { .Shared } })? {
+        for i in [x.a, x.b] { slab.add_name(mut out[some[i].0][some[i].1], x.clock) }
+    }
+    out
+}
+
+/// Adds everything in a file, and gives back which number each of its recordings has, and the time its IDs
+/// start with. Stops at the first damaged one. While a round is built, the one before
+/// is written.
+fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64) -> (Vec<u64>, u64) needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    // Something could be missing, and nobody would notice it in the `.rrd`.
+    p.all_here()?
+    let o: view slab.Opened = p.o
+    let every: Vec<slab.Schema> = numbered_in(o, lost)
+    // IDs start with a time. Any will do, as long as it's the same for all of them.
+    let hi: u64 = 0
+    for k in o.blocks { if hi == 0 && !k.still && k.first_time > 0 && o.schemas[k.channel.to_u64()].fields[0].unit == slab.UNIX { hi = k.first_time.to_u64() } }
+    let stores: Vec<u64> = e.name(o, hi)?
+    // Room for every row's number after the file's own ID, so two files never use the same.
+    let row: u64 = o.id >> 1
+    let firsts: Vec<u64> = []
+    for k in o.blocks { firsts.push(row); row += k.rows.to_u64() }
+    e.units(p, stores, hi, firsts)?
+    let wide: Vec<u64> = []
+    for s in o.schemas { let n: u64 = 0; for f in s.fields { n += least(f) }; wide.push(n) }
+    let looks: Vec<Option<u64>> = Vec.filled(o.schemas.len(), Option<u64>.None)
+    let next: u64 = 0
+    while next < o.blocks.len() {
+        let turn: Vec<u64> = []
+        let size: u64 = 0
+        while next < o.blocks.len() && size < round {
+            let k: slab.Block = o.blocks[next]
+            size += std.num.max(k.end() - k.at, k.rows.to_u64() * wide[k.channel.to_u64()])
+            turn.push(next)
+            next += 1
+        }
+        let ready: Vec<Vec<u8>> = std.mem.take(mut e.done)
+        let (put, made) = scope {
+            let a = fork { write_all(e.d, ready) }
+            let b: Vec<Done> = std.tasks.par_map_dynamic(turn, 1) { i => one_chunk(p, every, i, e.stores[stores[o.schemas[o.blocks[i].channel.to_u64()].recording.to_u64()]].0, Marks { hi, lo: o.id.wrapping_add(i), first_row: firsts[i] }) }
+            (std.tasks.Task.join_ok(move a), move b)
+        }
+        if put != 0 { fail std.os.Errno { code: put } }
+        let i: u64 = 0
+        for x in move made {
+            let c: u64 = o.blocks[turn[i]].channel.to_u64()
+            i += 1
+            match move x {
+                .Yes(b, look, said) => {
+                    e.told.chunks += 1
+                    e.told.rows += said.rows
+                    e.put(stores[o.schemas[c].recording.to_u64()], move b, move look, move said, mut looks[c])
+                },
+                .No(why) => { fail slab.Refused { why } },
+                .Bad(at) => { fail slab.Damaged { at } },
+                .Failed(code) => { fail std.os.Errno { code } },
+                .Not => { e.told.left_out += 1 },
+            }
+        }
+    }
+    // Channels nobody wrote a row to still say what they'd hold.
+    let used: Vec<u8> = Vec.zeroed_u8(o.schemas.len())
+    for k in o.blocks { used[k.channel.to_u64()] = 1 }
+    for i in 0..used.len() {
+        let s: view slab.Schema = every[i]
+        if used[i] != 0 || s.role != slab.READINGS { continue }
+        let cols: Vec<slab.Column> = []
+        for x in s.fields { cols.push(slab.Column.blank(x)) }
+        let store: u64 = stores[s.recording.to_u64()]
+        let m: Marks = Marks { hi, lo: o.id.wrapping_add(o.blocks.len() + i), first_row: row }
+        let (b, look, said) = arrow_message(s, move cols, e.stores[store].0, m)?
+        e.told.chunks += 1
+        e.put(store, move b, move look, move said, mut looks[i])
+    }
+    (move stores, hi)
+}
+
+/// Adds what comes last: which layouts to show, and the index.
+fn Export.finish(mut e: Export) fails { slab.Refused } {
+    let b: Vec<u8> = std.mem.take(mut e.shows)
+    let all: Vec<u8> = []
+    for s in e.stores { if s.1.len() > 0 { put_inside(mut all, 1, index(s.0, e.looks, s.1)?) } }
+    put_message(mut b, 0, all)
+    // Where the index is, so it can be found from the end.
+    b.push_u64_le(e.told.size + b.len() - all.len()); b.push_u64_le(all.len()); b.push_u32_le(xxh32(all, 7850921))
+    b.push_str("RRF2FOOT"); b.push_u32_le(1)
+    e.push(move b)
+}
+
+/// Turns the files of a recording into one `.rrd` at `to`. Only what's being worked on is in memory, and
+/// whatever was there is replaced once all has gone well.
+pub fn export(parts: Vec<slab.Part>, to: str) -> Exported needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } { export_by(parts, to, TURN)? }
+
+fn export_by(parts: Vec<slab.Part>, to: str, round: u64) -> Exported needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let e: Export = Export.new(to, slab.doubts_in(parts))?
+    defer Export.close(move e)
+    let numbers: Vec<Vec<u64>> = []
+    let hi: u64 = 0
+    let lost: Vec<Vec<Vec<str>>> = numbers_clash(parts)?
+    for i in 0..parts.len() { let (n, t) = e.add(parts[i], lost[i], round)?; numbers.push(move n); hi = std.num.max(hi, t) }
+    e.seal(parts, numbers, hi)?
+    e.finish()?
+    let put: i32 = write_all(e.d, e.done)
+    if put != 0 { fail std.os.Errno { code: put } }
+    e.d.size = e.told.size
+    e.d.place(to, true)?
+    std.mem.replace(mut e.told, Exported.none())
+}

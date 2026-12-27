@@ -1,0 +1,1027 @@
+/// Whether two recordings hold the same data, and where they don't.
+///
+/// They're the same if no question gets a different answer. So what counts is each value: which recording,
+/// path and field it's on, its times, and what it is. How rows are cut into chunks and channels, how those
+/// are packed, and whether the file is tidied doesn't.
+///
+/// - A null says nothing, so it's the same as the field not being there. An empty list or text is a value.
+///   A row with only nulls still says that something happened, unless something else on the path did then.
+/// - Values are the same to the last bit, apart from NaN: any NaN is the same as any other. 0 and -0 differ.
+/// - The order rows were written in only counts where it settles something: rows of a field that share a
+///   moment. With row IDs those say the order. The IDs themselves don't count, unless asked for.
+/// - The same value twice isn't the same as once, unless it has the same row ID, which readers skip.
+/// - Rows of messages, and of kinds this version doesn't know, are compared whole, so it matters which values go
+///   together. Message definitions are a set.
+///
+/// Most of a file is usually the same to the byte in the other one. Those blocks are read and checked, but
+/// not unpacked. In the rest every value becomes a hash of its field, its times and itself. Those are added
+/// up per field, which comes to the same whatever order they're in. Only where the totals differ are the
+/// values lined up, a stretch of time at a time, to find which ones it was.
+namespace slab
+
+/// What not to look at. `ids` is the other way round: it makes row IDs count. A field without a path is that
+/// field on every path. `show` is how many of each kind of difference to give in full.
+pub struct Terms { pub no_clocks: Vec<str>, pub no_paths: Vec<str>, pub no_fields: Vec<(str, str)>, pub no_order: bool, pub no_names: bool, pub no_layouts: bool, pub no_empty: bool, pub ids: bool, pub show: u64 }
+
+pub fn Terms.new() -> Terms { Terms { no_clocks: [], no_paths: [], no_fields: [], no_order: false, no_names: false, no_layouts: false, no_empty: false, ids: false, show: 5 } }
+
+/// Kinds of difference. `Missing` is a recording, path, field or clock that only one side has. `About` is
+/// what's said about one, such as its unit or its type.
+@derive(Copy, Eq, Show)
+pub enum What { Missing, About, Changed, OnlyA, OnlyB, Moved, Order }
+
+/// All differences of one kind, in words. `total` is how many there are, on `paths` paths.
+pub struct Diffs { pub what: What, pub lines: Vec<str>, pub total: u64, pub paths: u64 }
+
+/// `noted` is how many of the `About` ones are only in the notes of a recording. The end of a file can still change
+/// those, and a claim in them doesn't hold without it. `unsure` is why there's no telling, for as much as there is of that.
+pub struct Verdict { pub found: Vec<Diffs>, pub noted: u64, pub notes: Vec<str>, pub paths: u64, pub rows: u64, pub blocks: u64, pub alike: u64, pub unsure: Vec<str> = [] }
+
+pub fn Verdict.same(v: Verdict) -> bool { v.found.len() == 0 }
+
+/// Whether what was found could be nothing but doubt about what the files hold, or if nothing was, whether that's in doubt.
+pub fn Verdict.in_doubt(v: Verdict) -> bool { !v.unsure.is_empty() }
+
+pub fn Verdict.count(v: Verdict, what: What) -> u64 { for f in v.found { if f.what == what { return f.total } }; 0 }
+
+fn Verdict.add(mut v: Verdict, what: What, line: str) {
+    for f in mut v.found { if f.what == what { f.lines.push(line.clone()); f.total += 1; return } }
+    v.found.push(Diffs { what, lines: [line.clone()], total: 1, paths: 0 })
+}
+
+/// A clock or a field of a path, as the two sides have it. `kinds` are the kinds of value each has there.
+struct Trait { name: str, key: u64, unit: str, on: [bool; 2], kinds: Vec<Vec<str>>, skip: bool }
+
+/// A path in a recording, or anything else that has rows of its own. With `lump` its rows are compared whole,
+/// and with `once` it doesn't matter how often one is there.
+struct Topic { of: u64, path: str, role: u8, lump: bool, once: bool, moved: Vec<bool>, clocks: Vec<Trait>, fields: Vec<Trait>, bricks: Vec<Vec<u64>>, rows: [u64; 2], sums: Vec<Vec<Sum>> }
+
+/// A column and which of the topic's fields it is. `tag` tells kinds apart where a field has several.
+@derive(Copy)
+struct Taken { col: u64, slot: u64, key: u64, tag: u64 }
+
+/// A channel of one of the files. `shape` is the same for channels whose blocks can be the same.
+struct Chan { topic: u64, clocks: Vec<Taken>, cols: Vec<Taken>, ids: Option<u64>, shape: u64 }
+
+/// A block of one of the files, in the order they were written. Two that are the same have the same `twin`.
+@derive(Copy)
+struct Brick { part: u64, block: u64, chan: u64, twin: u64 }
+
+/// Values added up: their hashes, the same with their row IDs, and how many there are.
+@derive(Copy, Eq)
+struct Sum { a: u64, b: u64, n: u64 }
+
+/// Both sides next to each other. Files before number `split` are the first side.
+struct Sheet { split: u64, recs: Vec<Recording>, topics: Vec<Topic>, chans: Vec<Chan>, bricks: Vec<Brick>, facts: Vec<Saying> }
+
+/// Something said about a recording, a path or a field, by each side.
+struct Saying { who: str, what: str, topic: u64, said: Vec<Vec<str>> }
+
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// What a null inside a value counts as, an empty list or text, and the time of what has none.
+priv const NOTHING: u64 = 0x9A3C_51D7_E860_2B4F
+priv const BLANK: u64 = 0x3D81_F6A2_0C95_7EB3
+priv const ALWAYS: u64 = 0x61C2_84E9_57F0_3AAD
+priv const ROW: u64 = 0xB7E1_5162_8AED_2A6B
+/// About how much unpacked data is looked at at once.
+priv const A_ROUND: u64 = 100_663_296
+/// How many values are lined up at once, by each thread.
+priv const LINED_UP: u64 = 262_144
+priv const KEEP: u64 = 200
+
+// Hashes.
+
+/// The hash of a value: its times, its field, and what it is.
+@inline @overflow(wrap) fn cell(t: u64, key: u64, word: u64) -> u64 { fold(fold(t ^ key, word ^ P64_5) ^ P64_3, key ^ P64_1) }
+@inline @overflow(wrap) fn knead(a: u64, b: u64) -> u64 { fold(fold(a ^ P64_4, b ^ P64_2) ^ a, b ^ P64_1) }
+
+/// Bytes as a number.
+@inline @overflow(wrap)
+fn word_of(b: [u8]) -> u64 {
+    let n: u64 = b.len
+    if n > 16 { return sum(b) }
+    if n == 0 { return BLANK }
+    let (x, y): (u64, u64) = if n >= 8 { (std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, n - 8)) }
+        else if n >= 4 { (std.bytes.load_u32_le(b, 0).to_u64(), std.bytes.load_u32_le(b, n - 4).to_u64()) }
+        else { (b[0].to_u64() | (b[n / 2].to_u64() << 8), b[n - 1].to_u64()) }
+    fold(x ^ P64_2 ^ n, y ^ P64_4)
+}
+
+/// The one NaN that stands for all of them, or 0 for a kind that has none.
+fn Kind.nan(k: Kind) -> u64 { match k { .F64 => 0x7FF8_0000_0000_0000, .F32 => 0x7FC0_0000, .F16 => 0x7E00, _ => 0 } }
+@inline fn is_nan(v: u64, w: u64) -> bool { if w == 8 { v & 0x7FFF_FFFF_FFFF_FFFF > 0x7FF0_0000_0000_0000 } else if w == 4 { v & 0x7FFF_FFFF > 0x7F80_0000 } else { v & 0x7FFF > 0x7C00 } }
+
+/// Whether there's a NaN among some numbers.
+fn any_nan(d: [u8], w: u64) -> bool {
+    let n: u64 = 0
+    if w == 8 { for i in 0..d.len / 8 { if u64_at(d, i) & 0x7FFF_FFFF_FFFF_FFFF > 0x7FF0_0000_0000_0000 { n += 1 } } }
+    else if w == 4 { for i in 0..d.len / 4 { if u32_at(d, i) & 0x7FFF_FFFF > 0x7F80_0000 { n += 1 } } }
+    else { for i in 0..d.len / 2 { if is_nan(bits_at(d, i, 2), 2) { n += 1 } } }
+    n > 0
+}
+
+fn fill_up(mut out: Vec<u64>, n: u64, v: u64) { for _ in 0..n { out.push(v) } }
+
+/// A number for each of the values `a..b` of a column: the value itself if it's one number, or else a hash of
+/// what's in it. A null gets one too, for when it's inside something.
+@overflow(wrap)
+fn Kit.words(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<u64>) {
+    out.clear()
+    if a >= b { return }
+    out.reserve(b - a)
+    let x: Bit = l.bits[i]
+    let w: u64 = x.kind.width()
+    let nan: u64 = x.kind.nan()
+    if w > 0 {
+        if x.repr == REPR_CONST { let v: u64 = low_mask(x.repr_a, w); fill_up(mut out, b - a, if nan != 0 && is_nan(v, w) { nan } else { v }) }
+        else if x.repr == REPR_LINEAR { for r in a..b { out.push(low_mask(x.repr_a + x.repr_b * r, w)) } }
+        else {
+            let d: [u8] = kit.slice(x, a * w, b * w)
+            if w == 8 { for r in 0..b - a { out.push(u64_at(d, r)) } } else if w == 4 { for r in 0..b - a { out.push(u32_at(d, r).to_u64()) } } else { for r in 0..b - a { out.push(bits_at(d, r, w)) } }
+            if nan != 0 { for v in mut out { if is_nan(v, w) { v = nan } } }
+        }
+    } else if x.kind.is_blob() {
+        for r in a..b { let (p, q) = kit.ends_of(x, r); out.push(if p < q { word_of(kit.slice(x, p, q)) } else { BLANK }) }
+    } else if x.kind is .List | .Fixed { kit.words_in_lists(l, i, a, b, mut out) }
+    else if x.kind is .Struct {
+        fill_up(mut out, b - a, ALWAYS)
+        let some: Vec<u64> = []
+        let k: u64 = i + 1
+        while k < x.end { kit.words(l, k, a, b, mut some); for r in 0..b - a { out[r] = knead(out[r], some[r]) }; k = l.bits[k].end }
+    } else {
+        let kids: Vec<Vec<u64>> = []
+        let k: u64 = i + 1
+        while k < x.end { let some: Vec<u64> = []; kit.words(l, k, 0, l.bits[k].count, mut some); kids.push(move some); k = l.bits[k].end }
+        let (which, at) = (kit.at(x.data), kit.at(x.ends))
+        for r in a..b { let q: u64 = which[r].to_u64(); out.push(knead(q, kids[q][u32_at(at, r).to_u64()])) }
+    }
+    if x.valid.from > 0 { let v: [u8] = kit.at(x.valid); for r in a..b { if v[r] == 0 { out[r - a] = NOTHING } } }
+}
+
+/// Where a text or a list starts and ends.
+@inline fn Kit.ends_of(kit: Kit, x: Bit, r: u64) -> (u64, u64) {
+    if x.repr == REPR_UNIFORM { return (r * x.repr_a, (r + 1) * x.repr_a) }
+    if x.kind is .Fixed { return (r * x.size.to_u64(), (r + 1) * x.size.to_u64()) }
+    let e: [u8] = kit.at(x.ends)
+    (if r == 0 { 0 } else { u32_at(e, r - 1).to_u64() }, u32_at(e, r).to_u64())
+}
+
+/// The same for lists and vectors. Plain numbers are hashed where they are, all at once.
+@overflow(wrap)
+fn Kit.words_in_lists(kit: Kit, l: Loaded, i: u64, a: u64, b: u64, mut out: Vec<u64>) {
+    let x: Bit = l.bits[i]
+    let kid: Bit = l.bits[i + 1]
+    let w: u64 = kid.kind.width()
+    let (from, to) = (kit.ends_of(x, a).0, kit.ends_of(x, b - 1).1)
+    if from == to { fill_up(mut out, b - a, BLANK); return }
+    if w > 0 && kid.repr == REPR_PLAIN && kid.valid.from == 0 {
+        let d: [u8] = kit.slice(kid, from * w, to * w)
+        if kid.kind.nan() == 0 || !any_nan(d, w) {
+            for r in a..b { let (p, q) = kit.ends_of(x, r); out.push(word_of(d[(p - from) * w..(q - from) * w])) }
+            return
+        }
+    }
+    let some: Vec<u64> = []
+    kit.words(l, i + 1, from, to, mut some)
+    let v: [u8] = kit.at(kid.valid)
+    let mine: Vec<u8> = []
+    for r in a..b {
+        let (p, q) = kit.ends_of(x, r)
+        // A list has to come to the same whichever way it was done.
+        let flat: bool = w > 0
+        if flat && v.len > 0 { for j in p..q { if v[j] == 0 { flat = false } } }
+        if p == q { out.push(BLANK) }
+        else if flat { mine.clear(); for j in p..q { push_low(mut mine, some[j - from], w) }; out.push(word_of(mine)) }
+        else { let h: u64 = knead(NOTHING, q - p); for j in p..q { h = knead(h, some[j - from]) }; out.push(h) }
+    }
+}
+
+// Lining the two up.
+
+fn Sheet.side(s: Sheet, part: u64) -> u64 { if part < s.split { 0 } else { 1 } }
+
+/// The kind of value a field holds, in words.
+fn Field.sort_of(f: Field) -> str {
+    match f.kind {
+        .List => "list of ${f.kids[0].sort_of()}",
+        .Fixed => "${f.size} x ${f.kids[0].sort_of()}",
+        .Struct | .Union => "${if f.kind is .Struct { "struct" } else { "one of" }} {${std.text.join([if k.name == "" { k.sort_of() } else { "${k.name}: ${k.sort_of()}" } for k in f.kids], ", ")}}",
+        .I64 => "i64", .F64 => "f64", .F32 => "f32", .I32 => "i32", .I16 => "i16", .I8 => "i8", .U64 => "u64", .U32 => "u32", .U16 => "u16", .U8 => "u8", .Bool => "bool", .Text => "text", .Bytes => "bytes", .F16 => "f16",
+    }
+}
+
+fn Sheet.tell(mut s: Sheet, who: str, what: str, topic: u64, side: u64, said: str) {
+    for f in mut s.facts { if f.topic == topic && f.who == who && f.what == what { if !f.said[side].contains(said) { f.said[side].push(said.clone()) }; return } }
+    let f: Saying = Saying { who: who.clone(), what: what.clone(), topic, said: [[], []] }
+    f.said[side].push(said.clone())
+    s.facts.push(move f)
+}
+
+/// Its unit and notes, and those of what's in it.
+fn Sheet.tell_field(mut s: Sheet, who: str, at: str, topic: u64, side: u64, f: Field) {
+    if f.unit != "" { s.tell(who, "unit$at", topic, side, f.unit) }
+    for n in f.notes { s.tell(who, "note `${n.0}`$at", topic, side, n.1) }
+    for k in f.kids { if k.unit != "" || k.notes.len() > 0 || k.kids.len() > 0 { s.tell_field(who, "$at of ${if k.name == "" { "its values" } else { k.name }}", topic, side, k) } }
+}
+
+fn trait_of(mut all: Vec<Trait>, name: str) -> u64 {
+    for i in 0..all.len() { if all[i].name == name { return i } }
+    all.push(Trait { name: name.clone(), key: knead(word_of(std.bytes.of_str(name)), ROW), unit: "", on: [false, false], kinds: [[], []], skip: false })
+    all.len() - 1
+}
+
+fn Trait.saw(mut x: Trait, side: u64, f: Field) {
+    x.on[side] = true
+    let sort: str = f.sort_of()
+    if !hollow(f) && !x.kinds[side].contains(sort) { x.kinds[side].push(move sort) }
+}
+
+/// Whether a column has anything in it, in any of these blocks.
+fn said_in(o: Opened, blocks: Vec<u64>, col: u64) -> bool { for b in blocks { if !o.all_null(o.blocks[b], col) { return true } }; false }
+
+/// Which columns of a block have nothing in them, going by the index.
+fn Opened.nulls_in(o: Opened, k: Block, mut all: Vec<bool>) { let i: u64 = 0; for x in o.briefs(k) { if o.ranges[x.0] & 64 == 0 { all[i] = false }; i += 1 } }
+
+/// Finds which of the first side's recordings is which of the second's. Gives the number of each file's.
+fn pair_up(parts: Vec<Part>, split: u64, terms: Terms, mut s: Sheet, mut v: Verdict) -> Vec<Vec<u64>> {
+    let names: Vec<Vec<Recording>> = [[], []]
+    let of: Vec<Vec<u64>> = []
+    for p in 0..parts.len() {
+        let o: view Opened = parts[p].o
+        let side: u64 = s.side(p)
+        let mine: Vec<u64> = Vec.filled(o.recordings.len(), NONE)
+        for c in 0..o.schemas.len() {
+            let r: u64 = o.schemas[c].recording.to_u64()
+            if parts[p].by_channel[c].len() > 0 && o.schemas[c].role != DEFINITIONS && mine[r] == NONE { mine[r] = name_among(mut names[side], o.recordings[r]).to_u64() }
+        }
+        of.push(move mine)
+    }
+    let to: Vec<Vec<u64>> = [Vec.filled(names[0].len(), NONE), Vec.filled(names[1].len(), NONE)]
+    for i in 0..names[0].len() { for j in 0..names[1].len() {
+        let (x, y): (view Recording, view Recording) = (names[0][i], names[1][j])
+        if x.app == y.app && x.name == y.name && x.is_layout == y.is_layout { to[0][i] = s.recs.len(); to[1][j] = s.recs.len(); s.recs.push(names[0][i].clone()) }
+    } }
+    // One on each side that's left over is most likely the same one under another name.
+    for layout in [false, true] {
+        let left: Vec<Vec<u64>> = [[], []]
+        for side in 0..2 { for i in 0..names[side].len() { if to[side][i] == NONE && names[side][i].is_layout == layout { left[side].push(i) } } }
+        let n: u64 = if terms.no_names { std.num.min(left[0].len(), left[1].len()) } else if left[0].len() == 1 && left[1].len() == 1 { 1 } else { 0 }
+        for i in 0..n {
+            let (x, y): (view Recording, view Recording) = (names[0][left[0][i]], names[1][left[1][i]])
+            to[0][left[0][i]] = s.recs.len(); to[1][left[1][i]] = s.recs.len()
+            s.recs.push(names[0][left[0][i]].clone())
+            let what: str = if layout { "The layout" } else { "The recording" }
+            if terms.no_names || (layout && terms.no_layouts) { continue }
+            if x.name != y.name { v.add(.About, "$what is called ${quoted(x.name)} in A, and ${quoted(y.name)} in B") }
+            if x.app != y.app { v.add(.About, "$what is from ${quoted(x.app)} in A, and ${quoted(y.app)} in B") }
+        }
+        for side in 0..2 { for i in left[side] { if to[side][i] == NONE && !(layout && terms.no_layouts) { v.add(.Missing, "${if layout { "The layout" } else { "The recording" }} ${quoted(names[side][i].name)} is only in ${letter(side)}") } } }
+    }
+    for side in 0..2 { for i in 0..names[side].len() { if to[side][i] != NONE { for n in names[side][i].notes { s.tell(if names[side][i].is_layout { "The layout" } else { "The recording" }, "note `${n.0}`", NONE - 1 - to[side][i], side, n.1) } } } }
+    for p in 0..parts.len() { for r in mut of[p] { if r != NONE { r = to[s.side(p)][r] } } }
+    of
+}
+
+fn letter(side: u64) -> str { if side == 0 { "A" } else { "B" } }
+
+/// Puts the channels of both sides together by path, and settles what can be from the indexes alone.
+fn sheet_of(parts: Vec<Part>, split: u64, terms: Terms, mut v: Verdict) -> Sheet {
+    let s: Sheet = Sheet { split, recs: [], topics: [], chans: [], bricks: [], facts: [] }
+    let of: Vec<Vec<u64>> = pair_up(parts, split, terms, mut s, mut v)
+    let known: Map<str, u64> = Map.new()
+    let shapes: Map<str, u64> = Map.new()
+    let chan_of: Vec<Vec<u64>> = []
+    // First what there is, then what to do with it.
+    for p in 0..parts.len() {
+        let o: view Opened = parts[p].o
+        let side: u64 = s.side(p)
+        chan_of.push(Vec.filled(o.schemas.len(), NONE))
+        for c in 0..o.schemas.len() {
+            let x: view Schema = o.schemas[c]
+            let blocks: view Vec<u64> = parts[p].by_channel[c]
+            if blocks.len() == 0 { continue }
+            // Definitions belong to the file, not to a recording in it.
+            let rec: u64 = if x.role == DEFINITIONS { 0 } else { of[p][x.recording.to_u64()] }
+            if rec == NONE || (x.role != DEFINITIONS && terms.no_layouts && s.recs[rec].is_layout) { continue }
+            let skip: bool = false
+            for q in terms.no_paths { if x.role == READINGS && under(x.path, q) { skip = true } }
+            if skip { continue }
+            let path: str = if x.role == DEFINITIONS { "" } else { x.path.clone() }
+            let key: str = "$rec|${x.role}|$path"
+            let t: u64 = known.lookup(key) ?? s.topics.len()
+            if t == s.topics.len() { known.insert(move key, t); s.topics.push(Topic { of: rec, path: move path, role: x.role, lump: true, once: x.role == DEFINITIONS, moved: [], clocks: [], fields: [], bricks: [[], []], rows: [0, 0], sums: [] }) }
+            if x.role == READINGS && x.message.is_none() { s.topics[t].lump = false }
+            let who: str = s.name_of(t)
+            let empty: Vec<bool> = Vec.filled(x.fields.len(), true)
+            for b in parts[p].by_channel[c] { s.topics[t].rows[side] += o.blocks[b].rows.to_u64(); o.nulls_in(o.blocks[b], mut empty) }
+            for i in 0..x.clocks.to_u64() {
+                let q: u64 = trait_of(mut s.topics[t].clocks, x.fields[i].name)
+                s.topics[t].clocks[q].on[side] = true
+                if s.topics[t].clocks[q].unit == "" { s.topics[t].clocks[q].unit = x.fields[i].unit.clone() }
+                if terms.no_clocks.contains(x.fields[i].name) { s.topics[t].clocks[q].skip = true; continue }
+                s.tell("The clock ${x.fields[i].name}", "unit", NONE, side, x.fields[i].unit)
+                for n in x.fields[i].notes { s.tell("The clock ${x.fields[i].name} on $who", "note `${n.0}`", t, side, n.1) }
+            }
+            for i in x.first_value()..x.fields.len() {
+                if empty[i] { continue }
+                let f: view Field = x.fields[i]
+                let q: u64 = trait_of(mut s.topics[t].fields, f.name)
+                s.topics[t].fields[q].saw(side, f)
+                for n in terms.no_fields { if n.1 == f.name && (n.0 == "" || n.0 == x.path) { s.topics[t].fields[q].skip = true } }
+            }
+            if x.message is .Some(m) {
+                s.tell(who, "kind of message", t, side, "${m.encoding}, definition ${m.definition}")
+                s.tell(who, "rules its messages were unpacked by", t, side, "${m.rules}")
+            }
+            for n in x.notes { if !about_cuts(n.0) { s.tell(who, "note `${n.0}`", t, side, n.1) } }
+            for m in x.more { s.tell(who, "extra ${m.0} from a newer version", t, side, "${sum(m.1)}") }
+        }
+    }
+    s.settle_traits(mut v)
+    for p in 0..parts.len() {
+        let o: view Opened = parts[p].o
+        let side: u64 = s.side(p)
+        for c in 0..o.schemas.len() {
+            let x: view Schema = o.schemas[c]
+            let blocks: view Vec<u64> = parts[p].by_channel[c]
+            if blocks.len() == 0 { continue }
+            let rec: u64 = if x.role == DEFINITIONS { 0 } else { of[p][x.recording.to_u64()] }
+            let t: u64 = known.lookup("$rec|${x.role}|${if x.role == DEFINITIONS { "" } else { x.path }}") ?? NONE
+            if t == NONE || rec == NONE { continue }
+            if !s.topics[t].on_both() { continue }
+            let shape: str = "$t ${x.ids}"
+            let h: Chan = Chan { topic: t, clocks: [], cols: [], ids: if x.ids { .Some(x.clocks.to_u64()) } else { .None }, shape: 0 }
+            for i in 0..x.clocks.to_u64() { let q: u64 = trait_of(mut s.topics[t].clocks, x.fields[i].name); h.clocks.push(Taken { col: i, slot: q, key: s.topics[t].clocks[q].key, tag: 0 }); shape.push(" @$q") }
+            let named: Vec<u64> = []
+            for i in x.first_value()..x.fields.len() {
+                let f: view Field = x.fields[i]
+                let sort: str = f.sort_of()
+                let q: u64 = trait_of(mut s.topics[t].fields, f.name)
+                shape.push(" $q:$sort")
+                let y: view Trait = s.topics[t].fields[q]
+                let tag: u64 = if (y.kinds[0].len() > 1 || y.kinds[1].len() > 1) && !hollow(f) { word_of(std.bytes.of_str(sort)) } else { 0 }
+                // Only the first of two fields with the same name can be asked for, but both have to be the same.
+                let again: u64 = 0
+                for n in named { if n == q { again += 1 } }
+                named.push(q)
+                let (key, skip) = (y.key, y.skip || (!y.on[0] && !y.on[1]))
+                if y.on[0] || y.on[1] { h.cols.push(Taken { col: i, slot: q, key: if again == 0 { key } else { knead(key, again) }, tag }) }
+                if !skip && !hollow(f) && said_in(o, blocks, i) { let who: str = "The field ${f.name} on ${s.name_of(t)}"; s.tell_field(who, "", t, side, f) }
+            }
+            let n: u64 = shapes.len()
+            h.shape = shapes.lookup(shape) ?? n
+            if h.shape == n { shapes.insert(move shape, n) }
+            chan_of[p][c] = s.chans.len()
+            s.chans.push(move h)
+        }
+        for b in 0..o.blocks.len() {
+            let c: u64 = chan_of[p][o.blocks[b].channel.to_u64()]
+            if c == NONE { continue }
+            s.topics[s.chans[c].topic].bricks[side].push(s.bricks.len())
+            s.bricks.push(Brick { part: p, block: b, chan: c, twin: NONE })
+        }
+    }
+    for t in mut s.topics { t.sums = [Vec.filled(t.fields.len() + 1, Sum { a: 0, b: 0, n: 0 }), Vec.filled(t.fields.len() + 1, Sum { a: 0, b: 0, n: 0 })] }
+    s
+}
+
+fn Topic.on_both(t: Topic) -> bool { t.rows[0] > 0 && t.rows[1] > 0 }
+
+/// What to call a path when talking about it. It says which recording if there's more than one.
+fn Sheet.name_of(s: Sheet, t: u64) -> str {
+    let x: view Topic = s.topics[t]
+    let what: str = match x.role { READINGS => x.path.clone(), DEFINITIONS => "message definitions", _ => "${x.path} (of a kind this version doesn't know)" }
+    if x.role == DEFINITIONS { return what }
+    if s.recs[x.of].is_layout { return "$what in the layout" }
+    let n: u64 = 0
+    for r in s.recs { if !r.is_layout { n += 1 } }
+    if n > 1 { "$what of ${quoted(s.recs[x.of].name)}" } else { what }
+}
+
+/// Reports what only one side has, and leaves it out of the rest.
+fn Sheet.settle_traits(mut s: Sheet, mut v: Verdict) {
+    let lost: Vec<(str, u64, Vec<str>)> = []
+    for i in 0..s.topics.len() { let who: str = s.name_of(i); s.topics[i].settle(who, mut lost, mut v) }
+    for x in lost {
+        let some: str = std.text.join(x.2.slice(0, std.num.min(3, x.2.len())), ", ")
+        v.add(.Missing, "The clock ${x.0} is only in ${letter(x.1)}, on $some${if x.2.len() > 3 { " and ${x.2.len() - 3} more" } else { "" }}. The rest was compared without it")
+    }
+}
+
+fn Topic.settle(mut t: Topic, who: str, mut lost: Vec<(str, u64, Vec<str>)>, mut v: Verdict) {
+    if !t.on_both() { let side: u64 = if t.rows[0] > 0 { 0 } else { 1 }; v.add(.Missing, "$who is only in ${letter(side)}, with ${t.rows[side]} ${if t.rows[side] == 1 { "row" } else { "rows" }}"); return }
+    for c in mut t.clocks {
+        if c.skip || c.on[0] == c.on[1] { continue }
+        c.skip = true
+        let side: u64 = if c.on[0] { 0 } else { 1 }
+        let known: bool = false
+        for x in mut lost { if x.0 == c.name && x.1 == side { x.2.push(who.clone()); known = true } }
+        if !known { lost.push((c.name.clone(), side, [who.clone()])) }
+    }
+    for f in mut t.fields {
+        if f.skip { continue }
+        if f.on[0] != f.on[1] {
+            f.skip = true
+            let side: u64 = if f.on[0] { 0 } else { 1 }
+            if f.name == KEYFRAME { v.notes.push("Only ${letter(side)} says which pictures on $who are keyframes. Tidying works that out, so it isn't a difference.") }
+            else { v.add(.Missing, "The field ${f.name} on $who is only in ${letter(side)}") }
+            continue
+        }
+        // A list that never had anything in it goes with any other.
+        if f.kinds[0].len() == 0 || f.kinds[1].len() == 0 { continue }
+        f.kinds[0].sort(); f.kinds[1].sort()
+        if f.kinds[0] != f.kinds[1] { f.skip = true; v.add(.About, "The field ${f.name} on $who is ${std.text.join(f.kinds[0], " and ")} in A, and ${std.text.join(f.kinds[1], " and ")} in B, so its values weren't compared") }
+    }
+}
+
+/// Reports what's said differently about the same thing.
+fn Sheet.settle_facts(s: Sheet, mut v: Verdict) {
+    for f in s.facts {
+        if f.topic < s.topics.len() { if !s.topics[f.topic].on_both() { continue } }
+        let (x, y): (Vec<str>, Vec<str>) = (f.said[0].clone(), f.said[1].clone())
+        x.sort(); y.sort()
+        if x == y { continue }
+        if f.what.starts_with("note `arrow:type`") {
+            // Lists that never had anything in them don't know what goes in them.
+            let (p, q): (Vec<str>, Vec<str>) = ([k.clone() for k in x if k != "null"], [k.clone() for k in y if k != "null"])
+            if p == q || p.len() == 0 || q.len() == 0 { continue }
+        }
+        if f.topic >= s.topics.len() && f.topic != NONE { v.noted += 1 }
+        v.add(.About, "The ${f.what} of ${lower_first(f.who)} is ${spoken(x)} in A, and ${spoken(y)} in B")
+    }
+}
+
+fn lower_first(s: str) -> str { if s.starts_with("The ") { "the ${s[4..s.len()]}" } else { s.clone() } }
+fn spoken(all: Vec<str>) -> str { if all.len() == 0 { "nothing" } else { std.text.join([quoted(x) for x in all], " and ") } }
+
+/// Text in quotes, without the end if it's long.
+fn quoted(s: str) -> str {
+    let out: str = "\""
+    let (n, cut) = (0u64, false)
+    for c in s.chars() {
+        if n == 60 { cut = true; break }
+        n += 1
+        if c == 10 { out.push("\\n") } else if c < 32 || c == 127 { out.push(".") } else { std.text.push_char(mut out, c) }
+    }
+    out.push(if cut { "...\" (${s.len()} bytes)" } else { "\"" })
+    out
+}
+
+// Finding the differences.
+
+/// Compares the recording in the first `split` files with the one in the rest. Fails if any of them is damaged.
+pub fn compare_parts(parts: Vec<Part>, split: u64, terms: Terms) -> Verdict needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    for p in parts { p.all_here()?; p.names_are_here()? }
+    let v: Verdict = Verdict { found: [], noted: 0, notes: [], paths: 0, rows: 0, blocks: 0, alike: 0 }
+    let s: Sheet = sheet_of(parts, split, terms, mut v)
+    s.settle_facts(mut v)
+    let kits: Kits = Kits.new()
+    defer Kits.done(move kits)
+    v.blocks = s.bricks.len()
+    v.alike = s.find_twins(parts, kits)?
+    s.add_up(parts, terms, kits)?
+    let hauls: Vec<Haul> = s.look_closer(parts, terms, kits)?
+    s.put_in_words(parts, terms, hauls, mut v)?
+    for t in s.topics { if t.rows[0] > 0 { v.paths += 1; v.rows += t.rows[0] } }
+    v.weigh_doubts(parts, split, terms)?
+    v
+}
+
+/// Files that were put together without knowing which reading came last can look the same as one that knows. No question
+/// about that has the same answer in both, so there's no telling. If both are in doubt about the same things they're the same.
+fn Verdict.weigh_doubts(mut v: Verdict, parts: Vec<Part>, split: u64, terms: Terms) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if terms.no_order { return }
+    let kit: Kit = Kit.new()
+    let sides: Vec<Vec<(Name, str, Blur)>> = []
+    for some in [(0u64, split), (split, parts.len())] {
+        let all: Vec<(Name, str, Blur)> = []
+        for x in blurs_in(parts, some, mut kit)? {
+            if terms.no_clocks.contains(x.1) || (terms.no_layouts && x.0.is_layout) || terms.no_paths.any({ q => under(x.0.path, q) }) || terms.no_fields.any({ f => f.1 == x.0.field && (f.0 == "" || f.0 == x.0.path) }) { continue }
+            all.push(x.clone())
+        }
+        sides.push(move all)
+    }
+    let alike: bool = sides[0].len() == sides[1].len() && !sides[0].any({ x => !sides[1].any({ y => x.0.path == y.0.path && x.0.field == y.0.field && x.1 == y.1 && x.2.spans == y.2.spans }) })
+    for side in 0..2 { for x in sides[side] {
+        let why: str = x.2.why("${x.0.path}:${x.0.field}${if x.1 == "" { "" } else { " on the clock ${x.1}" }} in ${letter(side)}")
+        // A difference that isn't about the order is one either way, unless some rows might not be there.
+        if alike || (v.found.any({ f => f.what != .Order }) && !parts.any({ p => p.o.schemas.any({ s => s.note(MAYBE).is_some() }) })) { v.notes.push(move why) } else { v.unsure.push(move why) }
+    } }
+    // Rows that say the same can be in doubt too, and then it's only their order that's another.
+    if v.unsure.is_empty() && v.count(.Order) > 0 && !v.found.any({ f => f.what != .Order }) {
+        for i in 0..parts.len() { if parts[i].blurred { v.unsure.push("The order of some rows in ${letter(if i < split { 0 } else { 1 })} is $IN_DOUBT."); break } }
+    }
+}
+
+/// Checks what's between the blocks of a file that isn't sealed. If it is, that's in the front, and has been.
+fn Part.names_are_here(p: Part) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if p.sealed { return }
+    let names: Opened = Opened { id: p.o.id, schemas: [], recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
+    let seen: u64 = FILE_HEADER
+    let end: u64 = (if p.fd.on() { p.fd.size()? } else { p.data.len() }) - p.o.lost
+    for i in 0..p.o.blocks.len() + 1 {
+        let to: u64 = if i < p.o.blocks.len() { p.o.blocks[i].at } else { end }
+        if to > seen { let b: Vec<u8> = p.bytes(seen, to - seen)?; walk_from(b, seen, mut names)?; p.o.index_is_whole(b, seen)? }
+        if i < p.o.blocks.len() { seen = p.o.blocks[i].end() }
+    }
+    // What claims in the notes come to was worked out after opening, and isn't what the file says.
+    names.name_all()
+    if p.o.schemas != names.schemas || p.told != names.recordings { fail Damaged { at: 0 } }
+}
+
+/// Opening a file makes do without its index if that's damaged, which then looks as if it was never finished.
+/// `b` is what's between two blocks, from byte `base` on.
+fn Opened.index_is_whole(o: Opened, b: [u8], base: u64) fails { Damaged } {
+    let at: u64 = 0
+    while at < b.len {
+        let .Some(h) = head(b[at..b.len], base + at, o.id) else { fail Damaged { at: base + at } }
+        if h.kind == INDEX && std.hash.crc32c(b[at + HEADER + h.dir..at + HEADER + h.dir + h.body]) != std.bytes.load_u32_le(b, at + HEADER + 32) { fail Damaged { at: base + at } }
+        at += HEADER + h.dir + h.body
+    }
+}
+
+/// Does some jobs, not too many at once, and puts what comes of them together by topic.
+fn Sheet.run(s: Sheet, parts: Vec<Part>, terms: Terms, aims: Vec<Aim>, kits: Kits) -> Vec<Haul> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let out: Vec<Haul> = [Haul.new() for t in s.topics]
+    let jobs: Vec<Aim> = []
+    for a in aims { s.cut_up(parts, a, mut jobs) }
+    let sizes: Vec<u64> = []
+    for a in jobs {
+        let (rows, most) = (0u64, 0u64)
+        for i in a.bricks { let k: Block = parts[s.bricks[i].part].o.blocks[s.bricks[i].block]; rows += k.rows.to_u64(); most = std.num.max(most, k.cost()) }
+        sizes.push(most + std.num.min(rows * (s.topics[a.topic].fields.len() + 4), LINED_UP) * 120)
+    }
+    for x in rounds(sizes, A_ROUND) {
+        let some: Vec<Haul> = got_all(std.tasks.par_map_dynamic(jobs.slice(x.0, x.1), 1) { a => line_up_or(s, parts, terms, a, kits) })?
+        let j: u64 = x.0
+        for h in move some { out[jobs[j].topic].add(h); j += 1 }
+    }
+    out
+}
+
+fn Haul.add(mut h: Haul, x: Haul) {
+    for i in 0..7 { h.n[i] += x.n[i] }
+    if x.cut || h.odds.len() + x.odds.len() > KEEP * 10 { h.cut = true }
+    for o in x.odds { if h.odds.len() < KEEP * 10 { h.odds.push(o) } }
+}
+
+/// Finds out what's different wherever something is.
+fn Sheet.look_closer(mut s: Sheet, parts: Vec<Part>, terms: Terms, kits: Kits) -> Vec<Haul> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let (aims, voids): (Vec<Aim>, Vec<Aim>) = ([], [])
+    for i in 0..s.topics.len() {
+        let t: view Topic = s.topics[i]
+        if !t.on_both() { continue }
+        let slots: Vec<bool> = [t.sums[0][q].a != t.sums[1][q].a || t.sums[0][q].n != t.sums[1][q].n for q in 0..t.fields.len() + 1]
+        let last: u64 = t.fields.len()
+        let any: bool = false
+        for q in 0..last + 1 { if slots[q] && (t.lump || q < last) { any = true } }
+        let a: Aim = Aim.whole(i)
+        a.clock = t.main_clock([])
+        if slots[last] && !t.lump { let x: Aim = Aim.whole(i); x.void = true; x.clock = a.clock; x.bricks = s.both(i); voids.push(move x) }
+        a.slots = move slots
+        a.bricks = [b for b in s.both(i) if s.bricks[b].twin == NONE]
+        if any { aims.push(move a) }
+    }
+    s.find_moved(parts, terms, mut aims, kits)?
+    let out: Vec<Haul> = s.run(parts, terms, aims, kits)?
+
+    // A row that was in the file already doesn't count if it has the same ID. The other one can be in a block
+    // that's on both sides, so those have to be looked at too, as far as they're from the same time.
+    let again: Vec<Aim> = []
+    for a in aims {
+        let h: view Haul = out[a.topic]
+        let at: Vec<i64> = []
+        for o in h.odds { if (o.what == .OnlyA || o.what == .OnlyB || o.what == .Changed) && (o.id != 0 || s.topics[a.topic].once) { at.push(o.at) } }
+        if at.len() == 0 { continue }
+        at.sort()
+        let x: Aim = a.clone()
+        x.bricks = []
+        for b in s.both(a.topic) {
+            let r: (i64, i64) = s.reach(parts, b, a.clock)
+            let i: u64 = 0
+            let n: u64 = at.len()
+            while i < n { let mid: u64 = (i + n) / 2; if at[mid] < r.0 { i = mid + 1 } else { n = mid } }
+            if s.bricks[b].twin == NONE || h.cut || a.clock == NONE || (i < at.len() && at[i] <= r.1) { x.bricks.push(b) }
+        }
+        if x.bricks.len() > a.bricks.len() { again.push(move x) }
+    }
+    if again.len() > 0 {
+        let some: Vec<Haul> = s.run(parts, terms, again, kits)?
+        for a in again { out[a.topic] = some[a.topic].clone() }
+    }
+    for h in mut out { h.match_moved() }
+    if voids.len() > 0 { for h in s.run(parts, terms, voids, kits)? { if h.any() { for o in h.odds { out[o.topic].odds.push(o) }; let i: u64 = h.odds[0].topic; for j in 0..7 { out[i].n[j] += h.n[j] } } } }
+
+    let orders: Vec<Aim> = s.order_aims(parts, terms, out, kits)?
+    if orders.len() > 0 { let more: Vec<Haul> = s.run(parts, terms, orders, kits)?; for i in 0..more.len() { out[i].add(more[i]) } }
+    out
+}
+
+/// The blocks of a topic, on both sides.
+fn Sheet.both(s: Sheet, t: u64) -> Vec<u64> { let all: Vec<u64> = s.topics[t].bricks[0].clone(); for b in s.topics[t].bricks[1] { all.push(b) }; all }
+
+/// The clock to line things up by: the first one that's any good.
+fn Topic.main_clock(t: Topic, moved: Vec<bool>) -> u64 { for i in 0..t.clocks.len() { if !t.clocks[i].skip && (moved.len() == 0 || !moved[i]) { return t.clocks[i].key } }; NONE }
+
+/// Works out which clocks to trust. If times on one of them changed, the others still say which rows belong together.
+@overflow(wrap)
+fn Sheet.find_moved(mut s: Sheet, parts: Vec<Part>, terms: Terms, mut aims: Vec<Aim>, kits: Kits) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let jobs: Vec<(u64, u64)> = []
+    let sums: Vec<Vec<Vec<u64>>> = []
+    for i in 0..aims.len() {
+        let t: view Topic = s.topics[aims[i].topic]
+        let n: u64 = if terms.ids { 1 } else { 0 }
+        for c in t.clocks { if !c.skip { n += 1 } }
+        sums.push([Vec.filled(t.clocks.len() + 1, 0u64), Vec.filled(t.clocks.len() + 1, 0u64)])
+        if n > 1 || terms.ids { for b in aims[i].bricks { jobs.push((i, b)) } }
+    }
+    let sizes: Vec<u64> = [parts[s.bricks[j.1].part].o.blocks[s.bricks[j.1].block].cost() for j in jobs]
+    for x in rounds(sizes, A_ROUND) {
+        let some: Vec<Vec<u64>> = got_all(std.tasks.par_map_dynamic(jobs.slice(x.0, x.1), 1) { j => clocks_or(s, parts, terms, aims[j.0], j.1, kits) })?
+        for k in 0..some.len() { let (i, b) = jobs[x.0 + k]; let side: u64 = s.side(s.bricks[b].part); for c in 0..some[k].len() { sums[i][side][c] += some[k][c] } }
+    }
+    for i in 0..aims.len() {
+        let moved: Vec<bool> = [sums[i][0][c] != sums[i][1][c] for c in 0..sums[i][0].len()]
+        let t: u64 = aims[i].topic
+        // With no clock left to go by, it has to be all of them.
+        let clocks: u64 = s.topics[t].main_clock([])
+        let on: u64 = s.topics[t].main_clock(moved)
+        s.topics[t].moved = moved.clone()
+        if clocks != NONE && on == NONE { continue }
+        aims[i].clock = on
+        aims[i].moved = move moved
+    }
+}
+
+/// Looks among what's left for values that are on both sides, but not at the same time.
+fn Haul.match_moved(mut h: Haul) {
+    if h.cut || h.count(.OnlyA) == 0 || h.count(.OnlyB) == 0 { return }
+    let used: Vec<bool> = Vec.filled(h.odds.len(), false)
+    let pairs: Vec<Odd> = []
+    // Going by the ID is surer than going by the value.
+    for by_id in [true, false] { for i in 0..h.odds.len() {
+        let x: Odd = h.odds[i]
+        if used[i] || x.what != .OnlyA { continue }
+        for j in 0..h.odds.len() {
+            let y: Odd = h.odds[j]
+            if used[j] || y.what != .OnlyB || y.slot != x.slot || y.word != x.word || (by_id && (x.id == 0 || x.id != y.id)) { continue }
+            used[i] = true; used[j] = true
+            pairs.push(Odd { what: .Moved, b: y.b, ..x })
+            break
+        }
+    } }
+    if pairs.len() == 0 { return }
+    let rest: Vec<Odd> = [h.odds[i] for i in 0..h.odds.len() if !used[i]]
+    for x in pairs { rest.push(x) }
+    h.odds = move rest
+    h.n[What.OnlyA.at()] = h.rows_of(.OnlyA)
+    h.n[What.OnlyB.at()] = h.rows_of(.OnlyB)
+    h.n[What.Moved.at()] = h.rows_of(.Moved)
+}
+
+/// How many rows the differences of one kind are in.
+fn Haul.rows_of(h: Haul, what: What) -> u64 {
+    let all: Vec<Where> = []
+    for o in h.odds { if o.what == what { let w: Where = if what == .OnlyB { o.b } else { o.a }; if !all.contains(w) { all.push(w) } } }
+    all.len()
+}
+
+/// Where the order of rows still has to be looked at: wherever it isn't already sure to be the same, as far as
+/// rows can share a moment there.
+fn Sheet.order_aims(s: Sheet, parts: Vec<Part>, terms: Terms, hauls: Vec<Haul>, kits: Kits) -> Vec<Aim> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let out: Vec<Aim> = []
+    let ask: Vec<(u64, u64)> = []
+    let clears: bool = false
+    for p in parts { if p.clears { clears = true } }
+    for i in 0..s.topics.len() {
+        let t: view Topic = s.topics[i]
+        if !t.on_both() || t.once || hauls[i].any() { continue }
+        let wipes: Vec<u64> = if clears && t.role == READINGS { s.wipers(i) } else { [] }
+        let all: Vec<u64> = s.both(i)
+        for w in wipes { all.push(w) }
+        if s.in_order(parts, i, all) || (terms.no_order && !s.has_ids(parts, all)) { continue }
+        let timed: Vec<bool> = [false for b in all]
+        for c in t.clocks {
+            if c.skip { continue }
+            let a: Aim = Aim.whole(i)
+            a.order = true
+            a.clock = c.key
+            for j in 0..all.len() {
+                let on: bool = false
+                for x in s.chans[s.bricks[all[j]].chan].clocks { if x.key == c.key { on = true } }
+                if !on { continue }
+                timed[j] = true
+                if s.chans[s.bricks[all[j]].chan].topic == i { a.bricks.push(all[j]) } else { a.wipes.push(all[j]) }
+            }
+            for b in a.bricks { ask.push((b, c.key)) }
+            out.push(move a)
+        }
+        let a: Aim = Aim.whole(i)
+        a.order = true
+        for j in 0..all.len() {
+            if timed[j] { continue }
+            // A clear with a clock says nothing about what's true the whole time.
+            let h: view Chan = s.chans[s.bricks[all[j]].chan]
+            if h.topic == i { a.bricks.push(all[j]) } else if h.clocks.is_empty() { a.wipes.push(all[j]) }
+        }
+        if a.bricks.len() > 0 { out.push(move a) }
+    }
+    // Blocks in which time only goes up, and that have their time to themselves, have nothing to settle.
+    let up: Vec<bool> = got_all(std.tasks.par_map_dynamic(ask, 1) { x => rises_or(s, parts, x.0, x.1, kits) })?
+    let k: u64 = 0
+    for a in mut out {
+        if a.clock == NONE { continue }
+        let rises: Vec<bool> = up.slice(k, k + a.bricks.len())
+        k += a.bricks.len()
+        if a.wipes.len() == 0 { a.bricks = s.crowded(parts, a, rises) }
+    }
+    [a.clone() for a in out if a.bricks.len() > 0]
+}
+
+/// Which blocks of a job could have rows at the same time as another one on their side.
+fn Sheet.crowded(s: Sheet, parts: Vec<Part>, a: Aim, rises: Vec<bool>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for side in 0..2 {
+        let all: Vec<(i64, i64, u64, bool)> = []
+        for j in 0..a.bricks.len() { if s.side(s.bricks[a.bricks[j]].part) == side { let r: (i64, i64) = s.reach(parts, a.bricks[j], a.clock); all.push((r.0, r.1, a.bricks[j], rises[j])) } }
+        all.sort_by { x, y => x.0.cmp(y.0) }
+        let most: i64 = std.i64.MIN
+        for j in 0..all.len() {
+            let x: (i64, i64, u64, bool) = all[j]
+            if !x.3 || (j > 0 && x.0 <= most) || (j + 1 < all.len() && all[j + 1].0 <= x.1) { out.push(x.2) }
+            most = std.num.max(most, x.1)
+        }
+    }
+    out
+}
+
+/// Blocks with clears on a path above, which end what's said on this one.
+fn Sheet.wipers(s: Sheet, t: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.topics.len() {
+        let x: view Topic = s.topics[i]
+        if i == t || x.of != s.topics[t].of || x.role != READINGS || !x.on_both() || !under(s.topics[t].path, x.path) { continue }
+        for f in x.fields { if f.name == CLEAR && !f.skip { for b in s.both(i) { out.push(b) } } }
+    }
+    out
+}
+
+/// Whether the order is sure to be the same: either all blocks are the same and come in the same order, or
+/// every row has an ID that settles it, and they're all the same.
+fn Sheet.in_order(s: Sheet, parts: Vec<Part>, t: u64, all: Vec<u64>) -> bool {
+    let twins: Vec<Vec<u64>> = [[], []]
+    let sorted: Vec<u64> = all.clone()
+    sorted.sort()
+    let same: bool = true
+    for b in sorted { twins[s.side(s.bricks[b].part)].push(s.bricks[b].twin); if s.bricks[b].twin == NONE { same = false } }
+    if same && twins[0] == twins[1] { return true }
+    let of: Vec<u64> = []
+    for b in all {
+        let x: Brick = s.bricks[b]
+        let h: view Chan = s.chans[x.chan]
+        if !of.contains(h.topic) { of.push(h.topic) }
+        let .Some(c) = h.ids else { return false }
+        let .Some(r) = parts[x.part].o.range(parts[x.part].o.blocks[x.block], c) else { return false }
+        if r.1 == 0 { return false }
+    }
+    for i in of { if s.topics[i].sums[0] != s.topics[i].sums[1] { return false } }
+    true
+}
+
+fn Sheet.has_ids(s: Sheet, parts: Vec<Part>, all: Vec<u64>) -> bool { for b in all { if s.chans[s.bricks[b].chan].ids.is_some() { return true } }; false }
+
+// Saying what they are.
+
+/// Picks a few differences of each kind, from as many paths as possible, and puts them in words.
+fn Sheet.put_in_words(s: Sheet, parts: Vec<Part>, terms: Terms, hauls: Vec<Haul>, mut v: Verdict) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    let order: Vec<u64> = []
+    for i in 0..s.topics.len() { order.push(i) }
+    let names: Vec<str> = [s.name_of(i) for i in order]
+    order.sort_by { a, b => names[a].cmp(names[b]) }
+    for what in [What.Changed, What.OnlyA, What.OnlyB, What.Moved, What.Order] {
+        let f: Diffs = Diffs { what, lines: [], total: 0, paths: 0 }
+        let groups: Vec<Vec<Vec<Odd>>> = []
+        for i in order {
+            if hauls[i].count(what) == 0 { continue }
+            f.total += hauls[i].count(what)
+            f.paths += 1
+            if groups.len() < terms.show { groups.push(hauls[i].grouped(what, terms.show)) }
+        }
+        if f.total == 0 { continue }
+        let taken: Vec<u64> = Vec.filled(groups.len(), 0u64)
+        let left: u64 = terms.show
+        loop {
+            let had: u64 = left
+            for i in 0..groups.len() { if left > 0 && taken[i] < groups[i].len() { taken[i] += 1; left -= 1 } }
+            if left == 0 || left == had { break }
+        }
+        for i in 0..groups.len() { for j in 0..taken[i] { f.lines.push(s.line_for(parts, terms, groups[i][j], mut kit)?) } }
+        v.found.push(move f)
+    }
+    // When it's all down to one clock, that's worth knowing.
+    let (clocks, only): (Vec<str>, bool) = ([], v.found.len() > 0)
+    for f in v.found { if f.what != .Moved { only = false } }
+    for i in 0..s.topics.len() { if hauls[i].count(.Moved) > 0 { for c in 0..s.topics[i].clocks.len() { if s.topics[i].moved.len() > c { if s.topics[i].moved[c] && !clocks.contains(s.topics[i].clocks[c].name) { clocks.push(s.topics[i].clocks[c].name.clone()) } } } } }
+    if only && clocks.len() == 1 { v.notes.push("Only times on ${clocks[0]} are different. To leave that clock out, add --ignore-clock ${clocks[0]}.") }
+}
+
+/// The first few differences of a kind. Values that are only on one side go together by row.
+fn Haul.grouped(h: Haul, what: What, most: u64) -> Vec<Vec<Odd>> {
+    let out: Vec<Vec<Odd>> = []
+    for o in h.odds {
+        if o.what != what { continue }
+        if what != .Changed && what != .Order {
+            let known: bool = false
+            for g in mut out { if g[0].a == o.a && (g[0].b == o.b || what == .Moved) { g.push(o); known = true } }
+            if known { continue }
+        }
+        if out.len() < most { out.push([o]) }
+    }
+    out
+}
+
+/// A value of a row: its field, and what it is.
+struct Given { slot: u64, word: u64, like: Field, value: Column }
+
+/// Some values of a row, or all of them. Nulls aren't in there.
+fn Sheet.row_at(s: Sheet, parts: Vec<Part>, w: Where, slots: Vec<u64>, mut kit: Kit) -> Vec<Given> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Brick = s.bricks[w.brick]
+    let p: view Part = parts[b.part]
+    let g: Page = p.page(p.o.blocks[b.block], false, mut kit)?
+    let out: Vec<Given> = []
+    let words: Vec<u64> = []
+    for c in s.chans[b.chan].cols {
+        if g.cols[c.col].all_null || s.topics[s.chans[b.chan].topic].fields[c.slot].skip || (slots.len() > 0 && !slots.contains(c.slot)) { continue }
+        let l: Loaded = p.pull(mut g, [c.col], [(w.row, w.row + 1)], false, mut kit)?
+        let x: Column = l.rows_of(kit, l.tops[0], w.row, w.row + 1)
+        if !x.is_null(0) { kit.words(l, l.tops[0], w.row, w.row + 1, mut words); out.push(Given { slot: c.slot, word: words[0], like: p.o.schemas[p.o.blocks[b.block].channel.to_u64()].fields[c.col].clone(), value: move x }) }
+        kit.free(l)
+    }
+    kit.shut_page(g)
+    out
+}
+
+/// A row's times, and its ID if `ids`: a name and a text for each.
+fn Sheet.times_at(s: Sheet, parts: Vec<Part>, w: Where, ids: bool, mut kit: Kit) -> Vec<(str, str)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Brick = s.bricks[w.brick]
+    let p: view Part = parts[b.part]
+    let h: view Chan = s.chans[b.chan]
+    let t: view Topic = s.topics[h.topic]
+    let out: Vec<(str, str)> = []
+    let want: Vec<u64> = [c.col for c in h.clocks if !t.clocks[c.slot].skip]
+    if ids { if h.ids is .Some(c) { want.push(c); want.push(c + 1) } }
+    if want.len() == 0 { return out }
+    let cols: Vec<Column> = p.one_row(p.o.blocks[b.block], want, w.row, mut kit)?
+    let i: u64 = 0
+    for c in h.clocks { if !t.clocks[c.slot].skip { out.push((t.clocks[c.slot].name.clone(), show_time(cols[i].bits(0).to_i64(), t.clocks[c.slot].unit))); i += 1 } }
+    if ids && h.ids.is_some() { let b: Vec<u8> = []; b.push_hex(cols[i].bits(0), 16, .Lower); b.push_hex(cols[i + 1].bits(0), 16, .Lower); out.push(("row ID", std.text.from_utf8_slice(b) catch { _ => "" })) }
+    out
+}
+
+/// When something was, in words. The clock that counts comes first.
+fn when(times: Vec<(str, str)>, first: str) -> str {
+    let all: Vec<str> = ["${x.0} ${x.1}" for x in times if x.0 == first]
+    for x in times { if x.0 != first { all.push("${x.0} ${x.1}") } }
+    if all.len() == 0 { return "" }
+    " at ${std.text.join(all, ", ")}"
+}
+
+fn Sheet.line_for(s: Sheet, parts: Vec<Part>, terms: Terms, all: Vec<Odd>, mut kit: Kit) -> str needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let o: Odd = all[0]
+    let t: view Topic = s.topics[o.topic]
+    let who: str = s.name_of(o.topic)
+    let main: str = ""
+    for c in t.clocks { if c.key == o.clock { main = c.name.clone() } }
+    let slots: Vec<u64> = if t.lump { [] } else { [x.slot for x in all] }
+    let (x, y): (Vec<Given>, Vec<Given>) = (if o.a.brick == NONE { [] } else { s.row_at(parts, o.a, slots, mut kit)? }, if o.b.brick == NONE { [] } else { s.row_at(parts, o.b, slots, mut kit)? })
+    let (p, q): (Vec<(str, str)>, Vec<(str, str)>) = (if o.a.brick == NONE { [] } else { s.times_at(parts, o.a, terms.ids, mut kit)? }, if o.b.brick == NONE { [] } else { s.times_at(parts, o.b, terms.ids, mut kit)? })
+    if o.what == .OnlyA || o.what == .OnlyB { return "$who${when(if o.what == .OnlyA { p } else { q }, main)}: ${s.told(t, if o.what == .OnlyA { x } else { y })}" }
+    if o.what == .Moved {
+        let (same, was, now): (Vec<(str, str)>, Vec<str>, Vec<str>) = ([], [], [])
+        for i in 0..std.num.min(p.len(), q.len()) { if p[i] == q[i] { same.push(p[i].clone()) } else { was.push("${p[i].0} ${p[i].1}"); now.push(if q[i].0 == p[i].0 { q[i].1.clone() } else { "${q[i].0} ${q[i].1}" }) } }
+        return "$who${when(same, main)}: ${s.told(t, x)} is at ${std.text.join(was, ", ")} in A, and ${std.text.join(now, ", ")} in B"
+    }
+    if o.what == .Order {
+        let many: str = if o.n.0 == o.n.1 { "${o.n.0} values" } else { "${o.n.0} values in A and ${o.n.1} in B" }
+        let at: str = ""
+        for c in (if p.len() > 0 { p } else { q }) { if c.0 == main { at = " at ${c.0} ${c.1}" } }
+        let what: str = if t.lump { "rows" } else { t.fields[o.slot].name.clone() }
+        let head: str = "$who $what$at: $many share this moment, in another order"
+        if x.len() > 0 && y.len() > 0 { if s.apart_in(t, x, y) is .Some(d) { return "$head. For the last one, $d" } }
+        return head
+    }
+    "$who${when(p, main)}: ${s.apart_in(t, x, y) ?? "the values differ"}"
+}
+
+/// A row's values in words, or the first few.
+fn Sheet.told(s: Sheet, t: Topic, row: Vec<Given>) -> str {
+    if row.len() == 0 { return "a row with nothing in it" }
+    let some: Vec<str> = []
+    for i in 0u64..std.num.min(3, row.len()) { some.push("${t.fields[row[i].slot].name} ${row[i].value.spelled(0)}") }
+    if row.len() > 3 { some.push("and ${row.len() - 3} more") }
+    std.text.join(some, ", ")
+}
+
+/// Which fields of two rows differ, and how.
+fn Sheet.apart_in(s: Sheet, t: Topic, x: Vec<Given>, y: Vec<Given>) -> Option<str> {
+    let some: Vec<str> = []
+    for a in x {
+        let at: Option<u64> = .None
+        for j in 0..y.len() { if y[j].slot == a.slot { at = .Some(j) } }
+        let name: view str = t.fields[a.slot].name
+        if at is .Some(j) { if y[j].word != a.word { some.push("$name ${both_spelled(a, y[j])}") } } else { some.push("$name is ${a.value.spelled(0)} in A, and nothing in B") }
+    }
+    for b in y { let known: bool = false; for a in x { if a.slot == b.slot { known = true } }; if !known { some.push("${t.fields[b.slot].name} is nothing in A, and ${b.value.spelled(0)} in B") } }
+    if some.len() == 0 { return .None }
+    let more: u64 = if some.len() > 3 { some.len() - 3 } else { 0 }
+    some.truncate(3)
+    .Some("${std.text.join(some, "; ")}${if more > 0 { "; and $more more fields" } else { "" }}")
+}
+
+/// How many values of a list are shown, and about how long a value can get before the rest of it is left out.
+priv const SHOWN: u64 = 6
+priv const WIDE: u64 = 64
+
+/// Two values that differ. For long ones it's where that starts.
+fn both_spelled(a: Given, b: Given) -> str {
+    let (x, y): (str, str) = (a.value.spelled(0), b.value.spelled(0))
+    let far: bool = x == y || x.len() > WIDE || y.len() > WIDE
+    if far { if first_apart(a.like, a.value, 0, b.value, 0) is .Some(d) { if d.0 != "" { return "differs at ${d.0}: ${d.1} in A, and ${d.2} in B" } else { return "is ${d.1} in A, and ${d.2} in B" } } }
+    "is $x in A, and $y in B"
+}
+
+/// The first place where two values differ, and what's there. Positions count from 0.
+fn first_apart(f: Field, a: Column, i: u64, b: Column, j: u64) -> Option<(str, str, str)> {
+    if a.is_null(i) && b.is_null(j) { return .None }
+    let both: (str, str, str) = ("", a.spelled(i), b.spelled(j))
+    if a.is_null(i) || b.is_null(j) || a.kind != b.kind { return .Some(move both) }
+    match a.kind {
+        .Struct => { for k in 0..a.kids.len() { if first_apart(f.kids[k], a.kids[k], i, b.kids[k], j) is .Some(d) { return .Some((".${f.kids[k].name}${d.0}", d.1.clone(), d.2.clone())) } }; return .None },
+        .Union => {
+            let (k, m): (u64, u64) = (a.data[i].to_u64(), b.data[j].to_u64())
+            if k != m { return .Some(("", "${f.kids[k].name} ${both.1}", "${f.kids[m].name} ${both.2}")) }
+            return first_apart(f.kids[k], a.kids[k], u32_at(a.ends, i).to_u64(), b.kids[k], u32_at(b.ends, j).to_u64())
+        },
+        .List | .Fixed | .Text | .Bytes => {
+            let ((p, m), (q, n)) = (a.inside(i), b.inside(j))
+            for k in 0..std.num.min(m - p, n - q) {
+                if a.kind.is_blob() { if a.data[p + k] != b.data[q + k] { return .Some(("byte $k${if m - p == n - q { " of ${m - p}" } else { "" }}", "${a.data[p + k]}", "${b.data[q + k]}")) } }
+                else if first_apart(f.kids[0], a.kids[0], p + k, b.kids[0], q + k) is .Some(d) {
+                    // Most values from Rerun are lists of one.
+                    let at: str = if m - p == 1 && n - q == 1 { "" } else if d.0.starts_with("byte") { "[$k], " } else { "[$k]" }
+                    return .Some(("$at${d.0}", d.1.clone(), d.2.clone()))
+                }
+            }
+            if m - p == n - q { return .None }
+            let what: str = if a.kind.is_blob() { "bytes" } else { "values" }
+            return .Some(("", "${m - p} $what", "${n - q} $what"))
+        },
+        _ => {},
+    }
+    let (v, w): (u64, u64) = (a.bits(i), b.bits(j))
+    let wide: u64 = match a.kind { .F64 => 8, .F32 => 4, _ => 2 }
+    if v == w || (a.kind.nan() > 0 && is_nan(v, wide) && is_nan(w, wide)) { .None } else { .Some(move both) }
+}
+
+/// Where what's in a list, vector, text or bytes starts and ends.
+fn Column.inside(c: Column, i: u64) -> (u64, u64) { if c.kind is .Fixed { (i * c.size.to_u64(), (i + 1) * c.size.to_u64()) } else { c.span(i) } }
+
+/// A value in words, short enough for a line.
+fn Column.spelled(c: Column, i: u64) -> str {
+    if c.is_null(i) { return "null" }
+    let out: str = ""
+    match c.kind {
+        .Text => { out = quoted(c.text(i)) },
+        .Bytes => {
+            let (a, b) = c.span(i)
+            if b - a > SHOWN { return "${b - a} bytes" }
+            out = "[${std.text.join(["${c.data[k]}" for k in a..b], ", ")}]"
+        },
+        .List | .Fixed => {
+            let (a, b) = c.inside(i)
+            let k: view Column = c.kids[0]
+            if k.kind is .U8 && b - a > SHOWN { return "${b - a} bytes" }
+            // Most values from Rerun are lists of one.
+            if b - a == 1 && c.kind is .List { return k.spelled(a) }
+            out.push("[")
+            let j: u64 = a
+            while j < std.num.min(b, a + SHOWN) && out.len() < WIDE { if j > a { out.push(", ") }; out.push(k.spelled(j)); j += 1 }
+            out.push(if j < b { ", ... ${b - a} in all]" } else { "]" })
+        },
+        .Struct => {
+            out.push("{")
+            let j: u64 = 0
+            while j < c.kids.len() && out.len() < WIDE { if j > 0 { out.push(", ") }; out.push(c.kids[j].spelled(i)); j += 1 }
+            out.push(if j < c.kids.len() { ", ...}" } else { "}" })
+        },
+        .Union => { out = c.kids[c.data[i].to_u64()].spelled(u32_at(c.ends, i).to_u64()) },
+        .Bool => { out = if c.bits(i) != 0 { "true" } else { "false" } },
+        .F64 => { std.text.push_f64_shortest_compact(mut out, std.f64.from_bits(c.bits(i))) },
+        .F32 => { std.text.push_f32_shortest(mut out, std.f32.from_bits((c.bits(i) & 0xFFFF_FFFF).to_u32())) },
+        .F16 => { std.text.push_f64_shortest_compact(mut out, half(c.bits(i))) },
+        .I64 | .I32 | .I16 | .I8 => { std.text.push_i64(mut out, widen(c.kind, c.bits(i)).to_i64()) },
+        _ => { std.text.push_u64(mut out, c.bits(i)) },
+    }
+    out
+}

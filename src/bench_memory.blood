@@ -1,0 +1,169 @@
+/// The same questions as in `bench.blood`, asked of a recording that's in memory.
+namespace slab.bench.held
+
+pub fn knows(a: Vec<str>) -> bool { a.len() > 1 && a[0] == "load" || a.len() > 3 && (a[0] == "loaded" || a[0] == "held" || a[0] == "heldabove" || a[0] == "shots") }
+
+pub fn command(a: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, std.Overflow, slab.Damaged, slab.Unsupported } {
+    if a[0] == "load" { load(a)?; return true }
+    if a[0] == "loaded" { table(a)?; return true }
+    if a[0] == "held" || a[0] == "heldabove" { ask(a)?; return true }
+    if a[0] == "shots" { shots(a)?; return true }
+    false
+}
+
+pub fn shut(move m: slab.Memory) needs { std.os.Libc, slab.Mem } { let _ = slab.Memory.close(move m) }
+
+fn files(a: Vec<str>, from: u64) -> Vec<slab.Part> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
+    let parts: Vec<slab.Part> = []
+    errdefer slab.close_all(move parts)
+    for i in from..a.len() { parts.push(slab.Part.load(a[i])?) }
+    parts
+}
+
+/// A line of `/proc/self/status`, in KB.
+fn status(what: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for l in std.sys.Fs.read_text("/proc/self/status")?.lines() { if l.starts_with(what) { let n: u64 = 0; for c in std.bytes.of_str(l) { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }; return n } }
+    0
+}
+
+/// Loads some files over and over. Prints how long it took in microseconds, after opening them: the
+/// first time, and the middle of 9 more in memory that's already been used. Then how long opening took,
+/// the program's memory in KB before, after and at most, and what's set aside for the recording.
+fn load(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
+    let before: u64 = status("VmRSS")?
+    let t: u64 = std.perf.now_ns()
+    let parts: Vec<slab.Part> = files(a, 1)?
+    let opening: u64 = std.perf.now_ns() - t
+    let m: slab.Memory = slab.Memory.load(move parts)?
+    let first: u64 = std.perf.now_ns() - t - opening
+    let (after, most) = (status("VmRSS") ?? 0, status("VmHWM") ?? 0)
+    let size: u64 = m.held()
+    let kit: slab.Kit = slab.Memory.close(move m)
+    let took: Vec<u64> = []
+    let spent: u64 = 0
+    while took.len() < 9 && spent < 2_000_000_000 {
+        let parts: Vec<slab.Part> = files(a, 1)?
+        t = std.perf.now_ns()
+        let m: slab.Memory = slab.Memory.load_with(move parts, std.mem.replace(mut kit, slab.Kit.new()))?
+        took.push(std.perf.now_ns() - t)
+        spent += took[took.len() - 1]
+        kit = slab.Memory.close(move m)
+    }
+    took.sort()
+    std.sys.Stdio.write_out("load first ${first / 1000} then ${took[took.len() / 2] / 1000} best ${took[0] / 1000} us, open ${opening / 1000} us, memory $before then $after at most $most KB, set aside ${size / 1024} KB\n")?
+}
+
+/// Builds a table from memory, several times over. The one written down is the last.
+fn table(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
+    let m: slab.Memory = slab.Memory.load(files(a, 3)?)?
+    defer slab.bench.held.shut(move m)
+    let q: slab.Ask = slab.bench.question(std.sys.Fs.read_text(a[1])?)?
+    let (laying, both) = (std.Vec.new<u64>(), std.Vec.new<u64>())
+    let spent: u64 = 0
+    while laying.len() < 9 && (laying.len() < 1 || spent < 1_000_000_000) {
+        let t: u64 = std.perf.now_ns()
+        let laid: slab.Laid = m.lay(q)?
+        laying.push(std.perf.now_ns() - t)
+        let (flat, _) = laid.flat()
+        both.push(std.perf.now_ns() - t)
+        let _ = std.u64.black_box(flat.used.len())
+        spent += both[both.len() - 1]
+        m.done(move laid)
+    }
+    laying.sort(); both.sort()
+    let laid: slab.Laid = m.lay(q)?
+    slab.bench.write_table(a[2], q, laid, laying[laying.len() / 2], 0)?
+    std.sys.Stdio.eprintln("in place ${laying[laying.len() / 2] / 1000} us, flat ${both[both.len() / 2] / 1000} us")
+}
+
+fn spread(what: str, mut v: Vec<u64>) needs { std.sys.Stdio } {
+    v.sort()
+    let n: u64 = v.len()
+    if n > 0 { std.sys.Stdio.eprintln("$what: half under ${v[n / 2]} ns, 99% under ${v[n * 99 / 100]} ns, worst ${v[n - 1]} ns, $n questions") }
+}
+
+/// Answers the questions `ask` does. The time is for finding the field by name, the row, and the
+/// value's bytes. All of them once, all of them again, and then with every field already found.
+fn ask(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
+    let m: slab.Memory = slab.Memory.load(files(a, 3)?)?
+    defer slab.bench.held.shut(move m)
+    let names: Vec<slab.Name> = []
+    let clocks: Vec<str> = []
+    let when: Vec<(i64, Option<i64>)> = []
+    for line in std.sys.Fs.read_text(a[1])?.split("\n") {
+        let q: Vec<str> = line.split("\t")
+        if q.len() < 6 { continue }
+        let .Some(at) = slab.bench.whole(q[5]) else { continue }
+        names.push(slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: q[3].clone(), is_layout: false })
+        clocks.push(q[4].clone())
+        when.push((at, if q.len() > 6 { slab.bench.whole(q[6]) } else { .None }))
+    }
+    let above: bool = a[0] == "heldabove"
+    let ids: Vec<u64> = Vec.filled(names.len(), 0u64)
+    let sum: u64 = 0
+    for go in 0..3 {
+        let spent: Vec<u64> = []
+        for i in 0..names.len() {
+            if when[i].1.is_some() { continue }
+            let t: u64 = std.perf.now_ns()
+            let f: u64 = if go < 2 { m.find(names[i], clocks[i], above)? } else { ids[i] }
+            if m.at(f, when[i].0) is .Some(s) { let b: [u8] = m.bytes(s); if b.len > 0 { sum += b[0].to_u64() } }
+            spent.push(std.perf.now_ns() - t)
+            ids[i] = f
+        }
+        spread(if go == 0 { "first" } else if go == 1 { "again" } else { "again, field in hand" }, mut spent)
+    }
+    let _ = std.u64.black_box(sum)
+    std.sys.Stdio.eprintln("${m.noted()} bytes to remember all that")
+    let out: Vec<u8> = []
+    for i in 0..names.len() {
+        let one: Vec<u8> = []
+        let head: (bool, bool, i64) = (false, false, 0)
+        if when[i].1 is .Some(to) { head = slab.bench.plain_rows(m.between(names[i], clocks[i], when[i].0, to)?, mut one) }
+        else if m.at(ids[i], when[i].0) is .Some(s) { head = (true, s.still, s.time); slab.bench.plain(m.value(s), mut one) }
+        out.push(if head.0 { 1 } else { 0 })
+        out.push(if head.1 { 1 } else { 0 })
+        out.push_u64_le(head.2.to_u64())
+        out.push_u64_le(one.len())
+        out.push_bytes(one)
+    }
+    std.sys.Fs.write(a[2], out)?
+}
+
+/// Finds the clips `clips` does. The time is for finding the video by name and the rows of its frames,
+/// whichever way that takes. Then once more, taking hold of every frame as well.
+fn shots(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
+    let m: slab.Memory = slab.Memory.load(files(a, 3)?)?
+    defer slab.bench.held.shut(move m)
+    let asked: Vec<(slab.Name, str, i64)> = []
+    for line in std.sys.Fs.read_text(a[1])?.split("\n") {
+        let q: Vec<str> = line.split("\t")
+        if q.len() != 5 { continue }
+        let .Some(at) = slab.bench.whole(q[4]) else { continue }
+        asked.push((slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: slab.FRAME.clone(), is_layout: false }, q[3].clone(), at))
+    }
+    let (sum, careful) = (0u64, 0u64)
+    for go in 0..3 {
+        let spent: Vec<u64> = []
+        for q in asked {
+            let t: u64 = std.perf.now_ns()
+            let v: u64 = m.find(q.0, q.1, false)?
+            if m.shot(v, q.2)? is .Some(s) { sum += s.to - s.from; if go == 2 { for i in 0..s.to - s.from { sum += m.frame(s, i).len } } }
+            else { if m.clip(v, q.2)? is .Some(c) { sum += c.rows.n }; if go == 0 { careful += 1 } }
+            spent.push(std.perf.now_ns() - t)
+        }
+        spread(if go == 0 { "jumps" } else if go == 1 { "again" } else { "again, every frame in hand" }, mut spent)
+    }
+    let _ = std.u64.black_box(sum)
+    let (out, frames) = (std.Vec.new<u8>(), 0u64)
+    for q in asked {
+        let one: Vec<u8> = []
+        let v: u64 = m.find(q.0, q.1, false)?
+        let c: Option<slab.Clip> = if m.shot(v, q.2)? is .Some(s) { .Some(m.copied(s)) } else { m.clip(v, q.2)? }
+        if c is .Some(c) { one.push_u64_le(c.codec); frames += c.rows.n; for x in c.rows.cols { slab.bench.plain(x, mut one) } }
+        out.push_u64_le(one.len())
+        out.push_bytes(one)
+    }
+    std.sys.Fs.write(a[2], out)?
+    std.sys.Stdio.eprintln("$frames frames, $careful the careful way")
+}

@@ -1,0 +1,798 @@
+/// A whole recording in memory, for a viewer to ask things of all day.
+///
+/// Loading reads, checks and unpacks every block once, and puts each channel's blocks end to end. So
+/// every field ends up as one flat run of values: a value at a moment is one search, a video clip is
+/// a range of rows, and a field in a table can be handed over as it is. The files aren't needed after.
+namespace slab
+
+pub struct Memory { parts: Vec<Part>, kit: Kit, roads: Vec<Road>, tracks: Vec<Seek>, slots: Vec<u32>, lists: Vec<List>, scenes: Vec<Scene> }
+
+/// Where to find the channels of a path. In order of `hash`, then as `places` would list them.
+@derive(Copy)
+struct Road { hash: u64, part: u64, schema: u64 }
+
+/// One run of values being put together from several blocks, and where it goes.
+@derive(Copy)
+struct Lot { kind: Kind, size: u32, count: u64, end: u64, wide: u64, nulls: bool, step: Option<u64>, shared: bool, data: u64, ends: u64, valid: u64, done: u64, fed: u64 }
+
+/// Blocks of one channel that go end to end.
+struct Chain { blocks: Vec<u64>, lots: Vec<Lot>, tops: Vec<u64>, rows: u64, bytes: u64 }
+
+/// List ends are 32 bits, so what goes end to end has to stay under this.
+priv const MOST: u64 = 4_000_000_000
+
+fn Chain.new() -> Chain { Chain { blocks: [], lots: [], tops: [], rows: 0, bytes: 0 } }
+
+/// Adds up how much room a column needs, its kids after it.
+fn ColumnInfo.count_in(c: ColumnInfo, first: bool, mut lots: Vec<Lot>, mut i: u64) {
+    let me: u64 = i
+    i += 1
+    let lengths: bool = c.kind is .List | .Text | .Bytes
+    let step: Option<u64> = if lengths && c.tag == CONST && !c.has_nulls { .Some(c.a) } else { .None }
+    if first { lots.push(Lot { kind: c.kind, size: c.each, count: 0, end: 0, wide: 0, nulls: false, step, shared: false, data: 0, ends: 0, valid: 0, done: 0, fed: 0 }) }
+    else if lots[me].step is .Some(had) { if step is .Some(now) { if had != now { lots[me].step = .None } } else { lots[me].step = .None } }
+    lots[me].count += c.count.to_u64()
+    lots[me].nulls = lots[me].nulls || c.has_nulls
+    if c.kind.is_blob() { lots[me].wide += c.kids[0].count.to_u64() } else { for k in c.kids { k.count_in(first, mut lots, mut i) } }
+    lots[me].end = i
+}
+
+/// Finds a place for everything, from `at` on.
+fn Chain.place(mut b: Chain, mut at: u64) {
+    for i in 0..b.lots.len() {
+        let x: Lot = b.lots[i]
+        let w: u64 = x.kind.width()
+        let size: u64 = if x.kind.is_blob() { x.wide } else if x.kind is .Union { x.count } else { x.count * w }
+        x.data = at
+        at += round_up(size, LINE)
+        if x.kind is .List | .Text | .Bytes | .Union {
+            // Columns side by side nearly always agree on how long their lists are, so share.
+            if x.step.is_some() { for j in 0..i { if b.lots[j].step == x.step && b.lots[j].count == x.count && !b.lots[j].shared { x.shared = true; x.ends = b.lots[j].ends; break } } }
+            if !x.shared { x.ends = at; at += round_up(x.count * 4, LINE) }
+        }
+        if x.nulls { x.valid = at; at += round_up(x.count, LINE) }
+        b.lots[i] = x
+    }
+}
+
+/// The start of every block of a file, close together: headers, directories and short runs.
+struct Heads { from: Berth, bases: Vec<(u64, u64)>, cols: Vec<Vec<ColumnInfo>> }
+
+fn Part.heads(p: Part, mut kit: Kit) -> Heads needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let n: u64 = p.o.blocks.len()
+    // All of it is needed, so from far away ask for all of it at once.
+    if p.fd.far && n > 0 { p.ensure(p.o.blocks[0].at, p.o.blocks[n - 1].end())? }
+    // Starts that nearly touch are read together. Sealing has put them together already.
+    let near: u64 = if p.front.on() { 0 } else { PIECE }
+    let groups: Vec<(u64, u64)> = []
+    let which: Vec<u64> = []
+    let room: u64 = 0
+    for k in p.o.blocks {
+        let (from, to) = (k.at, k.at + k.head())
+        let g: u64 = groups.len()
+        if g > 0 { if from >= groups[g - 1].1 && from - groups[g - 1].1 <= near { groups[g - 1].1 = to; which.push(g - 1); continue } }
+        groups.push((from, to))
+        which.push(g)
+    }
+    for g in groups { room += g.1 - g.0 + PAGE }
+    // If they still have to come from the disk, have them all come at once. One by one, each would wait.
+    if p.fd.disk.is_some() && groups.len() > 1 {
+        let far: Vec<(u64, u64)> = [(0, p.front.have)]
+        for g in groups { p.front.plan(g.0, g.1, mut far) }
+        for g in far { if g.1 > g.0 { p.fd.soon(g.0, g.1) } }
+    }
+    let h: Heads = Heads { from: kit.raw.fit(room, PAGE, round_up(room + 2 * STEP, HUGE)), bases: [], cols: [] }
+    let at: u64 = 0
+    let spots: Vec<u64> = []
+    for g in groups {
+        // As far into a page as it is in the file: see `slow_copy`.
+        at = round_up(at, LINE) + g.0 % LINE
+        spots.push(at)
+        p.read_into(mut kit.shelf, mut kit.raw.all[h.from.arena].mem.slice_mut(h.from.at + at, h.from.at + at + g.1 - g.0), g.0)?
+        at += g.1 - g.0
+    }
+    for i in 0..n {
+        let k: Block = p.o.blocks[i]
+        let base: (u64, u64) = (h.from.at + spots[which[i]], groups[which[i]].0)
+        let b: [u8] = kit.raw.all[h.from.arena].mem[base.0 + k.at - base.1..base.0 + k.at - base.1 + k.head()]
+        let cols: Vec<ColumnInfo> = columns_of(b[0..HEADER + k.dir.to_u64()], k, p.o.id)?
+        let f: view Vec<Field> = p.o.schemas[k.channel.to_u64()].fields
+        if cols.len() != f.len() { fail Damaged { at: k.at } }
+        for c in 0..cols.len() { if !cols[c].is_a(f[c]) { fail Damaged { at: k.at } } }
+        h.bases.push(base)
+        h.cols.push(move cols)
+    }
+    h
+}
+
+/// Some CPUs copy three times slower to somewhere 1 to 63 bytes further into its page than the source.
+@inline fn slow_copy(to: u64, from: u64) -> bool { let d: u64 = (to % PAGE + PAGE - from % PAGE) % PAGE; d > 0 && d < LINE }
+
+/// Everything needed to put one block's columns where they go.
+struct Mover { base: (u64, u64), heads: u64, to: Berth, spare: Berth }
+
+/// Reads and checks a run that ends up in memory as it is, straight to where it goes.
+fn Part.read_run(p: Part, v: Mover, c: ColumnInfo, at: u64, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let size: u64 = c.size.to_u64()
+    let home: u64 = p.front.place(c.from)
+    let detour: bool = slow_copy(v.to.at + at - kit.out.all[v.to.arena].skip, home)
+    let done: u64 = 0
+    while done < size {
+        let next: u64 = std.num.min(done + STEP, size)
+        let to: u64 = v.to.at + at + done
+        if detour {
+            // By way of somewhere half a page off from both.
+            let s: u64 = v.spare.at + (home + PAGE / 2) % PAGE
+            p.read_into(mut kit.shelf, mut kit.raw.all[v.spare.arena].mem.slice_mut(s, s + next - done), c.from + done)?
+            let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(to, to + next - done), kit.raw.all[v.spare.arena].mem[s..s + next - done])
+        } else { p.read_into(mut kit.shelf, mut kit.out.all[v.to.arena].mem.slice_mut(to, to + next - done), c.from + done)? }
+        if !checked_run(kit.out.all[v.to.arena].mem[to..to + next - done], kit.raw.all[v.heads].mem[v.base.0 + c.sums - v.base.1..v.base.0 + c.sums - v.base.1 + pieces(size) * 8], size, done, next) { fail Damaged { at: c.from } }
+        done = next
+    }
+}
+
+/// Where a run's bytes are in `kit.raw`, once they've been checked.
+fn Part.packed_run(p: Part, v: Mover, c: ColumnInfo, mut kit: Kit) -> (u64, u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let size: u64 = c.size.to_u64()
+    if size == 0 { return (v.heads, 0) }
+    let (arena, at) = (v.heads, v.base.0 + c.from - v.base.1)
+    let sums: u64 = v.base.0 + c.sums - v.base.1
+    if !c.big {
+        if !checked_run(kit.raw.all[arena].mem[at..at + size], kit.raw.all[v.heads].mem[sums..sums + pieces(size) * 8], size, 0, size) { fail Damaged { at: c.from } }
+        return (arena, at)
+    }
+    arena = v.spare.arena
+    at = v.spare.at + p.front.place(c.from) % PAGE
+    let done: u64 = 0
+    while done < size {
+        let next: u64 = std.num.min(done + STEP, size)
+        p.read_into(mut kit.shelf, mut kit.raw.all[arena].mem.slice_mut(at + done, at + next), c.from + done)?
+        if !checked_run(kit.raw.all[arena].mem[at + done..at + next], kit.raw.all[v.heads].mem[sums..sums + pieces(size) * 8], size, done, next) { fail Damaged { at: c.from } }
+        done = next
+    }
+    (arena, at)
+}
+
+/// Unpacks the next block's worth of a column onto the end of what's there.
+fn Part.move_in(p: Part, v: Mover, c: ColumnInfo, mut lots: Vec<Lot>, mut i: u64, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let me: u64 = i
+    let x: Lot = lots[me]
+    let n: u64 = c.count.to_u64()
+    i += 1
+    lots[me].done += n
+    let stored: Kind = c.kind.stored()
+    let w: u64 = stored.width()
+    let lengths: bool = c.kind is .List | .Text | .Bytes
+    let to: u64 = (if lengths { x.ends } else { x.data }) + x.done * w
+    if lengths && c.tag == CONST && !c.has_nulls {
+        if c.size != 0 || c.a * n != c.kids[0].count.to_u64() { fail Damaged { at: c.from } }
+        let from: u64 = if c.kind.is_blob() { x.fed } else { lots[me + 1].done }
+        if !x.shared { rise(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * 4), c.a, n, from) }
+    } else if (c.kind is .Fixed | .Struct) && !c.has_nulls {
+        if c.size != 0 || c.tag != CONST || (n > 0 && c.a != 1) { fail Damaged { at: c.from } }
+    } else if c.tag == RAW && c.big && !c.has_nulls && !lengths {
+        if c.size.to_u64() != n * w { fail Damaged { at: c.from } }
+        p.read_run(v, c, to, mut kit)?
+    } else {
+        let (arena, at) = p.packed_run(v, c, mut kit)?
+        if c.has_nulls {
+            // Unpacked with the nulls straight after the values, so not in place.
+            let both: Vec<u8> = Vec.zeroed_u8(n * w + n)
+            decode_into(stored, c.tag, c.a, c.b, true, kit.raw.all[arena].mem[at..at + c.size.to_u64()], n, mut kit.shop, mut both.slice_mut(0, n * w + n)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+            if !(c.kind is .Fixed | .Struct) { let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * w), both[0..n * w]) }
+            let _ = std.slice.copy_bytes(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + x.valid + x.done, v.to.at + x.valid + x.done + n), both[n * w..n * w + n])
+        } else {
+            decode_into(stored, c.tag, c.a, c.b, false, kit.raw.all[arena].mem[at..at + c.size.to_u64()], n, mut kit.shop, mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * w)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+        }
+        if lengths {
+            let from: u64 = if c.kind.is_blob() { x.fed } else { lots[me + 1].done }
+            if !add_up(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + n * 4), n, from, from + c.kids[0].count.to_u64()) { fail Damaged { at: c.from } }
+        }
+    }
+    if x.nulls && !c.has_nulls { std.slice.fill(mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + x.valid + x.done, v.to.at + x.valid + x.done + n), 1) }
+    if c.kind is .Union {
+        let used: Vec<u32> = []
+        let at: u64 = me + 1
+        for _ in c.kids { used.push(lots[at].done.to_u32()); at = lots[at].end }
+        let had: Vec<u32> = used.clone()
+        let which: Vec<u8> = kit.out.all[v.to.arena].mem[v.to.at + to..v.to.at + to + n].to_vec()
+        let e: u64 = v.to.at + x.ends + x.done * 4
+        if !place_kids(which, n, mut used, mut kit.out.all[v.to.arena].mem.slice_mut(e, e + n * 4)) { fail Damaged { at: c.from } }
+        for k in 0..used.len() { if used[k] - had[k] != c.kids[k].count { fail Damaged { at: c.from } } }
+    }
+    if c.kind.is_blob() {
+        // Its bytes go in the same lot.
+        let b: view ColumnInfo = c.kids[0]
+        let m: u64 = b.count.to_u64()
+        lots[me].fed += m
+        let to: u64 = x.data + x.fed
+        if b.tag == RAW && b.big { if b.size.to_u64() != m { fail Damaged { at: b.from } }; p.read_run(v, b, to, mut kit)?; return }
+        let (arena, at) = p.packed_run(v, b, mut kit)?
+        decode_into(.U8, b.tag, b.a, b.b, false, kit.raw.all[arena].mem[at..at + b.size.to_u64()], m, mut kit.shop, mut kit.out.all[v.to.arena].mem.slice_mut(v.to.at + to, v.to.at + to + m)) catch { Damaged { .. } => { fail Damaged { at: b.from } } }
+        return
+    }
+    for k in c.kids { p.move_in(v, k, mut lots, mut i, mut kit)? }
+}
+
+/// One file's channels, each in as few blocks as they fit in.
+struct Merged { blocks: Vec<Block>, ranges: Vec<u8> }
+
+fn Part.merge(p: Part, mut kit: Kit) -> Merged needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let h: Heads = p.heads(mut kit)?
+    let all: Vec<Chain> = []
+    let home: Vec<u64> = Vec.filled(p.o.blocks.len(), 0u64)
+    let spare: u64 = 0
+    for ch in 0..p.by_channel.len() {
+        let s: view Schema = p.o.schemas[ch]
+        // Without IDs, rows that share a moment go by where they were written, on any channel of the
+        // path. A clear can reach down to other paths too.
+        let apart: bool = false
+        if !s.ids { for o in p.o.schemas { apart = apart || (o.channel != s.channel && o.recording == s.recording && (o.path == s.path || o.find(CLEAR).is_some() || s.find(CLEAR).is_some())) } }
+        let fresh: bool = true
+        for b in p.by_channel[ch] {
+            let bytes: u64 = 0
+            for c in h.cols[b] { bytes += c.room(); spare = std.num.max(spare, c.largest()) }
+            // Blocks that never say when they are on some clock stay on their own.
+            let vague: bool = false
+            for c in 0..s.clocks.to_u64() { if c > 0 && !h.cols[b][c].has_range { vague = true } }
+            if fresh || apart || vague || all[all.len() - 1].bytes + bytes > MOST { all.push(Chain.new()); fresh = vague }
+            let to: u64 = all.len() - 1
+            if all[to].blocks.len() == 0 { for c in h.cols[b] { all[to].tops.push(all[to].lots.len()); let i: u64 = all[to].lots.len(); c.count_in(true, mut all[to].lots, mut i) } }
+            else { let i: u64 = 0; for c in h.cols[b] { c.count_in(false, mut all[to].lots, mut i) } }
+            all[to].blocks.push(b)
+            all[to].rows += p.o.blocks[b].rows.to_u64()
+            all[to].bytes += bytes
+            home[b] = to
+        }
+    }
+    let room: u64 = 0
+    for i in 0..all.len() { all[i].place(mut room) }
+    let to: Berth = kit.out.snug(room)
+    let v: Mover = Mover { base: (0, 0), heads: h.from.arena, to, spare: kit.raw.snug(spare + STEP + PAGE) }
+    // In the order they're in the file, so a slow disk is read front to back. Sealed, that's one channel
+    // after another.
+    let order: Vec<u64> = []
+    if p.front.on() { for ch in p.by_channel { for b in ch { order.push(b) } } } else { for b in 0..p.o.blocks.len() { order.push(b) } }
+    for b in order {
+        v.base = h.bases[b]
+        let i: u64 = 0
+        for c in h.cols[b] { p.move_in(v, c, mut all[home[b]].lots, mut i, mut kit)? }
+    }
+    kit.raw.give(v.spare)
+    kit.raw.give(h.from)
+    let out: Merged = Merged { blocks: [], ranges: [] }
+    all.sort_by { a, b => a.blocks[0].cmp(b.blocks[0]) }
+    for x in all { p.one_block(x, h, to, mut kit, mut out)? }
+    out
+}
+
+/// The biggest packed run in a column.
+fn ColumnInfo.largest(c: ColumnInfo) -> u64 {
+    let m: u64 = if c.big && (c.tag != RAW || c.has_nulls || c.kind is .List | .Text | .Bytes) { c.size.to_u64() } else { 0 }
+    for k in c.kids { m = std.num.max(m, k.largest()) }
+    m
+}
+
+/// Makes a batch look like one block that's been read, so everything else can use it.
+fn Part.one_block(p: Part, x: Chain, h: Heads, to: Berth, mut kit: Kit, mut out: Merged) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let first: Block = p.o.blocks[x.blocks[0]]
+    let k: Block = Block { rows: x.rows.to_u32(), dir: 0, body: 0, small: 0, ranges: out.ranges.len(), ..first }
+    for b in x.blocks { k.first_time = std.num.min(k.first_time, p.o.blocks[b].first_time); k.last_time = std.num.max(k.last_time, p.o.blocks[b].last_time) }
+    let l: Loaded = Loaded { made: Berth.none(), raws: [], used: 0, bits: Vec.with_capacity<Bit>(x.lots.len()), tops: x.tops.clone() }
+    let none: Spot = Spot { from: 0, arena: 0, at: 0, len: 0 }
+    for i in 0..x.lots.len() {
+        let y: Lot = x.lots[i]
+        let b: Bit = Bit { kind: y.kind, size: y.size, count: y.count, end: y.end, data: none, ends: none, valid: none, repr: REPR_PLAIN, off: 0, repr_a: 0, repr_b: 0 }
+        let w: u64 = y.kind.width()
+        if w > 0 || y.kind.is_blob() || y.kind is .Union { b.data = Spot { from: 2, arena: to.arena.to_u32(), at: to.at + y.data, len: if w > 0 { y.count * w } else if y.kind is .Union { y.count } else { y.wide } } }
+        if y.kind is .List | .Text | .Bytes | .Union { b.ends = Spot { from: 2, arena: to.arena.to_u32(), at: to.at + y.ends, len: y.count * 4 } }
+        if y.nulls { b.valid = Spot { from: 2, arena: to.arena.to_u32(), at: to.at + y.valid, len: y.count } }
+        l.bits.push(b)
+        if y.kind is .Text && !kit.whole_text(b) { fail Damaged { at: k.at } }
+    }
+    let cols: Vec<ColumnInfo> = Vec.with_capacity<ColumnInfo>(x.tops.len())
+    for i in 0..x.tops.len() {
+        let a: view ColumnInfo = h.cols[x.blocks[0]][i]
+        let c: ColumnInfo = ColumnInfo { kind: a.kind, count: k.rows, each: a.each, tag: RAW, has_range: true, has_nulls: x.lots[x.tops[i]].nulls, all_null: true, sorted: true, a: 0, b: 0, from: 0, size: 0, sums: 0, big: false, lo: a.lo, hi: a.hi, kids: [] }
+        let clock: bool = i < p.o.schemas[k.channel.to_u64()].clocks.to_u64()
+        let times: [u8] = if clock { kit.at(l.bits[x.tops[i]].data) } else { kit.at(none) }
+        // Kept in `a`, which has no other use here.
+        if clock { c.a = kit.ties(p.o.schemas[k.channel.to_u64()], l, times) }
+        let row: u64 = 0
+        for b in x.blocks {
+            let o: view ColumnInfo = h.cols[b][i]
+            c.all_null = c.all_null && o.all_null
+            c.has_range = c.has_range && o.has_range
+            if !clock { continue }
+            c.sorted = c.sorted && o.sorted && (row == 0 || u64_at(times, row - 1).to_i64() <= u64_at(times, row).to_i64())
+            c.lo = std.num.min(c.lo.to_i64(), o.lo.to_i64()).to_u64()
+            c.hi = std.num.max(c.hi.to_i64(), o.hi.to_i64()).to_u64()
+            row += p.o.blocks[b].rows.to_u64()
+        }
+        push_range(mut out.ranges, if clock { .I64 } else { a.plots() }, (if clock && c.has_range { HAS_RANGE } else { 0 }) | (if c.all_null { ALL_NULL } else { 0 }), (c.lo, c.hi), i == 0 && !k.still)
+        cols.push(move c)
+    }
+    kit.kept.push(Page { k, opened: p.fd.opened, owner: kit.identity, file: Berth.none(), base: 0, cols: move cols, short: true, full: true, ready: .Some(move l), home: 0 })
+    out.blocks.push(k)
+}
+
+/// The first row from `r` on with the same time as the one before it. Four at a time: this goes past every row there is.
+fn repeat_from(times: [u8], first: u64) -> u64 {
+    let r: u64 = first
+    while r * 8 + 32 <= times.len {
+        let m: u32 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(times, r * 8 - 8) == std.simd.u8x32.load_slice(times, r * 8))
+        m &= m >> 1; m &= m >> 2; m &= m >> 4; m &= 0x0101_0101
+        if m != 0 { return r + std.u32.trailing_zeros(m).to_u64() / 8 }
+        r += 4
+    }
+    while r * 8 < times.len { if u64_at(times, r) == u64_at(times, r - 1) { return r }; r += 1 }
+    r
+}
+
+/// How far back from the last row of a moment the one with the highest ID can be. Nearly always 0:
+/// rows get their IDs in the order they're logged.
+fn Kit.ties(kit: Kit, s: Schema, l: Loaded, times: [u8]) -> u64 {
+    if !s.ids { return 0 }
+    let c: u64 = s.clocks.to_u64()
+    let (hi, lo) = (kit.data(l, c), kit.data(l, c + 1))
+    let (n, most) = (times.len / 8, 0u64)
+    let r: u64 = repeat_from(times, 1)
+    while r < n {
+        let from: u64 = r
+        let odd: bool = false
+        while r < n && u64_at(times, r) == u64_at(times, r - 1) {
+            let (a, b) = (u64_at(hi, r), u64_at(hi, r - 1))
+            odd = odd || a < b || a == b && u64_at(lo, r) <= u64_at(lo, r - 1)
+            r += 1
+        }
+        if odd { most = std.num.max(most, r - from) }
+        r = repeat_from(times, r)
+    }
+    most
+}
+
+/// Reads everything in some files of one recording, and closes them.
+pub fn Memory.load(move files: Vec<Part>) -> Memory needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let m: Memory = Memory.load_with(move files, Kit.new())?
+    // What was only needed on the way here goes back to the system.
+    m.kit.raw = Space { all: [] }
+    m.kit.shelf = Shelf.new()
+    m
+}
+
+/// The same, in memory another recording is done with.
+pub fn Memory.load_with(move files: Vec<Part>, move kit: Kit) -> Memory needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let got: Vec<Merged> = try { merge_all(files, mut kit)? } catch {
+        std.os.Errno { code } => { close_all(move files); fail std.os.Errno { code } },
+        Damaged { at } => { close_all(move files); fail Damaged { at } },
+    }
+    let m: Memory = Memory { parts: [], kit: move kit, roads: [], tracks: [], slots: Vec.filled(256, 0u32), lists: [], scenes: [] }
+    let i: u64 = 0
+    for p in move files {
+        let Part { fd, o, .. } = move p
+        // Its blocks in `kit` still go by this.
+        let here: Source = Source { opened: fd.opened, ..Source.none() }
+        Source.close(move fd)
+        o.blocks = std.mem.take(mut got[i].blocks)
+        o.ranges = std.mem.take(mut got[i].ranges)
+        for s in 0..o.schemas.len() { m.roads.push(Road { hash: stir(1, o.schemas[s].path), part: i, schema: s }) }
+        m.parts.push(Part.with(move here, [], move o))
+        i += 1
+    }
+    m.roads.sort_by { a, b => if a.hash != b.hash { a.hash.cmp(b.hash) } else if a.part != b.part { a.part.cmp(b.part) } else { a.schema.cmp(b.schema) } }
+    try { m.meet_all()? } catch {
+        std.os.Errno { code } => { let _ = Memory.close(move m); fail std.os.Errno { code } },
+        Damaged { at } => { let _ = Memory.close(move m); fail Damaged { at } },
+    }
+    m
+}
+
+/// Looks up every video now, so the first jump in one isn't slower than the rest.
+fn Memory.meet_all(mut m: Memory) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let all: Vec<(Name, str)> = []
+    for p in m.parts { for s in p.o.schemas { if s.find(FRAME).is_some() {
+        let r: view Recording = p.o.recordings[s.recording.to_u64()]
+        for c in 0..s.clocks.to_u64() { all.push((Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: FRAME, is_layout: r.is_layout }, s.fields[c].name.clone())) }
+    } } }
+    for x in all { let v: u64 = m.find(x.0, x.1, false)?; if m.tracks[v].scene == 0 { m.meet(v)? } }
+}
+
+fn merge_all(files: Vec<Part>, mut kit: Kit) -> Vec<Merged> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<Merged> = []
+    for p in files { kit.first.push(kit.kept.len()); out.push(p.merge(mut kit)?) }
+    out
+}
+
+/// Lets go of it all but the memory itself, which the next recording can use.
+pub fn Memory.close(move m: Memory) -> Kit needs { std.os.Libc, Mem } {
+    let Memory { parts, kit, .. } = move m
+    close_all(move parts)
+    for i in 0..kit.out.all.len() { kit.out.all[i].live = 0; kit.out.all[i].used = 0 }
+    kit.kept.clear()
+    kit.first.clear()
+    kit.shelf = Shelf.new()
+    kit
+}
+
+/// Memory set aside for it, used or not, with what's been worked out for the questions so far.
+pub fn Memory.held(m: Memory) -> u64 { m.kit.held() + m.noted() }
+
+/// Only the last part of that: a few hundred bytes for each field asked about, and 16 for each moment
+/// of a clock that needed a list.
+pub fn Memory.noted(m: Memory) -> u64 {
+    let t: u64 = m.slots.len() * 4
+    for s in m.tracks { t += std.mem.size_of<Seek>() + s.name.app.len() + s.name.recording.len() + s.name.path.len() + s.name.field.len() + s.clock.len() + s.from.len() * std.mem.size_of<Root>() }
+    for l in m.lists { t += l.all.len() * std.mem.size_of<Moment>() }
+    t
+}
+
+/// If the row that counts can be further than this from the last one of its moment, the clock gets a list.
+priv const FEW: u64 = 4
+
+/// How to answer "what was this field at time t".
+@derive(Copy, Eq)
+enum How {
+    /// It never had a value, or it's hidden for good.
+    Never
+    /// One value for the whole recording.
+    Fixed
+    /// Times in order, all in one run, and a value on every row.
+    Plain
+    /// Anything else: every moment it changed has been worked out beforehand, in order.
+    Listed
+}
+
+/// A field on a clock, found once and kept.
+struct Seek { hash: u64, name: Name, clock: str, rule: u8, how: How, row: u64, arena: u64, times: u64, n: u64, lo: i64, hi: i64, per: f64, ids: Option<(u64, u64)>, list: u64, scene: u64, from: Vec<Root> }
+
+/// The row that shows from `t` on: row `row` of loaded block `load`, or nothing if that's `EMPTY`.
+@derive(Copy)
+struct Moment { t: i64, load: u32, row: u32 }
+
+/// Fields whose rows are the same share one of these. `key` is the block and the clock, if it's shared.
+struct List { key: (u64, u64), all: Vec<Moment> }
+
+/// Which rows count, and what hides them: any, unless a clear on the same path came later; or on any
+/// path above too, if it reaches down; any at all; or only those that say yes.
+priv const OWN: u8 = 0
+priv const ABOVE: u8 = 1
+priv const BARE: u8 = 2
+priv const YES: u8 = 3
+
+/// How far `t` is past `lo`, however far apart they are.
+@inline @overflow(wrap) fn past(t: i64, lo: i64) -> f64 { (t.to_u64() - lo.to_u64()).to_f64() }
+
+@inline @overflow(wrap) fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ std.u64.mul_hi(a, b) }
+
+/// Sixteen bytes at a time. For telling names apart, not for keeping anyone out.
+@overflow(wrap)
+fn stir(h: u64, s: str) -> u64 {
+    let b: [u8] = std.bytes.of_str(s)
+    let n: u64 = b.len
+    let x: u64 = h ^ n
+    let i: u64 = 0
+    while i + 16 < n { x = mix(std.bytes.load_u64_le(b, i) ^ 0x9E37_79B1_85EB_CA87, std.bytes.load_u64_le(b, i + 8) ^ x); i += 16 }
+    // The last sixteen, some of them again, or all there is.
+    if n >= 16 { return mix(std.bytes.load_u64_le(b, n - 16) ^ 0xC2B2_AE3D_27D4_EB4F, std.bytes.load_u64_le(b, n - 8) ^ x) }
+    if n >= 8 { return mix(std.bytes.load_u64_le(b, 0) ^ 0xC2B2_AE3D_27D4_EB4F, std.bytes.load_u64_le(b, n - 8) ^ x) }
+    let v: u64 = 0
+    while i < n { v = (v << 8) | b[i].to_u64(); i += 1 }
+    mix(v ^ 0xC2B2_AE3D_27D4_EB4F, x ^ 0x9E37_79B1_85EB_CA87)
+}
+
+/// Finds a field, for asking about it many times. Quick if it's been asked for before.
+pub fn Memory.find(mut m: Memory, n: Name, clock: str, from_above: bool) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } { m.seek(n, n.field, clock, if from_above { ABOVE } else { OWN })? }
+
+fn Memory.seek(mut m: Memory, n: Name, field: str, clock: str, rule: u8) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    // The clock and the recording are nearly always the same ones, so they only get compared.
+    let h: u64 = stir(stir(rule.to_u64(), n.path), field)
+    let mask: u64 = m.slots.len() - 1
+    let i: u64 = h & mask
+    while m.slots[i] > 0 {
+        let k: u64 = m.slots[i].to_u64() - 1
+        let s: view Seek = m.tracks[k]
+        if s.hash == h && s.rule == rule && s.name.path == n.path && s.name.field == field && s.clock == clock && s.name.recording == n.recording && s.name.app == n.app && s.name.is_layout == n.is_layout { return k }
+        i = (i + 1) & mask
+    }
+    let s: Seek = m.learn(n.at(field), clock, rule)?
+    s.hash = h
+    m.tracks.push(move s)
+    m.slots[i] = m.tracks.len().to_u32()
+    if m.tracks.len() * 2 > m.slots.len() {
+        let more: Vec<u32> = Vec.filled(m.slots.len() * 2, 0u32)
+        for k in 0..m.tracks.len() { let j: u64 = m.tracks[k].hash & (more.len() - 1); while more[j] > 0 { j = (j + 1) & (more.len() - 1) }; more[j] = k.to_u32() + 1 }
+        m.slots = move more
+    }
+    m.tracks.len() - 1
+}
+
+/// The same as `places`, without going through every channel.
+fn Memory.places(m: Memory, n: Name, clock: str) -> Vec<Place> {
+    let h: u64 = stir(1, n.path)
+    let (lo, hi) = (0u64, m.roads.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if m.roads[mid].hash < h { lo = mid + 1 } else { hi = mid } }
+    let out: Vec<Place> = []
+    while lo < m.roads.len() && m.roads[lo].hash == h { places_on(m.parts, m.roads[lo].part, m.roads[lo].schema, n, clock, mut out); lo += 1 }
+    out
+}
+
+/// Where a column is in memory: the number of its block in `kit.kept`, and where it starts there.
+@derive(Copy)
+struct Root { page: u64, bit: u64 }
+
+fn Memory.root_of(m: Memory, x: Place, column: u64) -> Root { let k: u64 = m.kit.first[x.part] + x.block; if m.kit.kept[k].ready is .Some(l) { Root { page: k, bit: l.tops[column] } } else { Root { page: k, bit: 0 } } }
+
+fn Memory.learn(mut m: Memory, move n: Name, clock: str, rule: u8) -> Seek needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let all: Vec<Place> = m.places(n, clock)
+    let s: Seek = Seek { hash: 0, name: move n, clock: clock.clone(), rule, how: .Never, row: 0, arena: 0, times: 0, n: 0, lo: 0, hi: 0, per: 0.0, ids: .None, list: 0, scene: 0, from: [] }
+    if all.len() == 0 { return s }
+    let clears: bool = false
+    for p in m.parts { clears = clears || p.clears }
+    clears = clears && rule < BARE && s.name.field != CLEAR
+    if rule != YES { for x in all { if x.still {
+        // Nothing with a clock can show or hide this.
+        let got: Option<Hit> = if clears { last_seen(m.parts, mut m.kit, s.name, clock, 0, rule == ABOVE)? } else { last_of(m.parts, mut m.kit, all, 0, .Any)? }
+        if got is .Some(h) { s.how = .Fixed; s.row = h.rank.row; s.from.push(m.root_of(h.from, h.from.column)) }
+        return s
+    } } }
+    let gone: Vec<Place> = []
+    let reach: Vec<Place> = []
+    if clears {
+        let above: Name = s.name.at(CLEAR)
+        gone = m.places(above, clock)
+        for x in gone { if x.still { return s } }
+        while rule == ABOVE { let .Some(up) = parent(above.path) else { break }; above.path = up; for x in m.places(above, clock) { if !x.still { reach.push(x) } } }
+    }
+    let k: u64 = m.kit.first[all[0].part] + all[0].block
+    let alone: bool = all.len() == 1 && gone.len() == 0 && reach.len() == 0 && rule != YES
+    let nulls: bool = true
+    if alone {
+        let g: view Page = m.kit.kept[k]
+        if g.ready is .Some(l) {
+            nulls = g.cols[all[0].column].has_nulls
+            let t: Spot = l.bits[l.tops[all[0].clock]].data
+            let c: view Schema = m.parts[all[0].part].o.schemas[g.k.channel.to_u64()]
+            // With thousands of rows at one moment in any order, finding the highest ID takes a while.
+            if g.cols[all[0].clock].sorted && !nulls && g.cols[all[0].clock].a <= FEW {
+                s.how = .Plain; s.arena = t.arena.to_u64(); s.times = t.at; s.n = t.len / 8; s.lo = all[0].lo; s.hi = all[0].hi
+                if s.n > 1 && s.hi > s.lo { s.per = (s.n - 1).to_f64() / past(s.hi, s.lo) }
+                if g.cols[all[0].clock].a > 0 { s.ids = .Some((l.bits[l.tops[c.clocks.to_u64()]].data.at, l.bits[l.tops[c.clocks.to_u64() + 1]].data.at)) }
+            }
+        }
+        s.from.push(m.root_of(all[0], all[0].column))
+        if s.how == .Plain { return s }
+    } else { for x in all { s.from.push(m.root_of(x, x.column)) } }
+    s.how = .Listed
+    let key: (u64, u64) = if alone && !nulls { (k, all[0].clock) } else { (std.u64.MAX, 0) }
+    for i in 0..m.lists.len() { if key.0 != std.u64.MAX && m.lists[i].key == key { s.list = i; return s } }
+    s.list = m.lists.len()
+    let l: List = List { key, all: m.moments(all, gone, reach, rule == YES)? }
+    m.lists.push(move l)
+    s
+}
+
+/// A row for `moments` to put in order.
+@derive(Copy)
+struct Said { rank: Rank, load: u32 }
+
+/// Who has the last word at each moment.
+fn Memory.moments(mut m: Memory, all: Vec<Place>, gone: Vec<Place>, reach: Vec<Place>, only_yes: bool) -> Vec<Moment> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let said: Vec<Said> = []
+    for which in 0..3 {
+        let from: view Vec<Place> = if which == 0 { all } else if which == 1 { gone } else { reach }
+        for i in 0..from.len() {
+            let x: Place = from[i]
+            if x.still { continue }
+            let s: view Schema = m.parts[x.part].o.schemas[m.parts[x.part].o.blocks[x.block].channel.to_u64()]
+            let c: u64 = s.clocks.to_u64()
+            let g: Page = m.kit.open(m.parts, x.part, x.block)?
+            let want: Vec<u64> = [x.column, x.clock]
+            if s.ids { want.push(c); want.push(c + 1) }
+            let l: Loaded = m.parts[x.part].pull(mut g, want, [], true, mut m.kit)?
+            let rows: u64 = g.k.rows.to_u64()
+            let yes: Vec<u8> = []
+            if which == 2 || only_yes { let v: Column = l.rows_of(m.kit, l.tops[0], 0, rows); for r in 0..rows { yes.push(if says_yes(v, r) { 1 } else { 0 }) } }
+            else if m.kit.gaps(g, x.column) { yes = m.kit.at(l.bits[l.tops[0]].valid).to_vec() }
+            let times: [u8] = m.kit.data(l, 1)
+            for r in 0..rows {
+                if yes.len() > 0 && yes[r] == 0 { continue }
+                let k: Rank = Rank { t: u64_at(times, r).to_i64(), hi: if s.ids { u64_at(m.kit.data(l, 2), r) } else { 0 }, lo: if s.ids { u64_at(m.kit.data(l, 3), r) } else { 0 }, place: (x.part << 32) + x.block, row: r }
+                said.push(Said { rank: k, load: if which == 0 { i.to_u32() } else { EMPTY } })
+            }
+            m.kit.close(move g, move l)
+        }
+    }
+    let sorted: bool = true
+    for i in 1u64..std.num.max(1u64, said.len()) { if !said[i].rank.after(said[i - 1].rank) { sorted = false; break } }
+    // On a tie, a clear wins.
+    if !sorted { said.sort_by { a, b => if a.rank.after(b.rank) { .Greater } else if b.rank.after(a.rank) { .Less } else { (a.load == EMPTY).cmp(b.load == EMPTY) } } }
+    let out: Vec<Moment> = []
+    for x in said {
+        let k: Moment = Moment { t: x.rank.t, load: x.load, row: x.rank.row.to_u32() }
+        if out.len() > 0 && out[out.len() - 1].t == k.t { out[out.len() - 1] = k } else { out.push(k) }
+    }
+    out
+}
+
+/// A value where it is: row `row` of one of the blocks its field is in.
+@derive(Copy)
+pub struct Seen { pub time: i64, pub still: bool, seek: u64, load: u64, row: u64 }
+
+/// The value of a field `find` found, at time `t`: the last one given at or before it, unless it was
+/// cleared since. Nothing is copied.
+pub fn Memory.at(m: Memory, field: u64, t: i64) -> Option<Seen> {
+    let s: view Seek = m.tracks[field]
+    match s.how {
+        .Plain => {
+            if t < s.lo { return .None }
+            let b: [u8] = m.kit.out.all[s.arena].mem[s.times..s.times + s.n * 8]
+            let r: u64 = if t >= s.hi { s.n - 1 } else { up_to(b, t, (past(t, s.lo) * s.per).to_u64()) - 1 }
+            let time: i64 = u64_at(b, r).to_i64()
+            if s.ids is .Some(ids) { if r > 0 && u64_at(b, r - 1).to_i64() == time { r = m.newest(s.arena, ids, b, r) } }
+            .Some(Seen { time, still: false, seek: field, load: 0, row: r })
+        },
+        .Listed => {
+            let l: view Vec<Moment> = m.lists[s.list].all
+            let (lo, hi) = (0u64, l.len())
+            while lo < hi { let mid: u64 = (lo + hi) / 2; if l[mid].t <= t { lo = mid + 1 } else { hi = mid } }
+            if lo == 0 { return .None }
+            let x: Moment = l[lo - 1]
+            if x.load == EMPTY { .None } else { .Some(Seen { time: x.t, still: false, seek: field, load: x.load.to_u64(), row: x.row.to_u64() }) }
+        },
+        .Fixed => .Some(Seen { time: 0, still: true, seek: field, load: 0, row: s.row }),
+        .Never => .None,
+    }
+}
+
+/// How many of these sorted times are at or before `t`. Looks around `guess` first: most things are
+/// logged at a steady rate, so it's nearly always right there.
+fn up_to(b: [u8], t: i64, guess: u64) -> u64 {
+    let n: u64 = b.len / 8
+    let g: u64 = std.num.min(guess, n - 1)
+    let (lo, hi) = (0u64, n)
+    let step: u64 = 1
+    if u64_at(b, g).to_i64() <= t {
+        lo = g + 1
+        while lo + step <= n { if u64_at(b, lo + step - 1).to_i64() <= t { lo += step; step *= 2 } else { hi = lo + step - 1; break } }
+    } else {
+        hi = g
+        while hi >= step { if u64_at(b, hi - step).to_i64() > t { hi -= step; step *= 2 } else { lo = hi - step + 1; break } }
+    }
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if u64_at(b, mid).to_i64() <= t { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Of the rows with the same time as row `r`, the last of them, the one with the highest ID.
+fn Memory.newest(m: Memory, arena: u64, ids: (u64, u64), times: [u8], r: u64) -> u64 {
+    let b: [u8] = m.kit.out.all[arena].mem.view_of()
+    let best: u64 = r
+    let i: u64 = r
+    while i > 0 && u64_at(times, i - 1) == u64_at(times, r) {
+        i -= 1
+        let (x, y) = (std.bytes.load_u64_le(b, ids.0 + i * 8), std.bytes.load_u64_le(b, ids.0 + best * 8))
+        if x > y || (x == y && std.bytes.load_u64_le(b, ids.1 + i * 8) > std.bytes.load_u64_le(b, ids.1 + best * 8)) { best = i }
+    }
+    best
+}
+
+/// The values in rows `a..b` of a column, through however many lists and vectors they're wrapped in,
+/// and what kind they are. For a struct, those of its first field. Nothing for a union.
+fn Kit.values(k: view Kit, h: Root, a: u64, b: u64) -> ([u8], Kind) from { k } {
+    let .Some(l) = k.kept[h.page].ready else { return (k.none[0..0], .U8) }
+    let i: u64 = h.bit
+    let (from, to) = (a, b)
+    loop {
+        let x: Bit = l.bits[i]
+        let w: u64 = x.kind.width()
+        if w > 0 { return (k.at(x.data)[from * w..to * w], x.kind) }
+        if x.kind is .Union { return (k.none[0..0], .U8) }
+        if x.ends.from > 0 {
+            let e: [u8] = k.at(x.ends)
+            let had: u64 = to
+            to = if to == 0 { 0 } else { u32_at(e, to - 1).to_u64() }
+            from = if from == had { to } else if from == 0 { 0 } else { u32_at(e, from - 1).to_u64() }
+            if x.kind.is_blob() { return (k.at(x.data)[from..to], .U8) }
+        }
+        if x.kind is .Fixed { from *= x.size.to_u64(); to *= x.size.to_u64() }
+        i += 1
+    }
+}
+
+/// The value's own bytes, in place.
+pub fn Memory.bytes(m: view Memory, s: Seen) -> [u8] from { m } { m.kit.values(m.tracks[s.seek].from[s.load], s.row, s.row + 1).0 }
+
+fn Kit.copy_of(k: Kit, h: Root, a: u64, b: u64) -> Column { if k.kept[h.page].ready is .Some(l) { l.rows_of(k, h.bit, a, b) } else { Column.new(.U8) } }
+
+/// A copy of it, in the form the rest of the code uses.
+pub fn Memory.value(m: Memory, s: Seen) -> Column { m.kit.copy_of(m.tracks[s.seek].from[s.load], s.row, s.row + 1) }
+
+/// The first number in it, or 0.
+fn Memory.number(m: Memory, s: Seen) -> u64 { let (b, k) = m.kit.values(m.tracks[s.seek].from[s.load], s.row, s.row + 1); if b.len == 0 { 0 } else { bits_at(b, 0, k.width()) } }
+
+/// What else is known about a video: where its codec and its keyframe marks are.
+@derive(Copy)
+struct Scene { codec: u64, marks: u64 }
+
+/// The frames a player needs for one moment: rows `from..to` of a video, which `find` found by its frames.
+@derive(Copy)
+pub struct Shot { pub codec: u64, pub from: u64, pub to: u64, seek: u64 }
+
+/// The frames from the last keyframe up to time `t`, without copying one. Nothing in the rare cases
+/// that need `clip`: rows out of order or at the same moment.
+pub fn Memory.shot(mut m: Memory, video: u64, t: i64) -> Option<Shot> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if m.tracks[video].scene == 0 { m.meet(video)? }
+    let s: view Seek = m.tracks[video]
+    if s.how != .Plain { return .None }
+    let .Some(last) = m.at(video, t) else { return .None }
+    let scene: Scene = m.scenes[s.scene - 1]
+    let codec: u64 = if m.at(scene.codec, t) is .Some(c) { m.number(c) } else { 0 }
+    let b: [u8] = m.kit.out.all[s.arena].mem[s.times..s.times + s.n * 8]
+    let start: Option<u64> = .None
+    if m.at(scene.marks, last.time) is .Some(k) { if k.time >= s.lo {
+        let r: u64 = up_to(b, k.time, (past(k.time, s.lo) * s.per).to_u64())
+        if r > 0 && u64_at(b, r - 1).to_i64() == k.time && (!knows(codec) || is_keyframe(codec, m.kit.values(s.from[0], r - 1, r).0)) { start = .Some(r - 1) }
+    } }
+    // With no mark, or a wrong one, go back a frame at a time.
+    if start.is_none() && knows(codec) { let r: u64 = last.row + 1; while r > 0 { r -= 1; if is_keyframe(codec, m.kit.values(s.from[0], r, r + 1).0) { start = .Some(r); break } } }
+    let .Some(from) = start else { return .None }
+    // With no two rows at one moment, order is settled without IDs.
+    let to: u64 = last.row + 1
+    let same: u64 = if from > 0 && u64_at(b, from - 1) == u64_at(b, from) || to < s.n && u64_at(b, to) == u64_at(b, to - 1) { 1 } else { 0 }
+    for i in from + 1..to { same += if u64_at(b, i) == u64_at(b, i - 1) { 1 } else { 0 } }
+    if same > 0 { return .None }
+    .Some(Shot { codec, from, to, seek: video })
+}
+
+fn Memory.meet(mut m: Memory, video: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let n: Name = m.tracks[video].name.at(FRAME)
+    let clock: str = m.tracks[video].clock.clone()
+    let x: Scene = Scene { codec: m.seek(n, CODEC, clock, BARE)?, marks: m.seek(n, KEYFRAME, clock, YES)? }
+    m.scenes.push(move x)
+    m.tracks[video].scene = m.scenes.len()
+}
+
+/// Frame `i` of a shot.
+pub fn Memory.frame(m: view Memory, s: Shot, i: u64) -> [u8] from { m } { m.kit.values(m.tracks[s.seek].from[0], s.from + i, s.from + i + 1).0 }
+
+/// The same as a clip: a copy, with the times.
+pub fn Memory.copied(m: Memory, s: Shot) -> Clip {
+    let k: view Seek = m.tracks[s.seek]
+    let times: Column = Column.of(.I64, m.kit.out.all[k.arena].mem[k.times + s.from * 8..k.times + s.to * 8].to_vec())
+    Clip { codec: s.codec, rows: Rows { n: s.to - s.from, cols: [move times, m.kit.copy_of(k.from[0], s.from, s.to)], still: false } }
+}
+
+/// What `shot` leaves out, the careful way.
+pub fn Memory.clip(mut m: Memory, video: u64, t: i64) -> Option<Clip> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if m.tracks[video].scene == 0 { m.meet(video)? }
+    let .Some(last) = m.at(video, t) else { return .None }
+    let x: u64 = m.tracks[video].scene - 1
+    let codec: u64 = if m.at(m.scenes[x].codec, t) is .Some(c) { m.number(c) } else { 0 }
+    if last.still { return .Some(Clip { codec, rows: Rows { n: 1, cols: [m.value(last)], still: true } }) }
+    if m.at(m.scenes[x].marks, last.time) is .Some(k) { if m.cut(video, codec, k.time, last.time)? is .Some(r) { return .Some(Clip { codec, rows: r.clone() }) } }
+    let all: Vec<Place> = m.places(m.tracks[video].name.at(FRAME), m.tracks[video].clock)
+    let .Some(from) = find_keyframe(m.parts, mut m.kit, all, codec, last.time)? else { return .None }
+    let .Some(rows) = m.cut(video, codec, from, last.time)? else { return .None }
+    .Some(Clip { codec, rows })
+}
+
+fn Memory.cut(mut m: Memory, video: u64, codec: u64, from: i64, end: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let clock: str = m.tracks[video].clock.clone()
+    let n: Name = m.tracks[video].name.at(FRAME)
+    first_keyframe(m.between(n, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from)
+}
+
+/// The same as `between`.
+pub fn Memory.between(mut m: Memory, n: Name, clock: str, from: i64, to: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } { between_in(m.parts, mut m.kit, n, clock, from, to)? }
+
+/// The same as `lay`. Hand the table back with `done` before asking for anything else.
+pub fn Memory.lay(mut m: Memory, a: Ask) -> Laid needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let d: Desks = Desks.new(m.parts, a, std.mem.replace(mut m.kit, Kit.new()))
+    let t: Laid = try { lay_on(m.parts, a, mut d)? } catch {
+        std.os.Errno { code } => { m.kit = std.mem.replace(mut d.kit, Kit.new()); fail std.os.Errno { code } },
+        Damaged { at } => { m.kit = std.mem.replace(mut d.kit, Kit.new()); fail Damaged { at } },
+    }
+    t.d = move d
+    t
+}
+
+pub fn Memory.done(mut m: Memory, move t: Laid) { let Laid { d, .. } = move t; let Desks { kit, .. } = move d; m.kit = move kit }

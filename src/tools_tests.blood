@@ -1,0 +1,773 @@
+namespace slab
+
+/// A row as the plainest possible reader would keep it: every clock and field by name, and its value as text.
+struct SaidRow { place: str, chan: u64, clocks: Vec<(str, i64)>, id: (u64, u64), vals: Vec<(str, str)>, early: bool }
+
+/// A value as text that says all there is to say about it.
+fn tell(c: Column, i: u64, mut out: str) {
+    if c.is_null(i) { out.push("~"); return }
+    match c.kind {
+        .Text | .Bytes => { let b: Vec<u8> = c.blob(i); out.push("<${b.len()}:${sum(b)}>") },
+        .List => { let (a, b) = c.span(i); out.push("["); for j in a..b { tell(c.kids[0], j, mut out); out.push(" ") }; out.push("]") },
+        .Fixed => { out.push("("); for j in 0..c.size.to_u64() { tell(c.kids[0], i * c.size.to_u64() + j, mut out); out.push(" ") }; out.push(")") },
+        .Struct => { out.push("{"); for k in c.kids { tell(k, i, mut out); out.push(" ") }; out.push("}") },
+        .Union => { let k: u64 = c.data[i].to_u64(); out.push("$k="); tell(c.kids[k], std.bytes.load_u32_le(c.ends, i * 4).to_u64(), mut out) },
+        _ => { out.push("${c.bits(i)}") },
+    }
+}
+
+/// Every row of some files, in order.
+fn lines_in(parts: Vec<Part>) -> Vec<SaidRow> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<SaidRow> = []
+    for p in parts { for k in p.o.blocks {
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        let r: view Recording = p.o.recordings[s.recording.to_u64()]
+        let cols: Vec<Column> = p.everything(k)?
+        for c in mut cols { c.materialize() }
+        let n: u64 = s.clocks.to_u64()
+        for i in 0..k.rows.to_u64() {
+            let l: SaidRow = SaidRow { place: "${r.app}|${r.name}|${r.is_layout}|${s.role}|${s.path}", chan: k.channel.to_u64(), clocks: [], id: (0, 0), vals: [], early: s.note(BEFORE).is_some() }
+            for c in 0..n { l.clocks.push((s.fields[c].name.clone(), cols[c].bits(i).to_i64())) }
+            if s.ids { l.id = (cols[n].bits(i), cols[n + 1].bits(i)) }
+            for c in s.first_value()..cols.len() { let x: str = ""; tell(cols[c], i, mut x); l.vals.push((s.fields[c].name.clone(), move x)) }
+            out.push(move l)
+        }
+    } }
+    out
+}
+
+fn SaidRow.text(l: SaidRow) -> str {
+    let out: str = "${l.place} ${l.id.0}.${l.id.1}"
+    for c in l.clocks { out.push(" @${c.0}=${c.1}") }
+    for v in l.vals { out.push(" ${v.0}=${v.1}") }
+    out
+}
+/// Whether it's a reading with the same fields as another on the same path, and has every clock that one has.
+fn SaidRow.is_twin_of(l: SaidRow, m: SaidRow) -> bool {
+    let (a, b): (Vec<str>, Vec<str>) = ([v.0.clone() for v in l.vals], [v.0.clone() for v in m.vals])
+    l.place == m.place && l.place.contains("|$READINGS|") && a == b && m.clocks.all({ c => l.at(c.0).is_some() })
+}
+fn SaidRow.at(l: SaidRow, clock: str) -> Option<i64> { for c in l.clocks { if c.0 == clock { return .Some(c.1) } }; .None }
+fn SaidRow.has(l: SaidRow, field: str) -> bool { for v in l.vals { if v.0 == field { return v.1 != "~" } }; false }
+
+/// Their texts in order, so two lots can be compared whatever order they came in.
+fn texts(some: Vec<SaidRow>) -> Vec<str> { let out: Vec<str> = [l.text() for l in some]; out.sort(); out }
+/// What each channel says, in the order it says it. The channels themselves can come in any order, and one that's
+/// described twice is still one.
+fn by_channel(some: Vec<SaidRow>) -> Vec<str> {
+    let said: Map<str, str> = Map.new()
+    for l in some {
+        let who: str = l.place.clone()
+        for c in l.clocks { who.push(" @${c.0}") }
+        for v in l.vals { who.push(" ${v.0}") }
+        said.insert(who.clone(), "${said.get(who) ?? ""}${l.text()}\n")
+    }
+    let out: Vec<str> = ["$k:$v" for (k, v) in said.entries()]
+    out.sort()
+    out
+}
+fn lines_at(path: str) -> Vec<SaidRow> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { let p: Vec<Part> = [Part.load(path)?]; defer close_all(move p); lines_in(p)? }
+
+/// The rows from before `spans` that should come along, going by nothing but every row there is.
+fn carried(all: Vec<SaidRow>, clock: str, spans: Vec<(i64, i64)>) -> Vec<SaidRow> { carried_without(all, clock, spans, Choice.new()) }
+
+/// The same if some clocks are left out. Without them, two channels can say the same things.
+fn carried_without(all: Vec<SaidRow>, clock: str, spans: Vec<(i64, i64)>, w: Choice) -> Vec<SaidRow> {
+    let kept: Vec<SaidRow> = [l.on_clocks(w) for l in all]
+    let want: Vec<bool> = Vec.filled(all.len(), false)
+    let chans: u64 = 0
+    for l in all { chans = std.num.max(chans, l.chan + 1) }
+    for x in spans { if x.0 != std.i64.MIN { for c in 0..chans {
+        let names: Vec<str> = []
+        for l in all { if l.chan == c { names = [v.0.clone() for v in l.vals]; break } }
+        // Another channel can say the same things on the same path. A row of that can come later, and then this one's was over.
+        let twins: Vec<bool> = [l.chan != c && kept.any({ m => m.chan == c && l.is_twin_of(m) }) for l in kept]
+        for name in names { for sure in [false, true] {
+            if sure && name != CLEAR { continue }
+            let best: Option<u64> = .None
+            for i in 0..all.len() {
+                let l: view SaidRow = all[i]
+                let .Some(t) = l.at(clock) else { continue }
+                if l.chan != c || !l.has(name) || t > x.0 { continue }
+                if sure { let yes: bool = false; for v in l.vals { if v.0 == CLEAR && v.1 == "1" { yes = true } }; if !yes { continue } }
+                if best is .Some(b) { let u: i64 = all[b].at(clock) ?? 0; if t < u || (t == u && (l.id.0 < all[b].id.0 || (l.id.0 == all[b].id.0 && l.id.1 < all[b].id.1))) { continue } }
+                best = .Some(i)
+            }
+            if best is .Some(b) {
+                let t: i64 = all[b].at(clock) ?? 0
+                let over: bool = false
+                for i in 0..all.len() {
+                    let l: view SaidRow = all[i]
+                    if !twins[i] || !l.has(name) || (sure && !l.vals.any({ v => v.0 == CLEAR && v.1 == "1" })) { continue }
+                    let .Some(u) = l.at(clock) else { continue }
+                    if u <= x.0 && (u > t || (u == t && (if l.id != all[b].id { l.id.0 > all[b].id.0 || (l.id.0 == all[b].id.0 && l.id.1 > all[b].id.1) } else { i > b }))) { over = true }
+                }
+                if t < x.0 && !over && !in_any(spans, t) { want[b] = true }
+            }
+        } }
+    } } }
+    let out: Vec<SaidRow> = []
+    for i in 0..all.len() { if want[i] { out.push(all[i].clone()) } }
+    out
+}
+fn in_any(spans: Vec<(i64, i64)>, t: i64) -> bool { for x in spans { if x.0 <= t && t <= x.1 { return true } }; false }
+
+/// Makes sure a new file is whole, and has what was planned.
+fn is_right(f: NewFile, all: Vec<SaidRow>, clock: str, spans: Vec<(i64, i64)>, bare: bool) needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, std.sys.IoError, Damaged, Unsupported } {
+    let b: Vec<u8> = std.sys.Fs.read(f.path)?
+    assert b.len() == f.size && check_file(move b)?.perfect()
+    let got: Vec<SaidRow> = lines_at(f.path)?
+    assert got.len() == f.rows
+    assert by_channel([l.clone() for l in got if !l.early]) == by_channel([l.clone() for l in all if spans.len() == 0 || l.at(clock).is_none() || in_any(spans, l.at(clock) ?? 0)])
+    let early: Vec<str> = texts([l.clone() for l in got if l.early])
+    assert early.len() == f.before && early == (if bare { Vec.new<str>() } else { texts(carried(all, clock, spans)) })
+}
+
+/// Channels whose rows are in the order of time come out in that order.
+fn same_order(a: Vec<SaidRow>, b: Vec<SaidRow>, clock: str) -> bool {
+    let chans: u64 = 0
+    for l in a { chans = std.num.max(chans, l.chan + 1) }
+    for c in 0..chans {
+        let (mine, tidy, last): (Vec<str>, bool, i64) = ([], true, std.i64.MIN)
+        let names: Vec<str> = []
+        for l in a { if l.chan == c { let t: i64 = l.at(clock) ?? 0; if t < last { tidy = false }; last = t; mine.push(l.text()); names = [v.0.clone() for v in l.vals] } }
+        let his: Vec<str> = []
+        // Channels are told apart by their text, since their numbers can differ.
+        let all: Map<str, u64> = Map.new()
+        for t in mine { all.insert(t.clone(), 0) }
+        for l in b { let t: str = l.text(); if all.contains(t) { his.push(move t) } }
+        if tidy && his != mine { return false }
+    }
+    true
+}
+
+fn some_shapes(mut seed: u64) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for i in 0..1 + next_rand(mut seed) % 3 { let f: Field = any_field(2, mut seed); f.name = ["x", "y", "z"][i].clone(); out.push(move f) }
+    out
+}
+
+test "cut anywhere, each part has the right rows, and together they're the same again" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 4711
+        let (held, split_up): (u64, u64) = (0, 0)
+        for round in 0u64..160 {
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            let shapes: Vec<Field> = some_shapes(mut seed)
+            let b: Vec<u8> = any_part(round, shapes, mut seed)?
+            // Finished or not, sealed or not.
+            if round % 3 == 0 { b = seal_front(b)? }
+            parts.push(Part.new(move b)?)
+            let all: Vec<SaidRow> = lines_in(parts)?
+            let (names, lanes) = everything_in(parts)
+            let clock: str = if round % 7 == 0 { "u" } else { "t" }
+            let bare: bool = round % 5 == 0
+
+            // Every part follows the one before, or they're anywhere and can overlap.
+            let makes: Vec<Make> = []
+            let whole: bool = round % 2 == 0
+            if whole {
+                let cuts: Vec<i64> = []
+                for _ in 0..next_rand(mut seed) % 6 { cuts.push((next_rand(mut seed) % 44).to_i64() - 2) }
+                for x in parts_at(cuts) { makes.push(Make { path: "$dir/p${makes.len()}", names: names.clone(), spans: [x] }) }
+            } else {
+                for _ in 0..1 + next_rand(mut seed) % 4 {
+                    let spans: Vec<(i64, i64)> = []
+                    let at: i64 = (next_rand(mut seed) % 20).to_i64()
+                    for _ in 0..1 + next_rand(mut seed) % 3 { let to: i64 = at + (next_rand(mut seed) % 9).to_i64(); spans.push((at, to)); at = to + 1 + (next_rand(mut seed) % 5).to_i64() }
+                    makes.push(Make { path: "$dir/p${makes.len()}", names: names.clone(), spans: move spans })
+                }
+            }
+            let done: Outcome = make_files(mut parts, lanes, clock, makes, bare, false)?
+            assert done.files.len() == makes.len()
+            for i in 0..makes.len() { is_right(done.files[i], all, clock, makes[i].spans, bare)?; held += done.files[i].before }
+            split_up += done.packed
+
+            if !whole { continue }
+            let again: Vec<Part> = []
+            defer close_all(move again)
+            for m in makes { again.push(Part.load(m.path)?) }
+            let (n2, l2) = everything_in(again)
+            let one: Outcome = make_files(mut again, l2, "", [Make { path: "$dir/one", names: n2, spans: [] }], false, round % 40 == 0)?
+            let back: Vec<SaidRow> = lines_at("$dir/one")?
+            // What isn't on the clock is in every part, and goes in as often as it was said.
+            for timed in [true, false] {
+                let told: Vec<str> = texts([l.clone() for l in back if l.at(clock).is_some() == timed])
+                let was: Vec<str> = texts([l.clone() for l in all if l.at(clock).is_some() == timed])
+                assert told == was
+            }
+            assert one.files[0].before == 0 && back.len() <= all.len()
+            assert same_order(all, back, clock)
+        }
+        assert held > 500 && split_up > 300
+    }
+}
+
+fn some_names(from: [str], mut seed: u64) -> Vec<str> { let out: Vec<str> = []; for _ in 0..(if next_rand(mut seed) % 3 == 0 { 1 + next_rand(mut seed) % 2 } else { 0 }) { out.push(one_of(from, mut seed)) }; out }
+
+fn SaidRow.on_clocks(l: SaidRow, w: Choice) -> SaidRow {
+    let some: Vec<(str, i64)> = [c.clone() for c in l.clocks if (w.keep_clocks.len() == 0 || w.keep_clocks.contains(c.0)) && !w.drop_clocks.contains(c.0)]
+    SaidRow { place: l.place.clone(), chan: l.chan, clocks: move some, id: l.id, vals: l.vals.clone(), early: l.early }
+}
+fn SaidRow.without(l: SaidRow, field: str) -> SaidRow { let x: SaidRow = l.clone(); x.vals = [v.clone() for v in l.vals if v.0 != field]; x }
+
+test "leaving things out leaves exactly the rest" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let to: str = "${tmp.path()}/f"
+        let seed: u64 = 808
+        let (left, cut): (u64, u64) = (0, 0)
+        for round in 0u64..250 {
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            let shapes: Vec<Field> = some_shapes(mut seed)
+            parts.push(Part.new(any_part(round, shapes, mut seed)?)?)
+            let all: Vec<SaidRow> = lines_in(parts)?
+            let (names, lanes) = everything_in(parts)
+            let paths: Vec<str> = ["/a", "/a/b", "/c", "/", "/none"]
+            let w: Choice = Choice.new()
+            w.keep = some_names(paths, mut seed)
+            w.drop = some_names(paths, mut seed)
+            for x in some_names(["x", "y", "z", CLEAR], mut seed) { w.keep_fields.push((one_of(["", "/a", "/a/b"], mut seed), x.clone())) }
+            for x in some_names(["x", "y", "z", CLEAR], mut seed) { w.drop_fields.push((one_of(["", "/a", "/c"], mut seed), x.clone())) }
+            w.keep_clocks = some_names(["t", "u"], mut seed)
+            w.drop_clocks = some_names(["t", "u"], mut seed)
+            w.exact = next_rand(mut seed) % 4 == 0
+            w.still = true
+            w.missing_ok = true
+            let some: Sifted = sift(parts, mut names, mut lanes, w)?
+            assert some.unpacked.len() == 0
+
+            // The same choice, made row by row.
+            let want: Vec<SaidRow> = []
+            let choosy: bool = w.keep.len() + w.keep_fields.len() > 0
+            for l in all {
+                let at: str = l.place["app|run|false|0|".len()..l.place.len()].clone()
+                let (kept, gone, above): (bool, bool, bool) = (!choosy, false, false)
+                for p in w.keep { if p == at || (!w.exact && (p == "/" || at.starts_with("$p/"))) { kept = true }; if p.starts_with("$at/") || p == at { above = true } }
+                for p in w.drop { if p == at || (!w.exact && (p == "/" || at.starts_with("$p/"))) { gone = true } }
+                for f in w.keep_fields { if f.0.starts_with("$at/") || f.0 == at { above = true } }
+                if gone { continue }
+                let x: SaidRow = l.clone()
+                x.vals = []
+                for v in l.vals {
+                    let (yes, no): (bool, bool) = (kept || (above && v.0 == CLEAR), false)
+                    for f in w.keep_fields { if f.1 == v.0 && (f.0 == "" || f.0 == at) { yes = true } }
+                    for f in w.drop_fields { if f.1 == v.0 && (f.0 == "" || f.0 == at) { no = true } }
+                    if yes && !no { x.vals.push(v.clone()) }
+                }
+                if x.vals.len() > 0 { want.push(move x) }
+            }
+            let spans: Vec<(i64, i64)> = if round % 2 == 0 { let a: i64 = (next_rand(mut seed) % 30).to_i64(); [(a, a + (next_rand(mut seed) % 15).to_i64())] } else { [] }
+            let early: Vec<SaidRow> = if spans.len() > 0 { carried_without(want, "t", spans, w) } else { [] }
+            let main: Vec<SaidRow> = [l.clone() for l in want if spans.len() == 0 || l.at("t").is_none() || in_any(spans, l.at("t") ?? 0)]
+            // Clocks go last, since the time is what the row said before.
+            early = [l.on_clocks(w) for l in early]
+            main = [l.on_clocks(w) for l in main]
+
+            let done: Outcome = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: move spans }], false, false)?
+            assert check_file(std.sys.Fs.read(to)?)?.perfect()
+            let got: Vec<SaidRow> = lines_at(to)?
+            assert texts([l.clone() for l in got if !l.early]) == texts(main) && texts([l.clone() for l in got if l.early]) == texts(early)
+            left += got.len()
+            cut += done.packed
+        }
+        assert left > 2000 && cut > 50
+    }
+}
+
+/// Every video frame in a file: when it's from, its tag, and whether it's from before the file starts.
+fn shots(path: str) -> Vec<(i64, u8, bool)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let p: Part = Part.load(path)?
+    defer Part.close(move p)
+    let out: Vec<(i64, u8, bool)> = []
+    for k in p.o.blocks {
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        let .Some(f) = s.find(FRAME) else { continue }
+        let cols: Vec<Column> = p.everything(k)?
+        for i in 0..k.rows.to_u64() { let b: Vec<u8> = cols[f].blob(i); out.push((cols[0].bits(i).to_i64(), b[b.len() - 1], s.note(BEFORE).is_some())) }
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "a part that starts between keyframes has the video from the last one on" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let to: str = "${tmp.path()}/v"
+        // Frames at 10, 20 and so on up to 70, and keyframes at 20 and 50.
+        let keys: Vec<bool> = [false, true, false, false, true, false, false]
+        let marks: Vec<Vec<u64>> = [[], [1, 4], [1, 3], [0, 4], [6]]
+        for ids in [false, true] { for m in marks { for from in [5i64, 10, 15, 20, 25, 45, 50, 51, 70, 75] {
+            let f: Vec<u8> = a_film(keys, m, ids)?
+            let parts: Vec<Part> = [Part.new(f.clone())?]
+            defer close_all(move parts)
+            let (names, lanes) = everything_in(parts)
+            let _ = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: [(from, std.i64.MAX)] }], false, false)?
+            let part: Vec<u8> = std.sys.Fs.read(to)?
+            // It plays the same from its first moment on, and has nothing it doesn't need for that.
+            for t in [from, from + 1, 20, 47, 50, 64, 99] { if t >= from { assert clip_at(part, t)? == clip_at(f, t)? } }
+            let first: i64 = if from < 20 { from } else if from < 50 { 20 } else { 50 }
+            let got: Vec<(i64, u8, bool)> = shots(to)?
+            let want: Vec<(i64, u8, bool)> = [(t, (t / 10 - 1).to_u8(), t < from) for t in [10i64, 20, 30, 40, 50, 60, 70] if t >= first]
+            // With no keyframe yet, the last frame is the last value like any other.
+            if from == 15 { want.insert(0, (10, 0, true))? }
+            assert got == want
+            // The same goes for the marks that say which are keyframes.
+            for l in lines_at(to)? { if l.early && from >= 20 { assert (l.at("t") ?? 0) >= first } }
+        } } }
+        // In a codec it doesn't know, every frame could be a keyframe.
+        let c: Schema = Schema.new("/cam"); c.field(CODEC, "", .U32)
+        let s: Schema = on_t("/cam"); s.field(FRAME, "", .Bytes)
+        let frames: Column = Column.new(.Bytes)
+        for i in 0u8..4 { frames.push_blob([1, 2, 3, i]) }
+        let parts: Vec<Part> = [Part.new(file_of([(c, [col(.U32, [7])]), (s, [col(.I64, [0, 10, 20, 30]), frames])])?)?]
+        defer close_all(move parts)
+        let (names, lanes) = everything_in(parts)
+        let _ = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: [(25, 40)] }], false, false)?
+        assert shots(to)? == [(20, 2, true), (30, 3, false)]
+    }
+}
+
+test "a part knows where every coordinate frame was" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let to: str = "${tmp.path()}/f"
+        let seed: u64 = 99
+        for round in 0u64..60 {
+            let lists: bool = round % 2 == 0
+            // One row for one frame, as Rerun has it, or a list of them, as ROS does.
+            let s: Schema = on_t("/tf")
+            if lists {
+                let name: Field = Field.new("child_frame_id", "", .Text)
+                let each: Field = Field.new("item", "", .Struct)
+                each.kids = [name, Field.new("x", "", .I64)]
+                let all: Field = Field.new("transforms", "", .List)
+                all.kids = [each]
+                s.fields.push(move all)
+            } else { s.field("Transform3D:child_frame", "", .Text); s.field("x", "", .I64) }
+            let cols: Vec<Column> = [Column.blank(f) for f in s.fields]
+            let had: Vec<(i64, Vec<u64>)> = []
+            for i in 0..40u64 {
+                let t: i64 = (next_rand(mut seed) % 50).to_i64()
+                let which: Vec<u64> = [next_rand(mut seed) % 5]
+                if lists { for _ in 0..next_rand(mut seed) % 3 { which.push(next_rand(mut seed) % 5) } }
+                cols[0].push_bits(t.to_u64())
+                if lists {
+                    for k in which { cols[1].kids[0].kids[0].push_blob(std.bytes.of_str("f$k")); cols[1].kids[0].kids[1].push_bits(i) }
+                    cols[1].ends.push_u32_le(cols[1].kids[0].len().to_u32())
+                } else { cols[1].push_blob(std.bytes.of_str("f${which[0]}")); cols[2].push_bits(i) }
+                had.push((t, move which))
+            }
+            let parts: Vec<Part> = [Part.new(file_of([(s, cols)])?)?]
+            defer close_all(move parts)
+            let all: Vec<SaidRow> = lines_in(parts)?
+            let (names, lanes) = everything_in(parts)
+            let cut: Vec<i64> = [(next_rand(mut seed) % 30).to_i64(), 30 + (next_rand(mut seed) % 20).to_i64()]
+            let makes: Vec<Make> = [Make { path: "$to$i", names: names.clone(), spans: [(cut[i], cut[i] + 5)] } for i in 0u64..2]
+            let _ = make_files(mut parts, lanes, "t", makes, false, false)?
+            for m in makes {
+                let from: i64 = m.spans[0].0
+                let want: Vec<str> = texts(carried(all, "t", m.spans))
+                for f in 0u64..5 {
+                    let best: Option<u64> = .None
+                    for i in 0..had.len() { if had[i].0 < from && had[i].1.contains(f) { if best is .Some(b) { if had[i].0 < had[b].0 { continue } }; best = .Some(i) } }
+                    if best is .Some(b) { let t: str = all[b].text(); if !want.contains(t) { want.push(move t) } }
+                }
+                want.sort()
+                assert texts([l.clone() for l in lines_at(m.path)? if l.early]) == want
+            }
+        }
+    }
+}
+
+/// Every message in some files as it was: its path, when it's from and its bytes.
+fn posted(parts: Vec<Part>) -> Vec<(str, i64, u64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let out: Vec<(str, i64, u64)> = []
+    let kit: Kit = Kit.new()
+    for p in parts { for s in p.o.schemas {
+        if s.message.is_none() { continue }
+        let c: Option<Codec> = codec_for(parts, s, mut kit)?
+        for b in p.by_channel[s.channel.to_u64()] { for m in p.originals(p.o.blocks[b], c, mut kit)? { out.push((s.path.clone(), m.logged, sum(m.data))) } }
+    } }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    out
+}
+fn posted_at(path: str) -> Vec<(str, i64, u64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { let p: Vec<Part> = [Part.load(path)?]; defer close_all(move p); posted(p)? }
+fn defined_at(path: str) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let p: Part = Part.load(path)?
+    defer Part.close(move p)
+    let n: u64 = 0
+    for s in p.o.schemas { if s.role == DEFINITIONS { for b in p.by_channel[s.channel.to_u64()] { n += p.o.blocks[b].rows.to_u64() } } }
+    n
+}
+
+/// Three topics with messages, two of the same kind, some of them mangled.
+fn a_bag(id: u64, mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused, Damaged, Unsupported } {
+    let w: Writer = Writer.new(id, 4)
+    let rec: u32 = w.record(Recording { app: "a", name: "bag", is_layout: false, notes: [("profile", "ros1")] }, .None)?
+    let ros: Definition = Definition { name: "test/Msg", encoding: "ros1msg", data: ros_text(false) }
+    let proto: Definition = Definition { name: "t.Top", encoding: "protobuf", data: proto_file() }
+    let _ = w.define(ros)?
+    let _ = w.define(proto)?
+    let all: Vec<Messages> = [Messages.new("/one", rec, "ros1", .Some(ros.clone()), [("topic", "/one")]), Messages.new("/two", rec, "ros1", .Some(ros.clone()), []), Messages.new("/three", rec, "protobuf", .Some(proto.clone()), [])]
+    for i in 0i64..900 {
+        let k: u64 = next_rand(mut seed) % 3
+        let b: Vec<u8> = if k == 2 { good_proto(mut seed) } else { good_ros(false, mut seed) }
+        if i % 7 == 0 { mangle(mut b, mut seed) }
+        all[k].push(i * 1000, i, i.to_u32(), b)
+        if i % 400 == 399 { for m in mut all { m.flush(mut w)? } }
+    }
+    for m in mut all { m.flush(mut w)? }
+    w.close()?
+    seal_front(w.take())?
+}
+
+test "messages stay the same to the byte, and their definitions stay while they're needed" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 5
+        let parts: Vec<Part> = [Part.new(a_bag(9, mut seed)?)?]
+        defer close_all(move parts)
+        let all: Vec<(str, i64, u64)> = posted(parts)?
+        let (names, lanes) = everything_in(parts)
+        assert all.len() == 900 && names[0].notes == [("profile", "ros1")]
+        let cuts: Vec<(i64, i64)> = parts_at([123_000, 450_500, 451_000])
+        let makes: Vec<Make> = [Make { path: "$dir/p$i", names: names.clone(), spans: [cuts[i]] } for i in 0..cuts.len()]
+        let _ = make_files(mut parts, lanes, LOGGED, makes, false, false)?
+        let again: Vec<Part> = []
+        defer close_all(move again)
+        for i in 0..makes.len() {
+            // Each topic's last message from before is there too, and comes out just as well.
+            let got: Vec<(str, i64, u64)> = posted_at(makes[i].path)?
+            for x in got { assert all.contains(x) }
+            for x in all { if cuts[i].0 <= x.1 && x.1 <= cuts[i].1 { assert got.contains(x) } }
+            assert defined_at(makes[i].path)? == 2
+            again.push(Part.load(makes[i].path)?)
+        }
+        let (n2, l2) = everything_in(again)
+        let _ = make_files(mut again, l2, "", [Make { path: "$dir/one", names: move n2, spans: [] }], false, false)?
+        assert posted_at("$dir/one")? == all && defined_at("$dir/one")? == 2
+
+        // Without one topic both kinds are still used. Without two of them, only one is.
+        let fewer: Vec<(Vec<str>, u64)> = [(["/one"], 2u64), (["/one", "/two"], 1), (["/three"], 1), (["/one", "/two", "/three"], 0)]
+        for x in fewer {
+            let (n, l) = everything_in(parts)
+            let w: Choice = Choice.new()
+            w.drop = x.0.clone()
+            let _ = sift(parts, mut n, mut l, w)?
+            let _ = make_files(mut parts, l, "", [Make { path: "$dir/few", names: move n, spans: [] }], false, false)?
+            assert defined_at("$dir/few")? == x.1 && posted_at("$dir/few")? == [y.clone() for y in all if !x.0.contains(y.0)]
+        }
+        // A message that lost a field is only fields, and the field for mending its bytes goes too.
+        let (n, l) = everything_in(parts)
+        let w: Choice = Choice.new()
+        w.drop_fields = [("/one", "raw")]
+        let some: Sifted = sift(parts, mut n, mut l, w)?
+        assert some.unpacked == ["/one"]
+        let _ = make_files(mut parts, l, "", [Make { path: "$dir/few", names: move n, spans: [] }], false, false)?
+        assert posted_at("$dir/few")? == [y.clone() for y in all if y.0 != "/one"]
+        let p: Part = Part.load("$dir/few")?
+        defer Part.close(move p)
+        for s in p.o.schemas { if s.path == "/one" { assert s.message.is_none() && s.find("raw").is_none() && s.find("big").is_some() && s.find(FIX).is_none() && s.find_clock(LOGGED).is_some() } }
+    }
+}
+
+test "recordings of the same name are one, others stay apart, and nothing goes in twice" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 12
+        let (one, two, three): (Vec<u8>, Vec<u8>, Vec<u8>) = (little(11, ["a", "b"], false, mut seed)?, little(12, ["b"], true, mut seed)?, little(13, ["c"], false, mut seed)?)
+        // The first is given twice, as two copies of a file might be.
+        let parts: Vec<Part> = [Part.new(one.clone())?, Part.new(two.clone())?, Part.new(one.clone())?, Part.new(three.clone())?]
+        defer close_all(move parts)
+        let (names, lanes) = everything_in(parts)
+        assert [r.name.clone() for r in names if !r.is_layout] == ["a", "b", "c"] && names.len() == 4
+        let done: Outcome = make_files(mut parts, lanes, "", [Make { path: "$dir/all", names: names.clone(), spans: [] }], false, false)?
+        let first: Vec<Part> = [Part.new(one.clone())?]
+        defer close_all(move first)
+        assert done.repeats == lines_in(first)?.len() && done.packed == 0
+        let apart: Vec<Part> = [Part.new(one.clone())?, Part.new(two)?, Part.new(three)?]
+        defer close_all(move apart)
+        assert texts(lines_at("$dir/all")?) == texts(lines_in(apart)?)
+
+        // It has the notes of both, once each.
+        let (x, y): (Vec<Recording>, Recording) = ([], Recording { app: "app", name: "a", is_layout: false, notes: [("robot", "g1"), ("who", "ana")] })
+        assert name_among(mut x, y) == 0
+        y.notes = [("robot", "g1"), ("where", "lab")]
+        assert name_among(mut x, y) == 0 && x[0].notes == [("robot", "g1"), ("who", "ana"), ("where", "lab")]
+        y.is_layout = true
+        assert name_among(mut x, y) == 1
+
+        // One file that says the same thing twice is left as it is.
+        let s: Schema = on_t("/x")
+        s.field("v", "", .U64)
+        let twice: Vec<(Schema, Vec<Column>)> = [(s.clone(), [col(.I64, [1, 2]), col(.U64, [5, 6])])]
+        twice.push(twice[0].clone())
+        let p: Vec<Part> = [Part.new(file_of(twice)?)?]
+        defer close_all(move p)
+        let (n, l) = everything_in(p)
+        let _ = make_files(mut p, l, "", [Make { path: "$dir/twice", names: move n, spans: [] }], false, false)?
+        assert lines_at("$dir/twice")?.len() == 4
+        let p: Vec<Part> = [Part.new(file_of(twice)?)?, Part.new(file_of([(s, [col(.I64, [1, 3]), col(.U64, [5, 6])])])?)?]
+        defer close_all(move p)
+        let (n, l) = everything_in(p)
+        let _ = make_files(mut p, l, "", [Make { path: "$dir/twice", names: move n, spans: [] }], false, true)?
+        assert lines_at("$dir/twice")?.len() == 6
+
+        // Out again, one at a time. The layout stays, since it's for the same app.
+        let big: Vec<Part> = [Part.load("$dir/all")?]
+        defer close_all(move big)
+        for r in ["a", "b", "c"] { for keep in [true, false] {
+            let (n, l) = everything_in(big)
+            let w: Choice = Choice.new()
+            if keep { w.keep_recordings = [r.clone()] } else { w.drop_recordings = [r.clone()] }
+            w.no_layouts = r == "c"
+            let _ = sift(big, mut n, mut l, w)?
+            let _ = make_files(mut big, l, "", [Make { path: "$dir/some", names: move n, spans: [] }], false, false)?
+            assert texts(lines_at("$dir/some")?) == texts([x.clone() for x in lines_in(apart)? if x.place.starts_with("app|$r|") == keep])
+            let q: Part = Part.load("$dir/some")?
+            defer Part.close(move q)
+            let layouts: u64 = 0
+            for x in q.o.recordings { if x.is_layout { layouts += 1 } }
+            assert layouts == (if r == "c" { 0 } else { 1 })
+        } }
+        // One for another app has no use for it.
+        let (n, l) = everything_in(big)
+        n[0].app = "other"
+        let w: Choice = Choice.new()
+        w.keep_recordings = ["a"]
+        let _ = sift(big, mut n, mut l, w)?
+        assert n.len() == 1 && n[0].name == "a"
+    }
+}
+
+/// Bytes nobody can pack.
+fn noise(n: u64, mut seed: u64) -> Vec<u8> { let b: Vec<u8> = []; while b.len() < n { b.push_u64_le(next_rand(mut seed)) }; b.truncate(n); b }
+
+test "runs of any size are copied right, however they fall" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 77
+        let s: Schema = on_t("/cam")
+        s.field("a", "", .Bytes)
+        s.field("n", "", .U64)
+        s.field("b", "", .Bytes)
+        // Some shorter than a piece, some longer than a window, and some right at the edge of either.
+        let all: Vec<(Schema, Vec<Column>)> = []
+        let t: u64 = 0
+        for size in [10u64, 16_383, 16_384, 16_385, 400_000, 1_048_576, 9_500_000, 3, 700_000, 8_388_608, 64, 2_000_001] {
+            let cols: Vec<Column> = [Column.blank(f) for f in s.fields]
+            for i in 0u64..3 { t += 1; cols[0].push_bits(t); cols[1].push_blob(noise(size, mut seed)); cols[2].push_bits(t * t); cols[3].push_blob(noise(size / 5 + i, mut seed)) }
+            all.push((s.clone(), move cols))
+        }
+        let f: Vec<u8> = seal_front(file_of(all)?)?
+        let parts: Vec<Part> = [Part.new(move f)?]
+        defer close_all(move parts)
+        let was: Vec<SaidRow> = lines_in(parts)?
+        let (names, lanes) = everything_in(parts)
+        let done: Outcome = make_files(mut parts, lanes, "t", [Make { path: "$dir/whole", names: names.clone(), spans: [] }, Make { path: "$dir/cut", names: names.clone(), spans: [(2, 17), (21, 30)] }], false, false)?
+        for i in 0u64..2 { is_right(done.files[i], was, "t", if i == 0 { [] } else { [(2, 17), (21, 30)] }, false)? }
+        // Without the middle or the first of the fields, so runs move closer together.
+        for drop in ["a", "n", "b"] {
+            let (n, l) = everything_in(parts)
+            let w: Choice = Choice.new()
+            w.drop_fields = [("", drop.clone())]
+            let _ = sift(parts, mut n, mut l, w)?
+            let _ = make_files(mut parts, l, "", [Make { path: "$dir/less", names: move n, spans: [] }], false, false)?
+            assert check_file(std.sys.Fs.read("$dir/less")?)?.perfect()
+            assert texts(lines_at("$dir/less")?) == texts([x.without(drop) for x in was])
+        }
+    }
+}
+
+test "a window can end anywhere in a block" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let to: str = "${tmp.path()}/f"
+        let seed: u64 = 78
+        // Nearly all of these blocks is short runs, so that's where most windows end.
+        let s: Schema = on_t("/x")
+        for i in 0u64..20 { s.field("f$i", "", .Bytes) }
+        let all: Vec<(Schema, Vec<Column>)> = []
+        for b in 0u64..70 {
+            let cols: Vec<Column> = [col(.I64, [b])]
+            for i in 0u64..20 { let c: Column = Column.new(.Bytes); c.push_blob(noise(if i == 9 { 17_000 } else { 16_300 }, mut seed)); cols.push(move c) }
+            all.push((s.clone(), move cols))
+        }
+        let parts: Vec<Part> = [Part.new(file_of(all)?)?]
+        defer close_all(move parts)
+        let was: Vec<SaidRow> = lines_in(parts)?
+        let (names, lanes) = everything_in(parts)
+        let done: Outcome = make_files(mut parts, lanes, "", [Make { path: to.clone(), names: move names, spans: [] }], false, false)?
+        is_right(done.files[0], was, "t", [], false)?
+    }
+}
+
+test "one bad byte in what's copied stops it, and nothing is left behind" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 41
+        let s: Schema = on_t("/cam")
+        s.field("a", "", .Bytes)
+        let all: Vec<(Schema, Vec<Column>)> = []
+        for b in 0u64..6 { let cols: Vec<Column> = [Column.blank(f) for f in s.fields]; for i in 0u64..3 { cols[0].push_bits(b * 3 + i); cols[1].push_blob(noise([500u64, 700, 60_000, 60_000, 1_500_000, 2_500_000][b], mut seed)) }; all.push((s.clone(), move cols)) }
+        let f: Vec<u8> = file_of(all)?
+        let blocks: Vec<Block> = [k for k in open(f)?.blocks]
+        let fine: Vec<Part> = [Part.new(f.clone())?]
+        defer close_all(move fine)
+        let was: Vec<str> = texts(lines_in(fine)?)
+        let (stopped, tried): (u64, u64) = (0, 0)
+        for k in blocks { for j in 0u64..4 {
+            let g: Vec<u8> = f.clone()
+            let at: u64 = k.at + k.head() / 4 * j + (k.end() - k.at - k.head()) / 4 * j + 7
+            g[at] = g[at] ^ 32
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            let p: Result<Part, str> = try { .Ok(Part.new(move g)?) } catch { _ => .Err("") }
+            let .Ok(p) = move p else { continue }
+            parts.push(move p)
+            let (names, lanes) = everything_in(parts)
+            tried += 1
+            // Once as it is, and once with a cut through that block.
+            for spans in [Vec.new<(i64, i64)>(), [(k.first_time + 1, 99)]] {
+                std.sys.Fs.write("$dir/out", [1, 2, 3])?
+                let r: Result<u64, str> = try { .Ok(make_files(mut parts, lanes, "t", [Make { path: "$dir/other", names: names.clone(), spans: [] }, Make { path: "$dir/out", names: names.clone(), spans: spans.clone() }], false, false)?.files.len()) } catch { _ => .Err("bad") }
+                if r.is_err() { stopped += 1; assert std.sys.Fs.read("$dir/out")? == [1, 2, 3] && std.sys.Fs.list(dir)?.len() == 1 } else {
+                    // The gap before a long run says nothing, so nothing was lost.
+                    assert texts(lines_at("$dir/other")?) == was
+                    std.sys.Fs.remove("$dir/other")?
+                }
+            }
+        } }
+        assert tried >= 20 && stopped >= tried * 2 - 6
+    }
+}
+
+test "rows from before a part that are in several files, or like others that aren't the same" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        for ids in [false, true] {
+            // Something said once at the start, that every part needs, and more of it later that only some do.
+            let two: Vec<Schema> = [on_t(x) for x in ["/once", "/often"]]
+            for i in 0u64..2 { two[i].ids = ids; if ids { two[i].field("hi", "", .U64); two[i].field("lo", "", .U64) }; two[i].field("v", "", .U64) }
+            two[0].field("w", "", .U64)
+            let (a, b): (Schema, Schema) = (two[0].clone(), two[1].clone())
+            let (x, y): (Vec<Column>, Vec<Column>) = ([col(.I64, [5, 15])], [col(.I64, [1, 11, 21, 31])])
+            if ids { x.push(col(.U64, [1, 1])); x.push(col(.U64, [1, 6])); y.push(col(.U64, [1, 1, 1, 1])); y.push(col(.U64, [2, 3, 4, 5])) }
+            let (v, w): (Column, Column) = (col(.U64, [7]), Column.blank(a.fields[a.fields.len() - 1]))
+            v.push_null(); w.push_null(); w.push_bits(8)
+            x.push(move v); x.push(move w); y.push(col(.U64, [1, 2, 3, 4]))
+            let parts: Vec<Part> = [Part.new(file_of([(a.clone(), x), (b, y)])?)?]
+            defer close_all(move parts)
+            let all: Vec<SaidRow> = lines_in(parts)?
+            let (names, lanes) = everything_in(parts)
+            let cuts: Vec<(i64, i64)> = parts_at([10, 20, 30])
+            let _ = make_files(mut parts, lanes, "t", [Make { path: "$dir/p$i", names: names.clone(), spans: [cuts[i]] } for i in 0..4u64], false, false)?
+
+            // Without the first part, the others keep it between them, still marked. One time is enough.
+            let some: Vec<Part> = [Part.load("$dir/p1")?, Part.load("$dir/p2")?, Part.load("$dir/p3")?]
+            defer close_all(move some)
+            let (n, l) = everything_in(some)
+            // They start where they start, not where the rows from before do.
+            assert dials(some, n, l)[0].first == 11 && dials(some, n, l)[0].rows == 4
+            let _ = make_files(mut some, l, "", [Make { path: "$dir/late", names: move n, spans: [] }], false, false)?
+            let got: Vec<SaidRow> = lines_at("$dir/late")?
+            assert texts([r.clone() for r in got if r.early]) == texts([r.clone() for r in all if (r.at("t") ?? 0) < 10]) && got.len() == 6
+            // Then with the first part they're only rows again.
+            let both: Vec<Part> = [Part.load("$dir/p0")?, Part.load("$dir/late")?]
+            defer close_all(move both)
+            let (n, l) = everything_in(both)
+            let _ = make_files(mut both, l, "", [Make { path: "$dir/all", names: move n, spans: [] }], false, false)?
+            assert texts(lines_at("$dir/all")?) == texts(all)
+            for r in lines_at("$dir/all")? { assert !r.early }
+
+            // Another row at the same moment isn't the same row.
+            let other: Vec<Column> = if ids { [col(.I64, [5]), col(.U64, [1]), col(.U64, [9]), col(.U64, [8]), col(.U64, [8])] } else { [col(.I64, [5]), col(.U64, [8]), col(.U64, [8])] }
+            let mixed: Vec<Part> = [Part.new(file_of([(a, other)])?)?, Part.load("$dir/p1")?]
+            defer close_all(move mixed)
+            let (n, l) = everything_in(mixed)
+            let _ = make_files(mut mixed, l, "", [Make { path: "$dir/mixed", names: move n, spans: [] }], false, false)?
+            assert [r.vals[0].1.clone() for r in lines_at("$dir/mixed")? if r.place.ends_with("/once")] == ["8", "7", "~"]
+        }
+    }
+}
+
+test "equal parts, and parts of one length" {
+    let d: Dial = Dial { name: "t", unit: COUNT.clone(), first: -5, last: 94, rows: 9, mixed: false }
+    // 100 moments. What's left over goes in the last part.
+    assert d.equal(1)? == Vec.new<i64>() && d.equal(4)? == [20, 45, 70] && d.equal(3)? == [28, 61] && d.equal(100)?.len() == 99
+    assert (try d.equal(101)).is_err() && (try d.equal(0)).is_err()
+    assert d.every(50)? == [45] && d.every(33)? == [28, 61, 94] && d.every(34)? == [29, 63] && d.every(99)? == [94] && d.every(100)? == Vec.new<i64>() && d.every(std.i64.MAX)? == Vec.new<i64>()
+    assert parts_at([20, 3, 20]) == [(std.i64.MIN, 2), (3, 19), (20, std.i64.MAX)] && parts_at([]) == [(std.i64.MIN, std.i64.MAX)]
+}
+
+test "time goes up to the last moment there is" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let to: str = "${tmp.path()}/f"
+        let s: Schema = on_t("/x")
+        s.field("v", "", .U64)
+        let ends: Vec<u64> = [std.i64.MIN.to_u64(), 0, 5, std.i64.MAX.to_u64()]
+        let parts: Vec<Part> = [Part.new(file_of([(s, [col(.I64, ends), col(.U64, [1, 2, 3, 4])])])?)?]
+        defer close_all(move parts)
+        let all: Vec<SaidRow> = lines_in(parts)?
+        let good: Vec<Vec<(i64, i64)>> = [[(std.i64.MIN, 4i64)], [(5, std.i64.MAX)], [(std.i64.MAX, std.i64.MAX)], [(std.i64.MIN, std.i64.MIN), (3, std.i64.MAX - 1)]]
+        for spans in good {
+            let (names, lanes) = everything_in(parts)
+            let done: Outcome = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: spans.clone() }], false, false)?
+            is_right(done.files[0], all, "t", spans, false)?
+        }
+        // Too long to cut in equal parts, which it says instead of going wrong.
+        let (names, lanes) = everything_in(parts)
+        let d: Dial = dials(parts, names, lanes)[0].clone()
+        assert d.first == std.i64.MIN && d.last == std.i64.MAX && d.rows == 4
+        assert (try d.equal(3)).is_err() && (try d.every(10)).is_err()
+        let wrong: Vec<Vec<(i64, i64)>> = [[(5i64, 4i64)], [(1, 5), (5, 9)], [(6, 9), (1, 2)]]
+        for bad in wrong {
+            let r: Result<u64, str> = try { .Ok(make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: names.clone(), spans: bad.clone() }], false, false)?.packed) } catch { _ => .Err("") }
+            assert r.is_err()
+        }
+    }
+}
+
+/// A file of one or two recordings with a few readings, plus one saved layout nobody should pick.
+fn little(id: u64, names: Vec<str>, extra: bool, mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused, Damaged, Unsupported } {
+    let w: Writer = Writer.new(id, 8)
+    for name in names {
+        let rec: u32 = w.record(Recording { app: "app", name: name.clone(), is_layout: false, notes: [] }, .None)?
+        for path in ["/arm", "/arm/left", "/armour"] {
+            let s: Schema = Schema.new(path)
+            s.recording = rec
+            s.clock("t")
+            s.field(if extra { "z" } else { "x" }, "", .U64)
+            s.field("y", "", .U64)
+            let c: u32 = w.describe(s)?
+            let (t, x, y): (Column, Column, Column) = (Column.new(.I64), Column.new(.U64), Column.new(.U64))
+            for i in 0u64..200 { t.push_bits(i * 10); x.push_bits(next_rand(mut seed) % 1000); y.push_bits(i) }
+            let _ = w.add(c, [t, x, y])?
+        }
+    }
+    let _ = w.record(Recording { app: "app", name: "layout", is_layout: true, notes: [] }, .None)?
+    w.close()?
+    seal_front(w.take())?
+}

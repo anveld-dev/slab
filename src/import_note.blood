@@ -1,0 +1,195 @@
+/// What an importer knew about its rows, and a check on them has to know as well.
+///
+/// The importer sees the files that it reads. A check only sees what's in one file, perhaps after it was combined, cut or
+/// taken through another format. So what matters is noted on the recording, with the number that's in the mark on each of
+/// the import's channels. `import_regard.blood` says what the notes come to for some signals.
+namespace slab
+
+pub const IMPORT_NOTE: str = "autopsy:import_note"
+
+/// Spans get one signal for each name here, but not more than a thousand.
+const TIMINGS: str = "/otel/timing/"
+/// An import notes no more stretches than this. With more, the ones that are closest to each other become one.
+const MOST_STRETCHES: u64 = 100
+
+/// Something to know about an import, or about a channel that was calculated from one.
+enum Aside {
+    /// Of `all` rows, `out` are from before or after the recording they were put next to, which ran from `from` to `to`.
+    Apart { out: u64, all: u64, from: i64, to: i64 }
+    /// When there was anything in it. A span is only there at the moment it started, as in its row.
+    Went(Went)
+    /// The recording that it was put next to, or cut out with, really ran in these stretches. What's here can be a part of it.
+    During(Went)
+    /// One of the signals that these rows were calculated from has rows at these moments, and they came from an import.
+    Basis(Went)
+    /// These rows were calculated from the import with this number.
+    Of(Spring)
+    /// So many spans have a name that didn't get a signal.
+    Unlisted(u64)
+    /// Someone took a stretch out of it, and rows only have the moment something started.
+    Cut
+    /// A later version wrote it.
+    Unclear
+}
+
+/// Stretches in order, with both ends included, on `clock`. Moments that are close to each other are in one. There's something
+/// at both ends of it, and no pause inside is longer than `pause`.
+struct Went { clock: str, pause: u64, all: Vec<(i64, i64)> }
+
+/// What an import has to do with rows that were calculated from it.
+@derive(Copy, Eq)
+struct Spring { import: u64, nature: Nature }
+
+@derive(Copy, Eq)
+enum Nature {
+    Value
+    /// A signal of spans, so one that the import left out could be missing from it.
+    Timing
+    /// The same, and it's a number of things. What another import counted may or may not be among them.
+    Count
+    /// The same, and it's just that number. The true one is somewhere between the highest and the sum of them all.
+    Tally
+}
+
+fn Nature.word(n: Nature) -> str { match n { .Value => "value", .Timing => "timing", .Count => "count", .Tally => "tally" } }
+
+fn Spring.text(s: Spring) -> str { "${s.import} ${s.nature.word()}" }
+
+fn Aside.text(a: Aside) -> str {
+    match a {
+        .Apart { out, all, from, to } => "apart $out $all $from $to",
+        .Went(w) => "moments ${w.text()}",
+        .During(w) => "during ${w.text()}",
+        .Basis(w) => "basis ${w.text()}",
+        .Of(s) => "of ${s.text()}",
+        .Unlisted(n) => "unlisted $n",
+        .Cut => "cut",
+        .Unclear => "unclear",
+    }
+}
+
+fn Went.text(w: Went) -> str { "${w.pause} ${std.text.join(["${x.0}..${x.1}" for x in w.all], ",")} ${w.clock}" }
+
+/// The number of the import, and what's noted about it. Nothing if there's no number in it, or if it's a `went` as earlier
+/// versions noted it. That has all of the time from the start of a span to its end, so it can't show that anything was seen.
+fn read_aside(s: str) -> Option<(u64, Aside)> {
+    let x: Vec<str> = s.split(" ")
+    let number: Option<u64> = try std.num.parse_u64(x[0])
+    let .Some(n) = number else { return .None }
+    if x.len() > 1 && x[1] == "went" { return .None }
+    let a: Aside = try {
+        if x.len() == 6 && x[1] == "apart" { Aside.Apart { out: std.num.parse_u64(x[2])?, all: std.num.parse_u64(x[3])?, from: std.num.parse_i64(x[4])?, to: std.num.parse_i64(x[5])? } }
+        else if x.len() >= 5 && (x[1] is "moments" | "during" | "basis") { read_went(x)? }
+        else if x.len() == 4 && x[1] == "of" { read_spring(std.num.parse_u64(x[2])?, x[3]) }
+        else if x.len() == 3 && x[1] == "unlisted" { Aside.Unlisted(std.num.parse_u64(x[2])?) }
+        else if x.len() == 2 && x[1] == "cut" { Aside.Cut }
+        else { Aside.Unclear }
+    } catch { std.Malformed { .. } => Aside.Unclear, std.Overflow { .. } => Aside.Unclear }
+    .Some((n, move a))
+}
+
+fn read_spring(import: u64, word: str) -> Aside {
+    for n in [Nature.Value, Nature.Timing, Nature.Count, Nature.Tally] { if n.word() == word { return .Of(Spring { import, nature: n }) } }
+    .Unclear
+}
+
+fn read_went(x: Vec<str>) -> Aside fails { std.Malformed, std.Overflow } {
+    let all: Vec<(i64, i64)> = []
+    for one in x[3].split(",") {
+        let y: Vec<str> = one.split("..")
+        if y.len() != 2 { return .Unclear }
+        let (from, to): (i64, i64) = (std.num.parse_i64(y[0])?, std.num.parse_i64(y[1])?)
+        if from > to || (!all.is_empty() && from <= all[all.len() - 1].1) { return .Unclear }
+        all.push((from, to))
+    }
+    let w: Went = Went { clock: std.text.join(x.slice(4, x.len()), " "), pause: std.num.parse_u64(x[2])?, all: move all }
+    match x[1] { "moments" => .Went(move w), "during" => .During(move w), _ => .Basis(move w) }
+}
+
+/// Puts stretches in order, and those that meet or overlap together. If that leaves too many, short pauses go as well.
+fn Went.new(clock: str, move all: Vec<(i64, i64)>) -> Went {
+    all.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let w: Went = Went { clock: clock.clone(), pause: 0, all: [] }
+    for x in all { w.add(x, 1) }
+    if w.all.len() <= MOST_STRETCHES { return w }
+    let pauses: Vec<u64> = [since(w.all[i - 1].1, w.all[i].0) for i in 1..w.all.len()]
+    pauses.sort()
+    // Only pauses that are longer than this stay. Several can be just as long, and then there are fewer stretches.
+    w.pause = pauses[pauses.len() - MOST_STRETCHES]
+    let some: Vec<(i64, i64)> = std.mem.take(mut w.all)
+    for x in some { w.add(x, w.pause) }
+    w
+}
+
+/// The same for when something ran. If that's too many stretches, the shortest are left out: it did run in all of the others.
+fn Went.of(r: Ran) -> Went {
+    let all: Vec<(i64, i64)> = r.all.clone()
+    if all.len() > MOST_STRETCHES {
+        all.sort_by { a, b => let (x, y): (u64, u64) = (since(a.0, a.1), since(b.0, b.1)); if x != y { y.cmp(x) } else { a.0.cmp(b.0) } }
+        all.truncate(MOST_STRETCHES)
+        all.sort_by { a, b => a.0.cmp(b.0) }
+    }
+    Went { clock: r.clock.clone(), pause: r.pause, all: move all }
+}
+
+/// What was noted about when something ran. If there are silences in it, nothing says where any more.
+fn Went.ran(w: Went) -> Ran { Ran { clock: w.clock.clone(), all: w.all.clone(), seen: if w.pause == 0 { w.all.clone() } else { [] }, pause: w.pause } }
+
+/// Whether any of these moments is sure to be from while `r` ran.
+fn Went.meets(w: Went, r: Ran) -> bool {
+    for x in w.all {
+        if r.has_all(x.0, x.0) || r.has_all(x.1, x.1) { return true }
+        // Between the ends of a stretch there's something in every `pause`, but nothing says when.
+        for y in r.all { if x.0 < y.0 && y.1 < x.1 && since(y.0, y.1) >= w.pause { return true } }
+    }
+    false
+}
+
+/// `x` doesn't start before the last one did.
+fn Went.add(mut w: Went, x: (i64, i64), pause: u64) {
+    let n: u64 = w.all.len()
+    if n > 0 { let y: (i64, i64) = w.all[n - 1]; if x.0 <= y.1 || since(y.1, x.0) <= pause { w.all[n - 1] = (y.0, std.num.max(y.1, x.1)); return } }
+    w.all.push(x)
+}
+
+@overflow(wrap) fn since(a: i64, b: i64) -> u64 { b.to_u64() - a.to_u64() }
+
+/// Notes something about the import with this number.
+fn Recording.note_import(mut r: Recording, number: u64, a: Aside) {
+    let n: (str, str) = (IMPORT_NOTE, "$number ${a.text()}")
+    if !r.notes.contains(n) { r.notes.push(move n) }
+}
+
+/// Everything noted about the import with this number.
+fn Recording.asides(r: Recording, number: u64) -> Vec<Aside> {
+    let out: Vec<Aside> = []
+    for n in r.notes { if n.0 == IMPORT_NOTE { if read_aside(n.1) is .Some(x) { if x.0 == number { out.push(x.1.clone()) } } } }
+    out
+}
+
+/// The imports that something is noted about, whether any of their rows are here or not.
+fn Recording.noted(r: Recording) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in r.notes { if n.0 == IMPORT_NOTE { if read_aside(n.1) is .Some(x) { add_number(mut out, x.0) } } }
+    out
+}
+
+fn add_number(mut to: Vec<u64>, n: u64) { if !to.contains(n) { to.push(n) } }
+
+/// The number of the import that a channel's rows are from. What was calculated from imported rows has its own.
+fn Schema.import_number(s: Schema) -> Option<u64> { if s.derived() is .Some(d) { if d.way != .Calculated { return .Some(d.number) } }; .None }
+
+/// Whether a path has something for each name that spans go by.
+fn is_timing(path: str) -> bool { path.starts_with(TIMINGS) }
+
+/// What a field of an import is. Its counts say how many things there were at a moment.
+fn nature_of(path: str, field: str) -> Nature { if !is_timing(path) { .Value } else if field is "spans" | "errors" { .Tally } else { .Timing } }
+
+/// The imports that a channel's rows go back to, and what it says about them. `on` is its field.
+fn Recording.sources_of(r: Recording, s: Schema, on: str) -> Vec<Spring> {
+    let .Some(n) = s.import_number() else { return [] }
+    if s.is_imported() { return [Spring { import: n, nature: nature_of(s.path, on) }] }
+    let out: Vec<Spring> = []
+    for a in r.asides(n) { if a is .Of(x) { out.push(x) } }
+    out
+}

@@ -1,0 +1,35 @@
+name: bandage
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bandage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      VERSION: 0.2.0
+      SHA256: 43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # `audit` needs the base commit
+          persist-credentials: false
+      - name: Install bandage
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bandage.tar.gz" "https://github.com/anveld-dev/bandage/releases/download/v$VERSION/bandage-linux-x86_64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/bandage.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/bandage.tar.gz" -C "$RUNNER_TEMP" bandage
+      - name: Check everything
+        if: github.event_name == 'push'
+        run: '"$RUNNER_TEMP/bandage" . --format github'
+      - name: Check what the pull request changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: '"$RUNNER_TEMP/bandage" audit . --base "$BASE" --format github'

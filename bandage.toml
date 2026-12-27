@@ -1,0 +1,8 @@
+# Settings for bandage, which finds dead code, cycles, repeated code and hard-to-follow functions.
+# `bandage explain` lists every rule. Everything not set here is the default.
+
+# Copied from Blood's own pkg/lz4. Kept as it came, so it is easy to compare with a newer one.
+ignore = ["src/lz4_block.blood", "src/lz4_shared.blood"]
+
+# Autopsy and others build on the library, so a public item that nothing here uses isn't dead.
+public_packages = ["slab"]

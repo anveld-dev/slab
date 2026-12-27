@@ -1,0 +1,641 @@
+/// Questions about a recording by name, however many channels and files it is spread over.
+///
+/// These follow Rerun's rules. A value holds until the next one. Data with no clock is true all the
+/// time and beats data that has one. When two rows share a moment, the highest row ID wins, or
+/// without IDs the last one written, later files after earlier ones. A row with a `CLEAR` field
+/// ends every earlier value on its path, and on the paths below it if it says so.
+namespace slab
+
+/// Rerun's name for it. Its value says whether paths below are cleared too.
+pub const CLEAR: str = "Clear:is_recursive"
+
+/// One file of a recording, and which blocks belong to each channel. It stays on disk: only its
+/// index is in memory, unless it's tiny. `long` is how long it was when it was opened. If it's still being
+/// written, what's added after that isn't part of this. `told` is the recordings as the file has them. In `o` their
+/// notes say what their claims come to, see `delivery.blood`, so only `told` can be held against the file.
+/// `known_lost` is how many of the blocks it has lost are already noted on the recordings they were from.
+/// With `only_packs`, its header is only called bad because of damaged packs, see `leave_bad`. `blurred` says that some of
+/// it could be in doubt, see `last.blood`. `front` is only there if it's `sealed` and read from where it is.
+pub struct Part { front: Front, fd: Source, data: Vec<u8>, pub o: Opened, told: Vec<Recording>, by_channel: Vec<Vec<u64>>, clears: bool, long: u64, known_lost: u64, only_packs: bool, blurred: bool, cut: Map<u64, Cut>, shorter: u64, sealed: bool }
+
+/// A block that `leave_bad` kept only some columns of: the channel it was on, and the numbers its columns had there.
+/// The channels made for those are the last ones of a `Part`, and there are `shorter` of them.
+struct Cut { channel: u32, stay: Vec<u64> }
+
+/// Opens a file on a disk for any question.
+pub fn Part.load(path: str) -> Part needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { Part.from(Source.file(std.os.open(path, std.os.O_RDONLY, 0)?))? }
+
+/// Opens it only for questions about readings on these paths, which is quicker when there's a lot in it. To those it
+/// gives the same answers. Everything else on it looks as if it weren't there, so don't copy it or ask what it has.
+pub fn Part.load_for(path: str, paths: Vec<str>) -> Part needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { Part.from_for(Source.file(std.os.open(path, std.os.O_RDONLY, 0)?), .Some(paths.clone()))? }
+
+fn Part.from(move fd: Source) -> Part needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { Part.from_for(move fd, .None)? }
+
+fn Part.from_for(move fd: Source, only: Option<Vec<str>>) -> Part needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let size: u64 = 0
+    let Peeked { o, data, front, rows } = try { size = fd.size()?; peek(fd, size, only)? } catch {
+        std.os.Errno { code } => { Source.close(move fd); fail std.os.Errno { code } },
+        Damaged { at } => { Source.close(move fd); fail Damaged { at } },
+        Unsupported { major, features } => { Source.close(move fd); fail Unsupported { major, features } },
+    }
+    if data.len() == 0 { let p = Part.of(move fd, [], move o, move front, rows); p.long = size; return move p }
+    Source.close(move fd)
+    Part.with(Source.none(), move data, move o)
+}
+
+/// The index, and the whole file too if that's small enough to have come along. `rows` is how many there are for a proof
+/// of delivery to be about, unless that's what the index has.
+struct Peeked { o: Opened, data: Vec<u8>, front: Front, rows: Option<Counts> }
+
+fn Peeked.log(move o: Opened, move data: Vec<u8>) -> Peeked { Peeked { o: move o, data: move data, front: Front.empty(), rows: .None } }
+
+fn peek(fd: Source, size: u64, only: Option<Vec<str>>) -> Peeked needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let first: Vec<u8> = fd.fetch(0, std.num.min(size, FIRST))?
+    let sealed: bool = is_front(first)
+    let (x, r) = (Opening.new(size), Reach.for_file(fd))
+    if sealed { if by_index(fd, first, size, only)? is .Some(x) { return move x } }
+    else if first.len() == size { if spare_len(first).is_none() { return Peeked.log(open(first)?, move first) } }
+    else {
+        x.step(first, 0)?
+        x.run(true, fd, r)?
+        if x.o.clean { return Peeked.log(Opening.done(move x), []) }
+    }
+    // Either it was never finished, or the front of it is damaged and there's a spare at the end.
+    if spare_at(fd, size)? is .Some(s) { if by_index(fd, s, size, only)? is .Some(x) { x.o.good_header = false; return move x } }
+    if sealed { fail Damaged { at: 0 } }
+    x.run(false, fd, r)?
+    Peeked.log(Opening.done(move x), [])
+}
+
+/// Opens a sealed file from its index, or as much of that as was read. Nothing if it's damaged.
+fn by_index(fd: Source, first: [u8], size: u64, only: Option<Vec<str>>) -> Option<Peeked> needs { std.os.Libc, Mem } fails { std.os.Errno, Unsupported } {
+    try {
+        let c: Catalog = read_catalog(size) { from, to => fd.after(first, from, to, size)? }?
+        // How much of it is gone is only known with all of it.
+        let some: Vec<bool> = if only is .Some(paths) { if size >= c.front.stop { c.wanted(paths) } else { [true for _ in c.paths] } } else { [true for _ in c.paths] }
+        let all: bool = !some.contains(false)
+        let more: Vec<u8> = []
+        let ranges: Vec<(u64, u64)> = [(x.at, x.at + x.len) for x in c.frames(some) if x.at + x.len > first.len]
+        // From a disk, one read is quicker than many.
+        if all && ranges.len() > 1 && !fd.far { more = first.to_vec(); more.push_bytes(fd.after([], first.len, c.front.index, size)?) } else { fd.ask(ranges)? }
+        let here: [u8] = if more.len() > 0 { more.view_of() } else { first }
+        let o: Opened = c.open(some) { from, to => fd.after(here, from, to, size)? }?
+        fd.forget()
+        let rows: Option<Counts> = if all { .None } else { .Some(c.delivered()) }
+        let Catalog { front, .. } = move c
+        o.leave_out(front.missing(size))
+        .Some(Peeked { o: move o, data: [], front: move front, rows: move rows })
+    } catch { Damaged { .. } => .None, _ => ? }
+}
+
+/// Bytes `from..to`, from the ones that are here already if they're among those.
+fn Source.after(s: Source, first: [u8], from: u64, to: u64, size: u64) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if to <= first.len { return first[from..to].to_vec() }
+    if to > size { fail Damaged { at: from } }
+    s.fetch(from, to - from)?
+}
+
+/// A file that is already in memory.
+pub fn Part.new(move data: Vec<u8>) -> Part fails { Damaged, Unsupported } {
+    let r: Recovered = recover(move data)?
+    let only_packs: bool = r.o.distrust(r.faults, r.torn)
+    let Recovered { data, o, front, .. } = move r
+    let p: Part = Part.of(Source.none(), move data, move o, move front, .None)
+    p.only_packs = only_packs
+    p
+}
+
+/// Which blocks belong to each channel.
+fn Opened.by_channel(o: Opened) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..o.schemas.len() { out.push([]) }
+    for i in 0..o.blocks.len() { out[o.blocks[i].channel.to_u64()].push(i) }
+    out
+}
+
+/// Every way of listing a part needs both raw notes and claims checked
+/// against the exact list of surviving blocks.
+fn Opened.prepare_index(mut o: Opened, rows: Option<Counts>) -> (Vec<Recording>, Vec<Vec<u64>>, bool) {
+    let told: Vec<Recording> = o.recordings.clone()
+    o.settle_claims(rows)
+    let by_channel: Vec<Vec<u64>> = o.by_channel()
+    let clears: bool = false
+    for s in o.schemas { if s.role == READINGS && s.find(CLEAR).is_some() { clears = true } }
+    (move told, move by_channel, clears)
+}
+
+fn Part.with(move fd: Source, move data: Vec<u8>, move o: Opened) -> Part { Part.of(move fd, move data, move o, Front.empty(), .None) }
+
+fn Part.of(move fd: Source, move data: Vec<u8>, move o: Opened, move front: Front, rows: Option<Counts>) -> Part {
+    let (told, by_channel, clears) = o.prepare_index(rows)
+    let (long, blurred, sealed): (u64, bool, bool) = (data.len(), o.blurred(), front.on())
+    // In memory it's back to how it was before sealing.
+    if !fd.on() { front = Front.empty() }
+    Part { front: move front, fd: move fd, data: move data, o: move o, told: move told, by_channel: move by_channel, clears, long, known_lost: 0, only_packs: false, blurred, cut: Map.new(), shorter: 0, sealed }
+}
+
+/// A file still being written: no index yet, so the caller says which blocks to read.
+pub fn Part.live(move fd: std.os.Fd, id: u64, schemas: Vec<Schema>) -> Part {
+    Part { front: Front.empty(), fd: Source.file(move fd), data: [], o: Opened { id, schemas: schemas.clone(), recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }, told: [], by_channel: [], clears: false, long: 0, known_lost: 0, only_packs: false, blurred: false, cut: Map.new(), shorter: 0, sealed: false }
+}
+
+/// For tests that damage a file in memory.
+pub fn Part.peep(p: Part, at: u64, n: u64) -> Vec<u8> { p.data[at..at + n].to_vec() }
+pub fn Part.poke(mut p: Part, at: u64, v: u8) { p.data[at] = v; p.fd.opened = std.sync.next_unique_id() }
+
+pub fn Part.close(move p: Part) needs { std.os.Libc, Mem } {
+    let Part { fd, .. } = move p
+    Source.close(move fd)
+}
+
+pub fn close_all(move parts: Vec<Part>) needs { std.os.Libc, Mem } { for p in move parts { Part.close(move p) } }
+
+fn Part.bytes(p: Part, at: u64, n: u64) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if p.fd.on() {
+        p.ensure(at, at + n)?
+        let out = Vec.zeroed_u8(n)
+        let shelf: Shelf = Shelf.new()
+        p.front.read(p.fd, mut shelf, mut out.slice_mut(0, n), at)?
+        return move out
+    }
+    if at > p.data.len() || n > p.data.len() - at { fail Damaged { at } }
+    p.data[at..at + n].to_vec()
+}
+
+/// Every column of a block, read in one go.
+pub fn Part.everything(p: Part, k: Block) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let b: Vec<u8> = p.bytes(k.at, k.end() - k.at)?
+    let out: Vec<Column> = []
+    for c in p.what_stayed(b, k)? { out.push(decode_column(b, k.at, c)?) }
+    out
+}
+
+/// What to look for: a field of one path in one recording, or in a saved screen layout. `item` says which value inside the field it's
+/// about, the way a rule does. Rows come back whole, but only that value decides whether they're in doubt.
+pub struct Name { pub app: str, pub recording: str, pub path: str, pub field: str, pub is_layout: bool, pub item: str = "" }
+
+/// Another field on the same path.
+pub fn Name.at(n: Name, field: str) -> Name { Name { app: n.app.clone(), recording: n.recording.clone(), path: n.path.clone(), field: field.clone(), is_layout: n.is_layout } }
+
+/// A block that might hold part of the answer.
+@derive(Copy)
+struct Place { part: u64, block: u64, column: u64, clock: u64, still: bool, lo: i64, hi: i64 }
+
+fn places(parts: Vec<Part>, n: Name, clock: str) -> Vec<Place> { places_in(parts, (0, parts.len()), n, clock) }
+
+/// The same in the files from `some.0` up to `some.1`.
+fn places_in(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for p in some.0..some.1 { for s in 0..parts[p].o.schemas.len() { places_on(parts, p, s, n, clock, mut out) } }
+    out
+}
+
+/// The ones that `places` leaves out, because their channel isn't on this clock. They're on the first clock they have.
+fn places_off(parts: Vec<Part>, n: Name, clock: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for p in 0..parts.len() {
+        for c in 0..parts[p].o.schemas.len() {
+            let s: view Schema = parts[p].o.schemas[c]
+            if s.clocks > 0 && s.find_clock(clock).is_none() { places_on(parts, p, c, n, s.fields[0].name, mut out) }
+        }
+    }
+    out
+}
+
+/// Those on one channel.
+fn places_on(parts: Vec<Part>, p: u64, channel: u64, n: Name, clock: str, mut out: Vec<Place>) {
+    let o: view Opened = parts[p].o
+    let s: view Schema = o.schemas[channel]
+    if s.path != n.path || s.role != READINGS { return }
+    let r: view Recording = o.recordings[s.recording.to_u64()]
+    if r.name != n.recording || r.app != n.app || r.is_layout != n.is_layout { return }
+    let .Some(column) = s.find(n.field) else { return }
+    let on: Option<u64> = s.find_clock(clock)
+    // Rows that were never on this clock don't exist as far as it's concerned.
+    if s.clocks > 0 && on.is_none() { return }
+    let at: u64 = on ?? 0
+    for b in parts[p].by_channel[s.channel.to_u64()] {
+        let k: Block = o.blocks[b]
+        if o.all_null(k, column) { continue }
+        let x: Place = Place { part: p, block: b, column, clock: at, still: k.still, lo: 0, hi: 0 }
+        if !k.still { let .Some(r) = o.range(k, at) else { continue }; x.lo = r.1.to_i64(); x.hi = r.2.to_i64() }
+        out.push(x)
+    }
+}
+
+/// A list that never had anything in it yet, so what kind of thing goes in it wasn't known.
+fn hollow(f: Field) -> bool { f.kind is .List && (f.kids[0].note("arrow:type") == .Some("null") || f.kids[0].untyped()) }
+
+/// The same name can hold different kinds of values in different places. Only the first kind counts,
+/// and lists that never had anything in them, which go with every kind of list. Returns what's left,
+/// whether that's less than there was, and an empty column of that kind. Give it one place at least.
+fn of_one_kind(parts: Vec<Part>, all: Vec<Place>) -> (Vec<Place>, bool, Column) {
+    let like: Option<Column> = .None
+    let fits: Vec<bool> = []
+    let kinds: Vec<Column> = []
+    let (part, channel) = (0u64, 0u32)
+    let empty: bool = false
+    for i in 0..all.len() {
+        let o: view Opened = parts[all[i].part].o
+        let c: u32 = o.blocks[all[i].block].channel
+        // Places on one channel come one after another.
+        if i == 0 || all[i].part != part || c != channel {
+            part = all[i].part
+            channel = c
+            let f: view Field = o.schemas[c.to_u64()].fields[all[i].column]
+            empty = hollow(f)
+            kinds.push(Column.blank(f))
+            if like.is_none() && !empty { like = .Some(Column.blank(f)) }
+        }
+        fits.push(empty || (if like is .Some(l) { l.same(kinds[kinds.len() - 1]) } else { true }))
+    }
+    let kind: Column = like ?? kinds[0].clone()
+    let out: Vec<Place> = []
+    for i in 0..all.len() { if fits[i] { out.push(all[i]) } }
+    let mixed: bool = out.len() < all.len()
+    (move out, mixed, move kind)
+}
+
+/// The same lists, all of them empty or full of nulls, as lists of another kind.
+fn Column.refit(move c: Column, like: Column) -> Column {
+    if c.like().same(like.like()) { return c }
+    let out: Column = like.like()
+    if c.kids.len() == 1 && like.kids.len() == 1 { for _ in 0..c.kids[0].len() { out.kids[0].push_null() } }
+    out.ends = std.mem.take(mut c.ends)
+    out.valid = std.mem.take(mut c.valid)
+    out.repr = c.repr
+    out.repr_n = c.repr_n
+    out.repr_a = c.repr_a
+    out.repr_b = c.repr_b
+    out
+}
+
+/// Where a row comes in the order of things: its time, its ID, then where it was written.
+@derive(Copy)
+struct Rank { t: i64, hi: u64, lo: u64, place: u64, row: u64 }
+
+fn Rank.after(a: Rank, b: Rank) -> bool {
+    if a.t != b.t { return a.t > b.t }
+    if a.hi != b.hi { return a.hi > b.hi }
+    if a.lo != b.lo { return a.lo > b.lo }
+    if a.place != b.place { return a.place > b.place }
+    a.row > b.row
+}
+
+/// A value, when it was given, and whether it holds for the whole recording. `value` has one row. `doubt` if another one could
+/// have been the last at that moment, see `last.blood`. Whoever shows it has to say so.
+pub struct Found { pub time: i64, pub still: bool, pub value: Column, pub doubt: bool = false }
+
+/// The row that answers a question, before anything in it is unpacked.
+@derive(Copy)
+struct Hit { rank: Rank, from: Place }
+
+fn Hit.value(h: Hit, parts: Vec<Part>, mut kit: Kit) -> Column needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = kit.open(parts, h.from.part, h.from.block)?
+    let l: Loaded = parts[h.from.part].pull(mut g, [h.from.column], [(h.rank.row, h.rank.row + 1)], false, mut kit)?
+    let v: Column = l.rows_of(kit, l.tops[0], h.rank.row, h.rank.row + 1)
+    kit.close(move g, move l)
+    v
+}
+
+/// First numeric value in the hit row, read in place without allocating a Column.
+fn Hit.number(h: Hit, parts: Vec<Part>, mut kit: Kit) -> Option<u64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = kit.open(parts, h.from.part, h.from.block)?
+    let l: Loaded = parts[h.from.part].pull(mut g, [h.from.column], [(h.rank.row, h.rank.row + 1)], false, mut kit)?
+    let v: Option<u64> = number_in(kit, l, l.tops[0], h.rank.row)
+    kit.close(move g, move l)
+    v
+}
+
+@overflow(wrap)
+fn number_in(kit: Kit, l: Loaded, c: u64, i: u64) -> Option<u64> {
+    let x: Bit = l.bits[c]
+    if x.valid.from > 0 && kit.at(x.valid)[i] == 0 { return .None }
+    if x.kind is .List {
+        let (a, b) = if x.repr == REPR_UNIFORM { (i * x.repr_a, (i + 1) * x.repr_a) }
+            else if x.ends.from > 0 { let e: [u8] = kit.at(x.ends); (if i == 0 { 0 } else { u32_at(e, i - 1).to_u64() }, u32_at(e, i).to_u64()) }
+            else { return .None }
+        return if a == b { .None } else { number_in(kit, l, c + 1, a) }
+    }
+    let w: u64 = x.kind.width()
+    if w == 0 { return .None }
+    if x.repr == REPR_CONST { return .Some(low_mask(x.repr_a, w)) }
+    if x.repr == REPR_LINEAR { return .Some(low_mask(x.repr_a + x.repr_b * i, w)) }
+    .Some(bits_at(kit.slice(x, i * w, (i + 1) * w), 0, w))
+}
+
+/// The value at time `t`: the last one given at or before it, unless it was cleared since. Reads as
+/// few blocks as it can, and only the columns it needs.
+///
+/// `from_above` says whether to honour a clear on a path above, when it says it reaches down. One
+/// with no clock only reaches older values that have none either.
+pub fn latest(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool) -> Option<Found> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    latest_in(parts, mut kit, n, clock, t, from_above)?
+}
+
+/// The same, with memory that's kept from one question to the next.
+pub fn latest_in(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, t: i64, from_above: bool) -> Option<Found> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let .Some(h) = last_seen(parts, mut kit, n, clock, t, from_above)? else { return .None }
+    let doubt: bool = may_blur(parts) && blur_between(parts, n, clock, from_above, h.rank.t, h.rank.t, mut kit)?.any()
+    .Some(Found { time: h.rank.t, still: h.from.still, value: h.value(parts, mut kit)?, doubt })
+}
+
+/// Where that value is, before anything in it is unpacked.
+fn last_seen(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, t: i64, from_above: bool) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let .Some(h) = last_row(parts, mut kit, n, clock, t, .Any)? else { return .None }
+    let clears: bool = false
+    for p in parts { clears = clears || p.clears }
+    if clears && n.field != CLEAR {
+        let above: Name = n.at(CLEAR)
+        let own: bool = true
+        loop {
+            // Above, only clears that reach down matter. A later one that doesn't can't undo them.
+            if last_row(parts, mut kit, above, clock, t, if own { .Any } else if h.from.still { .StillYes } else { .ClockedYes })? is .Some(c) {
+                let newer: bool = h.rank.after(c.rank)
+                let hidden: bool = if c.from.still { !(h.from.still && newer) } else { !h.from.still && !newer }
+                if hidden { return .None }
+            }
+            if !from_above { break }
+            own = false
+            let .Some(up) = parent(above.path) else { break }
+            above.path = up
+        }
+    }
+    .Some(h)
+}
+
+/// Whether row `i`'s first bool, however deeply listed, is true.
+fn says_yes(c: Column, i: u64) -> bool {
+    if c.is_null(i) { return false }
+    if c.kind is .List { let (a, b) = c.span(i); return a < b && says_yes(c.kids[0], a) }
+    if c.kind is .Fixed { return says_yes(c.kids[0], i * c.size.to_u64()) }
+    c.kind is .Bool && c.bits(i) == 1
+}
+
+/// The path above, down to `/`. Rerun's own paths, which start with `/__`, are left out of that. A
+/// slash after a backslash is part of a name.
+fn parent(path: str) -> Option<str> {
+    let b: [u8] = std.bytes.of_str(path)
+    let cut: u64 = b.len
+    while cut > 0 && (b[cut - 1] != 47 || escaped(b, cut - 1)) { cut -= 1 }
+    if cut == 0 || b.len <= 1 { return .None }
+    if cut == 1 { return if b.len > 2 && b[1] == 95 && b[2] == 95 { .None } else { .Some("/") } }
+    let up: Option<str> = try std.text.from_utf8_slice(b[0..cut - 1])
+    up
+}
+
+/// Whether an odd number of backslashes comes before byte `at`.
+fn escaped(b: [u8], at: u64) -> bool {
+    let odd: bool = false
+    let i: u64 = at
+    while i > 0 && b[i - 1] == 92 { odd = !odd; i -= 1 }
+    odd
+}
+
+/// Which rows count: any with a value, or only those whose value is true, with or without a clock.
+@derive(Copy, Eq)
+enum Want { Any, ClockedYes, StillYes }
+
+/// The last row at or before `t` with a value.
+fn last_row(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, t: i64, want: Want) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    last_of(parts, mut kit, places(parts, n, clock), t, want)?
+}
+
+/// Whether row `i`'s first bool, however deeply listed, is true, in place on a `Loaded`.
+fn says_yes_in(kit: Kit, l: Loaded, c: u64, i: u64) -> bool {
+    let x: Bit = l.bits[c]
+    if x.valid.from > 0 && kit.at(x.valid)[i] == 0 { return false }
+    if x.kind is .List {
+        let (a, b) = if x.repr == REPR_UNIFORM { (i * x.repr_a, (i + 1) * x.repr_a) }
+            else if x.ends.from > 0 { let e: [u8] = kit.at(x.ends); (if i == 0 { 0 } else { u32_at(e, i - 1).to_u64() }, u32_at(e, i).to_u64()) }
+            else { return false }
+        return a < b && says_yes_in(kit, l, c + 1, a)
+    }
+    if x.kind is .Fixed { return says_yes_in(kit, l, c + 1, i * x.size.to_u64()) }
+    if !(x.kind is .Bool) { return false }
+    if x.repr == REPR_CONST { return x.repr_a == 1 }
+    kit.slice(x, i, i + 1)[0] == 1
+}
+
+/// Whether every row of this column is guaranteed to say yes without unpacking it.
+fn all_yes(c: ColumnInfo) -> bool {
+    if c.has_nulls { return false }
+    if c.kind is .Bool { return c.tag == CONST && c.a == 1 && c.size == 0 }
+    if c.kind is .List { return c.tag == CONST && c.a >= 1 && c.size == 0 && c.kids.len() == 1 && c.a * c.count.to_u64() == c.kids[0].count.to_u64() && all_yes(c.kids[0]) }
+    if c.kind is .Fixed { return c.each >= 1 && c.kids.len() == 1 && c.each.to_u64() * c.count.to_u64() == c.kids[0].count.to_u64() && all_yes(c.kids[0]) }
+    false
+}
+
+fn last_of(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, t: i64, want: Want) -> Option<Hit> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let only_yes: bool = want != .Any
+    let still: bool = want == .StillYes
+    for x in all { if x.still && !only_yes { still = true } }
+    // Start with the block that could hold the latest row, and stop once no other could beat it.
+    let order: Vec<Key> = []
+    for i in 0..all.len() {
+        if all[i].still != still || (!still && all[i].lo > t) { continue }
+        order.push(Key { t: if still { 0 } else { std.num.min(all[i].hi, t) }, i })
+    }
+    order.sort_by { a, b => if a.t == b.t { b.i.cmp(a.i) } else { b.t.cmp(a.t) } }
+    let any_clears: bool = false
+    for pt in parts { any_clears = any_clears || pt.clears }
+    let best: Option<Hit> = .None
+    for oi in 0..order.len() {
+        let c: Key = order[oi]
+        if best is .Some(b) { if c.t < b.rank.t { break } }
+        let x: Place = all[c.i]
+        let p: view Part = parts[x.part]
+        let k: Block = p.o.blocks[x.block]
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        let rows: u64 = k.rows.to_u64()
+        let g: Page = kit.open(parts, x.part, x.block)?
+        // Single-row static block with no other blocks and no clears: skip reading row IDs.
+        if still && !only_yes && !any_clears && order.len() == 1 && rows == 1 && !kit.gaps(g, x.column) {
+            best = .Some(Hit { rank: Rank { t: 0, hi: 0, lo: 0, place: (x.part << 32) + x.block, row: 0 }, from: x })
+            kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] })
+            break
+        }
+        // Which rows have a value, and when. What the values are can wait.
+        let real: Vec<u8> = []
+        if only_yes {
+            if g.home > 0 || !all_yes(g.cols[x.column]) {
+                let v: Loaded = p.pull(mut g, [x.column], [], false, mut kit)?
+                for i in 0..rows { real.push(if says_yes_in(kit, v, v.tops[0], i) { 1 } else { 0 }) }
+                kit.free(v)
+            }
+        } else { real = p.reals(mut g, x.column, mut kit)? }
+        let sorted: bool = !still && kit.sorted(g, x.clock)
+        let clks: u64 = s.clocks.to_u64()
+        if sorted {
+            let l: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+            let to: u64 = if t == std.i64.MAX { rows } else { kit.lower_bit(l, 0, t + 1) }
+            while to > 0 && real.len() > 0 && real[to - 1] == 0 { to -= 1 }
+            let from: u64 = if to == 0 { 0 } else { kit.lower_bit(l, 0, kit.bit_u64(l, 0, to - 1).to_i64()) }
+            if from < to {
+                let at: i64 = kit.bit_u64(l, 0, to - 1).to_i64()
+                let tie_other: bool = any_clears || (if best is .Some(b) { b.rank.t == at } else { false }) || (oi + 1 < order.len() && order[oi + 1].t >= at)
+                if !s.ids || (to - from == 1 && !tie_other) {
+                    let r: Rank = Rank { t: at, hi: 0, lo: 0, place: (x.part << 32) + x.block, row: to - 1 }
+                    if best is .Some(b) { if r.after(b.rank) { best = .Some(Hit { rank: r, from: x }) } } else { best = .Some(Hit { rank: r, from: x }) }
+                    kit.close(move g, move l)
+                    if !tie_other { break }
+                    continue
+                }
+                let ids: Loaded = p.pull(mut g, [clks, clks + 1], [], false, mut kit)?
+                for i in from..to {
+                    if real.len() > 0 && real[i] == 0 { continue }
+                    let r: Rank = Rank { t: at, hi: kit.bit_u64(ids, 0, i), lo: kit.bit_u64(ids, 1, i), place: (x.part << 32) + x.block, row: i }
+                    if best is .Some(b) { if !r.after(b.rank) { continue } }
+                    best = .Some(Hit { rank: r, from: x })
+                }
+                kit.free(ids)
+            }
+            kit.close(move g, move l)
+            continue
+        }
+        let want_cols: Vec<u64> = []
+        if !still { want_cols.push(x.clock) }
+        if s.ids { want_cols.push(clks); want_cols.push(clks + 1) }
+        let l: Loaded = p.pull(mut g, want_cols, [], false, mut kit)?
+        let first_id: u64 = if still { 0 } else { 1 }
+        for i in 0..rows {
+            if real.len() > 0 && real[i] == 0 { continue }
+            let at: i64 = if still { 0 } else { kit.bit_u64(l, 0, i).to_i64() }
+            if at > t && !still { continue }
+            let r: Rank = Rank { t: at, hi: if s.ids { kit.bit_u64(l, first_id, i) } else { 0 }, lo: if s.ids { kit.bit_u64(l, first_id + 1, i) } else { 0 }, place: (x.part << 32) + x.block, row: i }
+            if best is .Some(b) { if !r.after(b.rank) { continue } }
+            best = .Some(Hit { rank: r, from: x })
+        }
+        kit.close(move g, move l)
+    }
+    best
+}
+
+/// Every value given in `from <= clock < to`, oldest first: the clock, then the value. If the field
+/// has values with no clock, the last of those instead, on its own. Clears change nothing here. A
+/// row that's in two of the files, going by its ID, comes back once.
+pub fn between(parts: Vec<Part>, n: Name, clock: str, from: i64, to: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    between_in(parts, mut kit, n, clock, from, to)?
+}
+
+/// The same, with memory that's kept from one question to the next.
+pub fn between_in(parts: Vec<Part>, mut kit: Kit, n: Name, clock: str, from: i64, to: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let every: Vec<Place> = places(parts, n, clock)
+    if every.len() == 0 { return .None }
+    let (all, _, like) = of_one_kind(parts, every)
+    for x in all {
+        if !x.still { continue }
+        let .Some(f) = last_of(parts, mut kit, all, 0, .Any)? else { return .None }
+        return .Some(Rows { n: 1, cols: [f.value(parts, mut kit)?.refit(like)], still: true, blur: blur_of(parts, n, clock, false, mut kit)? })
+    }
+    let out: Rows = rows_at(parts, mut kit, all, like, from, to)?
+    if to > from { out.blur = blur_between(parts, n, clock, false, from, if to == std.i64.MAX { to } else { to - 1 }, mut kit)? }
+    .Some(move out)
+}
+
+/// The same from blocks that were chosen already. All of them have a clock, and their values are of the kind `like` is.
+/// Without IDs, what was written last happened last. A path can have several channels, and their blocks come in turns.
+fn rows_at(parts: Vec<Part>, mut kit: Kit, all: [Place], like: Column, from: i64, to: i64) -> Rows needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Rows = Rows { n: 0, cols: [Column.new(.I64), like.clone(), Column.new(.U64), Column.new(.U64)], still: false }
+    let order: Vec<Place> = all.to_vec()
+    order.sort_by { a, b => if a.part != b.part { a.part.cmp(b.part) } else { a.block.cmp(b.block) } }
+    for x in order {
+        if x.hi < from || !before(x.lo, to) { continue }
+        let p: view Part = parts[x.part]
+        let k: Block = p.o.blocks[x.block]
+        let s: view Schema = p.o.schemas[k.channel.to_u64()]
+        let g: Page = kit.open(parts, x.part, x.block)?
+        let has: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+        let tl: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+        let runs: Vec<(u64, u64)> = kit.hits_bit(tl, 0, kit.sorted(g, x.clock), from, to)
+        kit.free(tl)
+        if has.len() > 0 { runs = only_real(runs, has) }
+        if runs.len() == 0 { kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] }); continue }
+        let want: Vec<u64> = [x.clock, x.column]
+        if s.ids { want.push(s.clocks.to_u64()); want.push(s.clocks.to_u64() + 1) }
+        let whole: bool = runs.len() == 1 && runs[0].0 == 0 && runs[0].1 == k.rows.to_u64()
+        let some: Vec<(u64, u64)> = if whole { [] } else { runs.clone() }
+        let l: Loaded = p.pull(mut g, want, some, false, mut kit)?
+        for r in runs {
+            out.cols[0].append(l.rows_of(kit, l.tops[0], r.0, r.1), 0, r.1 - r.0)
+            let v: Column = l.rows_of(kit, l.tops[1], r.0, r.1).refit(like)
+            out.cols[1].append(v, 0, r.1 - r.0)
+            if s.ids {
+                out.cols[2].append(l.rows_of(kit, l.tops[2], r.0, r.1), 0, r.1 - r.0)
+                out.cols[3].append(l.rows_of(kit, l.tops[3], r.0, r.1), 0, r.1 - r.0)
+            } else { for _ in r.0..r.1 { out.cols[2].push_bits(0); out.cols[3].push_bits(0) } }
+            out.n += r.1 - r.0
+        }
+        kit.close(move g, move l)
+    }
+    readings_in_order(move out)
+}
+
+/// Sort by time and then row ID, retaining each identified row only once.
+/// With no IDs, every reading counts even if its value and time repeat.
+priv fn readings_in_order(move out: Rows) -> Rows {
+    let all: Vec<RowTurn> = Vec.with_capacity<RowTurn>(out.n)
+    for i in 0..out.n { all.push(RowTurn { t: out.time(i), hi: out.cols[2].bits(i), lo: out.cols[3].bits(i), i }) }
+    let sorted: Vec<RowTurn> = runs_merged(move all)
+    let keys: Vec<Key> = Vec.with_capacity<Key>(sorted.len())
+    let moved: bool = false
+    for k in 0..sorted.len() {
+        let x: RowTurn = sorted[k]
+        if k > 0 && (x.hi != 0 || x.lo != 0) && !x.after(sorted[k - 1]) { continue }
+        moved = moved || x.i != keys.len()
+        keys.push(Key { t: x.t, i: x.i })
+    }
+    out.cols.truncate(2)
+    if moved || keys.len() < out.n { for c in 0..2u64 { out.cols[c] = out.cols[c].reorder(keys) } }
+    out.n = keys.len()
+    out.cols[1].valid.clear()
+    out
+}
+
+/// A row's place among readings: its time, then its ID. `i` is where it was found.
+@derive(Copy)
+struct RowTurn { t: i64, hi: u64, lo: u64, i: u64 }
+
+@inline(always) fn RowTurn.after(a: RowTurn, b: RowTurn) -> bool { a.t > b.t || (a.t == b.t && (a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo))) }
+
+/// Sorted, keeping the order found on a tie. Blocks are mostly in order inside, so this looks for the
+/// stretches that already are and merges neighbours until one is left.
+fn runs_merged(move all: Vec<RowTurn>) -> Vec<RowTurn> {
+    let n: u64 = all.len()
+    let ends: Vec<u64> = []
+    for i in 1u64..std.num.max(1u64, n) { if all[i - 1].after(all[i]) { ends.push(i) } }
+    ends.push(n)
+    while ends.len() > 1 {
+        let out: Vec<RowTurn> = Vec.with_capacity<RowTurn>(n)
+        let left: Vec<u64> = []
+        let from: u64 = 0
+        let k: u64 = 0
+        while k < ends.len() {
+            let (a, mid) = (from, ends[k])
+            let end: u64 = if k + 1 < ends.len() { ends[k + 1] } else { mid }
+            let b: u64 = mid
+            while a < mid && b < end {
+                if all[a].after(all[b]) { out.push(all[b]); b += 1 } else { out.push(all[a]); a += 1 }
+            }
+            while a < mid { out.push(all[a]); a += 1 }
+            while b < end { out.push(all[b]); b += 1 }
+            left.push(end)
+            from = end
+            k += 2
+        }
+        all = move out
+        ends = move left
+    }
+    all
+}
+
+/// Like `latest`, but with every value given at that same last moment, in order. Several things can
+/// be written to one path at once, such as all the joints of a robot. The clock, then the values.
+pub fn latest_all(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let kit: Kit = Kit.new()
+    let .Some(h) = last_seen(parts, mut kit, n, clock, t, from_above)? else { return .None }
+    if h.from.still { return .Some(Rows { n: 1, cols: [h.value(parts, mut kit)?], still: true, blur: blur_of(parts, n, clock, from_above, mut kit)? }) }
+    between(parts, n, clock, h.rank.t, if h.rank.t == std.i64.MAX { h.rank.t } else { h.rank.t + 1 })?
+}

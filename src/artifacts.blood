@@ -1,0 +1,143 @@
+/// Recordings, evidence and case manifests need the same file identity and
+/// publication rules. A folder lock covers a complete read/append operation.
+namespace slab.artifacts
+
+pub fn hex(b: [u8]) -> str {
+    let out: str = ""
+    for x in b { std.text.push_hex_u64(mut out, x.to_u64(), 2) }
+    out
+}
+
+priv const STEP: u64 = 1_048_576
+
+pub fn hash_of(fd: std.os.Fd) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    hash_while(fd) { _ => true }? ?? ("", 0)
+}
+
+/// The same, unless `go_on` says to stop. It hears how many bytes each step read. Then there's no hash.
+fn hash_while(fd: std.os.Fd, go_on: |u64| -> bool) -> Option<(str, u64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STEP)
+    let at: u64 = 0
+    loop {
+        b.clear()
+        let n: u64 = std.sys.Fs.read_at(fd, at, STEP, mut b)?
+        if n == 0 { break }
+        h.update(b)
+        at += n
+        if !go_on(n) { return .None }
+    }
+    .Some((hex(h.finish()), at))
+}
+
+/// The hash of a file, which is what `sha256sum` says too.
+pub fn hash_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    hash_of(fd)?.0
+}
+
+/// Hold a directory lock until the caller closes the descriptor.
+pub fn lock(dir: str) -> std.os.Fd needs { std.os.Libc } fails { slab.Refused } {
+    lock_mode(dir, .Exclusive)?
+}
+
+/// A viewer keeps the draft on screen if someone else is editing. Waiting
+/// for a process that may have been suspended would hang the keyboard.
+pub fn lock_now(dir: str) -> std.os.Fd needs { std.os.Libc } fails { slab.Refused } {
+    lock_mode(dir, .ExclusiveNonBlocking)?
+}
+
+fn lock_mode(dir: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.os.Libc } fails { slab.Refused } {
+    let fd: std.os.Fd = std.os.open(dir, std.os.O_RDONLY | std.os.o_directory(), 0) catch { _ => { fail slab.Refused { why: "Can't open the folder $dir." } } }
+    errdefer std.os.close_quiet(move fd)
+    // Updating a finding or manifest requires a serialized read and
+    // append. On a filesystem without locking, readers can still verify it.
+    std.os.flock(fd, mode) catch { std.os.Errno { code } => { fail slab.Refused { why: "Can't lock $dir for editing. ${std.os.Errno { code }.message()}." } } }
+    fd
+}
+
+/// Makes a file that isn't there yet. It gets its name once it's whole, and never takes the place of another.
+pub fn create(path: str, b: [u8]) needs { std.sys.Random, std.os.Libc } fails { slab.Refused, std.os.Errno } {
+    let draft: str = "$path.${hex(std.sys.Random.bytes(6)?)}.part"
+    write_new(draft, b, true)?
+    defer std.os.unlink_quiet(draft)
+    std.os.link(draft, path) catch { std.os.Errno { code } => {
+        if code == std.os.EEXIST { fail taken(path) }
+        // Some disks don't have links. Then it's made in place, and still only if it's not there.
+        write_new(path, b, true) catch { std.os.Errno { code: c } => { if c == std.os.EEXIST { fail taken(path) }; fail std.os.Errno { code: c } } }
+    } }
+    std.os.sync_dir(slab.folder_of(path)) catch { std.os.Errno { code } => {
+        if code != std.os.ENOTSUP && code != std.os.EINVAL {
+            fail slab.Refused { why: "Created $path, but couldn't sync its directory. ${std.os.Errno { code }.message()}." }
+        }
+    } }
+}
+
+fn taken(path: str) -> slab.Refused { slab.Refused { why: "$path is there already, so nothing was written." } }
+
+fn write_new(path: str, b: [u8], durable: bool) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420)?
+    errdefer std.os.unlink_quiet(path)
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, b)?
+    if durable { std.os.sync(fd)? }
+}
+
+/// Prepare a group of new artifacts before making any of their public names
+/// visible. Each link is atomic and exclusive. On a caught failure, roll back
+/// this writer's links. This isn't an atomic filesystem transaction across a
+/// crash. Publish indexes last, so readers know when a group is ready.
+pub struct Bundle { files: Vec<Pending>, committed: bool }
+struct Pending { draft: str, target: str, identity: Option<std.sys.FileId>, visible: bool }
+
+pub fn Bundle.new() -> Bundle { Bundle { files: [], committed: false } }
+
+pub fn Bundle.stage(mut group: Bundle, path: str, bytes: [u8], durable: bool) needs { std.sys.Random, std.sys.Fs, std.os.Libc } fails { slab.Refused, std.os.Errno, std.sys.IoError } {
+    if group.committed { fail slab.Refused { why: "These files have already been published." } }
+    if std.sys.Fs.exists(path)? { fail taken(path) }
+    let draft = std.path.join(slab.folder_of(path), ".autopsy-${hex(std.sys.Random.bytes(16)?)}.part")
+    write_new(draft, bytes, durable) catch { std.os.Errno { code } => {
+        fail slab.Refused { why: "Can't stage $path. ${std.os.Errno { code }.message()}." }
+    } }
+    errdefer std.os.unlink_quiet(draft)
+    let st = std.sys.Fs.stat(draft)?
+    group.files.push(Pending { draft: move draft, target: path.clone(), identity: st.file_id(), visible: false })
+}
+
+pub fn Bundle.publish(mut group: Bundle) needs { std.os.Libc } fails { slab.Refused } {
+    if group.committed { return }
+    for i in 0..group.files.len() {
+        std.os.link(group.files[i].draft, group.files[i].target) catch { std.os.Errno { code } => {
+            if code == std.os.EEXIST { fail taken(group.files[i].target) }
+            fail slab.Refused { why: "Can't publish ${group.files[i].target}. ${std.os.Errno { code }.message()}. This output needs hard links." }
+        } }
+        group.files[i].visible = true
+    }
+    let previous = ""
+    for f in group.files {
+        let dir = slab.folder_of(f.target)
+        if dir != previous {
+            std.os.sync_dir(dir) catch { std.os.Errno { code } => {
+                if code != std.os.ENOTSUP && code != std.os.EINVAL { fail slab.Refused { why: "Can't sync $dir. ${std.os.Errno { code }.message()}." } }
+            } }
+            previous = move dir
+        }
+    }
+    group.committed = true
+}
+
+/// A user or concurrent exporter may have replaced an entry. Only touch
+/// paths still pointing at the file this bundle originally created.
+fn Pending.remove_own(f: Pending, path: str) needs { std.sys.Fs, std.os.Libc } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        if f.identity.is_some() && st.file_id() == f.identity { std.os.unlink_quiet(path) }
+    }
+}
+
+pub fn Bundle.close(move group: Bundle) needs { std.sys.Fs, std.os.Libc } {
+    for f in group.files {
+        if !group.committed && f.visible { f.remove_own(f.target) }
+        f.remove_own(f.draft)
+    }
+}

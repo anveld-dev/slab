@@ -1,0 +1,264 @@
+/// The commands, from what's typed to what's said and what's on the disk.
+namespace slab
+
+/// Runs a command, and gives back its exit code and all it said.
+fn typed_in(a: Vec<str>) -> (u8, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        let code: Option<u8> = slab.bench.tools.command(a)
+        (code ?? 99, "${std.sys.Stdio.Capture.stdout_text()?}${std.sys.Stdio.Capture.stderr_text()?}")
+    }
+}
+
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { let out: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(dir)?]; out.sort(); out }
+
+fn moment_or(text: str, unit: str, first: i64) -> i64 { slab.read_time(text, unit, first) catch { _ => -77 } }
+
+test "times as people write them" {
+    let good: Vec<(str, i64)> = [("12.5s", 12_500_000_000i64), ("250ms", 250_000_000), ("1m30s", 90_000_000_000), ("2h", 7_200_000_000_000), ("1h1m1.5s", 3_661_500_000_000), ("3us", 3000), ("3µs", 3000), ("7ns", 7), ("-2s", -2_000_000_000), ("+2s", 2_000_000_000), (".5s", 500_000_000), ("5.s", 5_000_000_000), ("0s", 0), ("1.0000000019s", 1_000_000_001), ("4611686018s", 4_611_686_018_000_000_000)]
+    for g in good { assert length_of(g.0) == .Some(g.1) }
+    for b in ["", "s", "-", "+", "1", "1.2.3s", "30s1m", "1s2s", "1x", "1 s", ".s", "1e3s", "99999999999s", "9999999999999999999999h", "1s-2ms", "--1s"] { assert length_of(b).is_none() }
+
+    // A clock that only counts.
+    assert moment_or("12", COUNT, 5) == 12 && moment_or("-3", COUNT, 5) == -3 && moment_or("+3", COUNT, 5) == 8 && moment_or("12s", COUNT, 5) == -77 && moment_or("2020-01-01", COUNT, 5) == -77
+    // One that starts from something of its own.
+    assert moment_or("12", ELAPSED, 5) == 12 && moment_or("2s", ELAPSED, 5) == 2_000_000_000 && moment_or("+2s", ELAPSED, 5) == 2_000_000_005 && moment_or("-1s", ELAPSED, 5) == -1_000_000_000
+    assert moment_or("1.5", ELAPSED, 5) == -77 && moment_or("2020-01-01", ELAPSED, 5) == -77 && moment_or("soon", ELAPSED, 5) == -77 && moment_or("", ELAPSED, 5) == -77
+    // One that knows what day it is. This is 2025-09-02 20:27:14.5 in UTC.
+    let at: i64 = 1_756_844_834_500_000_000
+    for x in ["2025-09-02 20:27:14.5", "2025-09-02T20:27:14.5Z", "2025-09-02 22:27:14.5+02:00", "20:27:14.5", "1756844834500000000", "+0s", "0s", " 0s "] { assert moment_or(x, UNIX, at) == at }
+    assert moment_or("2s", UNIX, at) == at + 2_000_000_000 && moment_or("20:28", UNIX, at) == at + 45_500_000_000
+    assert moment_or("2025-09-03", UNIX, at) == 1_756_857_600_000_000_000 && moment_or("2025-09-03 00:00", UNIX, at) == 1_756_857_600_000_000_000
+    // Earlier in the day than the start means the day after.
+    assert moment_or("00:00:01", UNIX, at) == 1_756_857_601_000_000_000
+    for x in ["2025-13-01", "2025-09-02 25:00", "25:00", "2025-09", "20:27:14 pm", "9223372036854775807ns1"] { assert moment_or(x, UNIX, at) == -77 }
+    assert moment_or("+9s", ELAPSED, std.i64.MAX - 5) == -77 && moment_or("-9s", UNIX, std.i64.MIN + 5) == -77
+
+    // What's shown can be typed.
+    for t in [0i64, 1, -1, 999_999_999, 1_000_000_000, -1_500_000_000, 86_400_000_000_123] { assert moment_or(show_time(t, ELAPSED), ELAPSED, 0) == t && moment_or(show_time(t, COUNT), COUNT, 0) == t }
+    for t in [at, at + 1, 0, -1] { assert moment_or(show_time(t, UNIX), UNIX, at) == t }
+    assert show_length(-1_500_000_000) == "-1.5s" && show_length(1) == "0.000000001s" && show_length(std.i64.MIN) == "-9223372036.854775808s"
+}
+
+test "splitting and combining from the command line" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 3
+        let run: str = "$dir/run.slab"
+        std.sys.Fs.write(run, little(1, ["a"], false, mut seed)?)?
+        let was: Vec<str> = texts(lines_at(run)?)
+        // Rows are at 0, 10, 20 and so on up to 1990, on three paths.
+        let r: (u8, str) = typed_in(["split", "$run", "-o", "$dir/p", "--parts", "4"])?
+        assert r.0 == 0 && r.1.starts_with("Cut $run into 4 parts by t:\n") && r.1.contains("run_1.slab  from 0s  ") && r.1.contains("153 rows") && r.1.contains("9 of those rows are from before the part starts")
+        assert names_in("$dir/p")? == ["run_1.slab", "run_2.slab", "run_3.slab", "run_4.slab"]
+        let r: (u8, str) = typed_in(["combine", "$dir/p/run_3.slab", "$dir/p/run_1.slab", "$dir/p/run_4.slab", "$dir/p/run_2.slab", "-o", "$dir/back.slab"])?
+        assert r.0 == 0 && r.1.starts_with("Combined 4 files into $dir/back.slab: 1 recording, 600 rows, ") && texts(lines_at("$dir/back.slab")?) == was
+
+        // At given times, in any order, and the same one twice.
+        let r: (u8, str) = typed_in(["split", "$run", "-o", "$dir/q", "--at=1000", "--at", "15ns", "--at", "15"])?
+        assert r.0 == 0 && names_in("$dir/q")?.len() == 3
+        let parts: Vec<Vec<SaidRow>> = [lines_at("$dir/q/run_$i.slab")? for i in 1u64..4]
+        assert parts[0].len() == 6 && [x.early for x in parts[1]].len() == 98 * 3 + 3 && parts[2].len() == 300
+        // Something that's new at the very start of a part needs nothing from before it.
+        for x in parts[2] { assert !x.early }
+        // Every so often.
+        assert typed_in(["split", "$run", "-o", "$dir/e", "--every", "500ns"])?.0 == 0 && names_in("$dir/e")?.len() == 4
+        assert lines_at("$dir/e/run_1.slab")?.len() == 150
+        // More than nine get names that sort right.
+        assert typed_in(["split", "$run", "-o", "$dir/n", "-n", "12", "--bare"])?.0 == 0 && names_in("$dir/n")?[0] == "run_01.slab" && names_in("$dir/n")?[11] == "run_12.slab"
+        let n: u64 = 0
+        for f in names_in("$dir/n")? { n += lines_at("$dir/n/$f")?.len() }
+        assert n == 600
+        // Each a recording of its own.
+        assert typed_in(["split", "$run", "-o", "$dir/r", "--parts", "2", "--rename"])?.0 == 0
+        assert typed_in(["combine", "$dir/r/run_1.slab", "$dir/r/run_2.slab", "-o", "$dir/r/both.slab"])?.1.contains("2 recordings, 603 rows")
+        let p: Part = Part.load("$dir/r/both.slab")?
+        defer Part.close(move p)
+        assert [x.name.clone() for x in p.o.recordings if !x.is_layout] == ["a-1", "a-2"] && p.o.recordings.len() == 3
+
+        // What's there already is left alone, unless told.
+        let old: Vec<u8> = std.sys.Fs.read("$dir/p/run_1.slab")?
+        let r: (u8, str) = typed_in(["split", "$run", "-o", "$dir/p", "--parts", "4"])?
+        assert r.0 == 1 && r.1 == "$dir/p/run_1.slab is already there. To write over it, add --replace.\n" && std.sys.Fs.read("$dir/p/run_1.slab")? == old
+        assert typed_in(["split", "$run", "-o", "$dir/p", "--parts", "4", "--replace"])?.0 == 0 && std.sys.Fs.read("$dir/p/run_1.slab")? != old
+        // Writing over the file itself is fine when it's asked for by name.
+        assert typed_in(["combine", "$dir/back.slab", "-o", "$dir/back.slab", "--replace"])?.0 == 0 && texts(lines_at("$dir/back.slab")?) == was
+        // But not when it's only that the names turn out the same.
+        std.sys.Fs.write("$dir/run_1.slab", little(2, ["a"], true, mut seed)?)?
+        let r: (u8, str) = typed_in(["split", "$run", "$dir/run_1.slab", "-o", "$dir", "--parts", "2", "--replace"])?
+        assert r.0 == 1 && r.1.contains("That would write over $dir/run_1.slab, which it's made from.") && std.sys.Fs.read("$dir/run_1.slab")? == little_again(2)?
+
+        // Mistakes say what to do, and write nothing.
+        let wrong: Vec<(Vec<str>, u8, str)> = [
+            (["split"], 2, "slab split RECORDING... -o FOLDER"),
+            (["split", "$run"], 2, "Say which folder to put the parts in, with -o FOLDER."),
+            (["split", "-o", "$dir/z", "--parts", "2"], 2, "Say which recording to split."),
+            (["split", "$run", "-o", "$dir/z"], 2, "Say where to cut, with --at, --parts or --every."),
+            (["split", "$run", "-o", "$dir/z", "--parts", "2", "--at", "5"], 2, "Use only one of --at, --parts and --every."),
+            (["split", "$run", "-o", "$dir/z", "--parts", "two"], 2, "--parts needs a whole number, not `two`."),
+            (["split", "$run", "-o", "$dir/z", "--parts", "0"], 1, "Give at least 1 part."),
+            (["split", "$run", "-o", "$dir/z", "--parts", "5000"], 1, "There aren't 5000 different moments on t"),
+            (["split", "$run", "-o", "$dir/z", "--parts", "20000"], 1, "20000 parts is too many."),
+            (["split", "$run", "-o", "$dir/z", "--every", "0s"], 1, "Each part has to last some time."),
+            (["split", "$run", "-o", "$dir/z", "--every", "10"], 2, "--every needs a length of time like `10s`, not `10`."),
+            (["split", "$run", "-o", "$dir/z", "--at", "0"], 2, "`0` isn't inside the recording. On t it goes from 0s to 0.00000199s."),
+            (["split", "$run", "-o", "$dir/z", "--at", "2us"], 2, "`2us` isn't inside the recording."),
+            (["split", "$run", "-o", "$dir/z", "--at", "1.5"], 2, "`1.5` needs a unit, such as `1.5s`."),
+            (["split", "$run", "-o", "$dir/z", "--at", "5", "--clock", "T"], 2, "There's no clock called T. Did you mean t?"),
+            (["split", "$run", "-o", "$dir/z", "--prats", "2"], 2, "There's no option --prats here. Did you mean --parts?"),
+            (["split", "$run", "-o", "$dir/z", "--parts"], 2, "--parts needs a value after it."),
+            (["split", "$run", "-o", "$dir/z", "--bare=yes", "--parts", "2"], 2, "--bare doesn't take a value."),
+            (["split", "$run", "-o", "$dir/z", "--parts", "2", "--parts", "3"], 2, "--parts was given more than once."),
+            (["split", "$dir/nope.slab", "-o", "$dir/z", "--parts", "2"], 1, "There's no file at $dir/nope.slab."),
+            (["split", "$dir", "-o", "$dir/z", "--parts", "2"], 1, "$dir is a folder."),
+            (["combine", "$run"], 2, "Say what to call the new file, with -o NEW."),
+            (["combine", "-o", "$dir/z"], 2, "Say which files to combine."),
+            (["combine", "$run", "-o", "$dir/no/z.slab"], 1, "There's no folder at $dir/no."),
+            (["combine", "$run", "-o", "$dir/p"], 1, "$dir/p is a folder. Give the name of a file."),
+        ]
+        for x in wrong {
+            let r: (u8, str) = typed_in(x.0)?
+            if r.0 != x.1 || !r.1.starts_with(x.2) { std.sys.Stdio.eprintln("${x.0}: $r"); assert r.1 == x.2 }
+            assert !std.sys.Fs.exists("$dir/z")?
+        }
+        for c in ["split", "filter", "combine", "compare"] { let r: (u8, str) = typed_in(["$c", "--help"])?; assert r.0 == 0 && r.1.starts_with("slab $c") }
+        // This belongs to others.
+        assert typed_in(["info", "$run"])?.0 == 99
+    }
+}
+
+/// The same file the test above wrote, with the numbers that came after the first one's.
+fn little_again(id: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused, Damaged, Unsupported } { let seed: u64 = 3; let _ = little(1, ["a"], false, mut seed)?; little(id, ["a"], true, mut seed)? }
+
+test "files that can't be used are turned away with what to do about it" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 3
+        let good: Vec<u8> = little(1, ["a"], false, mut seed)?
+        std.sys.Fs.write("$dir/good.slab", good.clone())?
+        std.sys.Fs.write("$dir/r.rrd", std.bytes.of_str("RRF2 and then some more"))?
+        std.sys.Fs.write("$dir/m.mcap", [137, 77, 67, 65, 80, 48, 13, 10, 1, 2, 3])?
+        std.sys.Fs.write("$dir/empty.slab", Vec.new<u8>())?
+        std.sys.Fs.write("$dir/text.slab", std.bytes.of_str("this is only text, of some length"))?
+        for x in [("r.rrd", "$dir/r.rrd is a Rerun recording. To turn it into one of these first, use: slab import $dir/r.rrd $dir/r.slab"), ("m.mcap", "$dir/m.mcap is an MCAP file. To turn it into one of these first, use: slab mcap-import $dir/m.mcap $dir/m.slab"), ("empty.slab", "$dir/empty.slab is empty, or too short to be a recording."), ("text.slab", "$dir/text.slab isn't a recording, or it's damaged. If it was one, this saves what's good: slab repair $dir/text.slab REPAIRED")] {
+            let r: (u8, str) = typed_in(["combine", "$dir/good.slab", "$dir/${x.0}", "-o", "$dir/out.slab"])?
+            assert r.0 == 1 && r.1 == "${x.1}\n"
+        }
+        // One that was cut short still works, with a word about it.
+        let w: Writer = Writer.new(4, 100)
+        let s: Schema = on_t("/x")
+        s.field("v", "", .U64)
+        let c: u32 = w.describe(s)?
+        for i in 0u64..6 { let _ = w.add(c, [col(.I64, [i]), col(.U64, [i])])? }
+        std.sys.Fs.write("$dir/short.slab", w.take())?
+        let r: (u8, str) = typed_in(["combine", "$dir/short.slab", "-o", "$dir/out.slab"])?
+        assert r.0 == 0 && r.1.contains("6 rows") && r.1.contains("$dir/short.slab was never finished, so this only has what was written by then.")
+
+        // But not if part of it is lost, since what comes out would look whole.
+        let part: Vec<u8> = std.sys.Fs.read("$dir/short.slab")?
+        let k: Block = open(part)?.blocks[2]
+        part[k.at + HEADER] = part[k.at + HEADER] ^ 1
+        std.sys.Fs.write("$dir/short.slab", part)?
+        let r: (u8, str) = typed_in(["combine", "$dir/short.slab", "-o", "$dir/out.slab", "--replace"])?
+        assert r.0 == 1 && r.1 == "Part of $dir/short.slab is damaged. To save what's good, use: slab repair $dir/short.slab REPAIRED\n" && lines_at("$dir/out.slab")?.len() == 6
+
+        // Damage anywhere in a file that's to be replaced stops it, and the file stays as it was.
+        let before: Vec<str> = names_in(dir)?
+        for i in 0u64..30 {
+            let bad: Vec<u8> = good.clone()
+            let at: u64 = next_rand(mut seed) % bad.len()
+            bad[at] = bad[at] ^ 4
+            std.sys.Fs.write("$dir/good.slab", bad.clone())?
+            let r: (u8, str) = typed_in(["split", "$dir/good.slab", "-o", "$dir/cut", "--parts", "3", "--replace"])?
+            let q: (u8, str) = typed_in(["filter", "$dir/good.slab", "-o", "$dir/good.slab", "--drop", "/arm/left", "--replace"])?
+            if q.0 == 1 { assert std.sys.Fs.read("$dir/good.slab")? == bad && names_in(dir)?.len() <= before.len() + 1 } else { assert q.0 == 0 && lines_at("$dir/good.slab")?.len() == 400 }
+            if r.0 == 0 { assert names_in("$dir/cut")?.len() == 3 } else { assert r.0 == 1 }
+        }
+    }
+}
+
+test "filtering from the command line" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 6
+        let (run, out): (str, str) = ("$dir/run.slab", "$dir/out.slab")
+        std.sys.Fs.write(run, little(1, ["a", "b"], false, mut seed)?)?
+        let all: Vec<SaidRow> = lines_at(run)?
+        let r: (u8, str) = typed_in(["filter", "$run", "-o", "$out", "--keep", "arm/", "--keep-recording", "b"])?
+        assert r.0 == 0 && r.1.starts_with("Wrote $out: 400 of 1,200 rows, ") && texts(lines_at(out)?) == texts([l.clone() for l in all if l.place.starts_with("app|b|") && !l.place.ends_with("/armour")])
+        let r: (u8, str) = typed_in(["filter", "$run", "-o", "$out", "--keep", "/arm", "--exact", "--from", "50", "--to", "100ns", "--replace"])?
+        assert r.0 == 0 && [l.at("t") ?? 0 for l in lines_at(out)?] == [50, 60, 70, 80, 90, 50, 60, 70, 80, 90]
+        let r: (u8, str) = typed_in(["filter", "$run", "-o", "$out", "--drop-field", "/arm:x", "--drop-field", "y", "--from", "55", "--replace"])?
+        assert r.0 == 0 && r.1.contains("4 of those are from before it starts, for what was already true by then.")
+        for l in lines_at(out)? { assert l.vals.len() == 1 && l.vals[0].0 == "x" && !l.place.ends_with("/arm") }
+        let r: (u8, str) = typed_in(["filter", "$run", "-o", "$out", "--drop-clock", "t", "--still", "--replace"])?
+        assert r.0 == 0 && r.1.contains("These have no clock left, so they're true the whole time now: /arm, /arm/left, /armour.") && lines_at(out)?[0].clocks.len() == 0
+
+        // What's about the recording itself stays when only some paths are kept.
+        let about: Schema = Schema.new("/__properties")
+        about.field("start", "", .U64)
+        let s: Schema = on_t("/x")
+        s.field("v", "", .U64)
+        std.sys.Fs.write("$dir/about.slab", file_of([(about, [col(.U64, [5])]), (s.clone(), [col(.I64, [1]), col(.U64, [6])])])?)?
+        s.path = "/y"
+        std.sys.Fs.write("$dir/y.slab", file_of([(s, [col(.I64, [1]), col(.U64, [6])])])?)?
+        assert typed_in(["filter", "$dir/about.slab", "$dir/y.slab", "-o", "$out", "--keep", "/y", "--replace"])?.0 == 0
+        assert [l.place.clone() for l in lines_at(out)?] == ["app|run|false|0|/__properties", "app|run|false|0|/y"]
+        assert typed_in(["filter", "$dir/about.slab", "-o", "$out", "--drop", "/__properties", "--replace"])?.0 == 0 && lines_at(out)?.len() == 1
+
+        // Messages lose what makes them messages, and that's said.
+        std.sys.Fs.write("$dir/bag.slab", a_bag(9, mut seed)?)?
+        let r: (u8, str) = typed_in(["filter", "$dir/bag.slab", "-o", "$out", "--drop-field", "/one:raw", "--replace"])?
+        assert r.0 == 0 && r.1.contains("so these are only fields now, and can't be exported as messages again: /one.")
+        let r: (u8, str) = typed_in(["split", "$dir/bag.slab", "-o", "$dir/bags", "--parts", "2", "--clock", LOGGED, "--only-clock"])?
+        assert r.0 == 0 && r.1.contains("can't be exported as messages again: /one, /two, /three.")
+
+        let wrong: Vec<(Vec<str>, u8, str)> = [
+            (["filter", "$run", "-o", "$dir/z"], 2, "Say what to keep or leave out. `slab filter --help` lists the ways."),
+            (["filter", "$run", "-o", "$dir/z", "--drop", "/amr"], 1, "Nothing is at /amr. Did you mean /arm?"),
+            (["filter", "$run", "-o", "$dir/z", "--drop-field", "/arm:z"], 1, "/arm has no field called z."),
+            (["filter", "$run", "-o", "$dir/z", "--keep-field", "zz"], 1, "No path has a field called zz."),
+            (["filter", "$run", "-o", "$dir/z", "--keep-field", "/arm"], 2, "`/arm` needs a field after the path, like /path:field."),
+            (["filter", "$run", "-o", "$dir/z", "--drop-clock", "t"], 1, "Without that clock, nothing would say when the rows of /arm are from."),
+            (["filter", "$run", "-o", "$dir/z", "--drop-recording", "c"], 1, "There's no recording called c. "),
+            (["filter", "$run", "-o", "$dir/z", "--drop", "/"], 1, "That would leave nothing."),
+            (["filter", "$run", "-o", "$dir/z", "--from", "9", "--to", "9"], 2, "--from has to be before --to."),
+            (["filter", "$run", "-o", "$dir/z", "--from", "9s"], 2, "There's nothing in that time. On t it goes from 0s to 0.00000199s."),
+            (["filter", "$run", "-o", "$dir/z", "--drop", "/arm", "--clock", "t"], 2, "--clock is for --from and --to."),
+        ]
+        for x in wrong {
+            let r: (u8, str) = typed_in(x.0)?
+            if r.0 != x.1 || !r.1.starts_with(x.2) { assert r.1 == x.2 }
+            assert !std.sys.Fs.exists("$dir/z")?
+        }
+        assert typed_in(["filter", "$run", "-o", "$dir/z", "--drop", "/amr", "--missing-ok"])?.0 == 0 && lines_at("$dir/z")?.len() == 1200
+    }
+}
+
+test "rows on other clocks go in every part, and that's said" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let (a, b): (Schema, Schema) = (on_t("/a"), Schema.new("/b"))
+        a.field("v", "", .U64)
+        b.clock("u"); b.fields[0].unit = UNIX.clone(); b.field("v", "", .U64)
+        std.sys.Fs.write("$dir/x.slab", file_of([(a.clone(), [col(.I64, [1, 2, 3]), col(.U64, [1, 2, 3])]), (b, [col(.I64, [1_756_844_834_000_000_000, 1_756_844_835_000_000_000]), col(.U64, [1, 2])])])?)?
+        let r: (u8, str) = typed_in(["split", "$dir/x.slab", "-o", "$dir/p", "--parts", "2"])?
+        assert r.0 == 2 && r.1 == "There's more than one clock, so say which with --clock:\n    t, from 0.000000001s to 0.000000003s\n    u, from 2025-09-02T20:27:14Z to 2025-09-02T20:27:15Z\n"
+        let r: (u8, str) = typed_in(["split", "$dir/x.slab", "-o", "$dir/p", "--at", "3", "-t", "t"])?
+        assert r.0 == 0 && r.1.contains("These have no times on t, so all of them are in every part: /b.") && lines_at("$dir/p/x_1.slab")?.len() == 4 && lines_at("$dir/p/x_2.slab")?.len() == 3
+        let r: (u8, str) = typed_in(["filter", "$dir/x.slab", "-o", "$dir/f.slab", "--from", "20:27:15", "--clock", "u"])?
+        assert r.0 == 0 && r.1.contains("These have no times on u, so all of them were kept: /a.") && lines_at("$dir/f.slab")?.len() == 4
+        // One clock that means two things.
+        a.fields[0].unit = COUNT.clone()
+        std.sys.Fs.write("$dir/y.slab", file_of([(a, [col(.I64, [4]), col(.U64, [4])])])?)?
+        let r: (u8, str) = typed_in(["combine", "$dir/x.slab", "$dir/y.slab", "-o", "$dir/z.slab"])?
+        assert r.0 == 1 && r.1 == "The clock t of run doesn't count the same thing in all of these, so they can't be one recording.\n" && !std.sys.Fs.exists("$dir/z.slab")?
+    }
+}

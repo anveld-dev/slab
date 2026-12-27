@@ -1,0 +1,1224 @@
+/// The quick way to read. A block's bytes go straight from the file into one buffer, are checked
+/// there while they're still in the CPU's cache, and anything stored as it is gets used right where
+/// it landed. Only packed values are unpacked, all into one more buffer.
+namespace slab
+
+/// Prototype only: the real thing asks the system for memory directly. `addr` fills nothing, which
+/// returns where it would have. `soon` has part of a file fetched from the disk without waiting for it.
+/// The next four are for standard input and output. `rename_at` publishes complete directories.
+pub shareable extern service Mem {
+    fn advise(mut p: [u8], what: i32) -> i32 = "madvise";
+    fn addr(mut p: [u8], n: u64) -> u64 = "memset";
+    fn soon(fd: i32, from: i64, size: i64, what: i32) -> i32 = "posix_fadvise";
+    fn set(what: i32, to: i32) -> i32 = "mallopt";
+    fn is_terminal(fd: i32) -> i32 = "isatty";
+    fn stand_in(fd: i32, for_fd: i32) -> i32 = "dup2";
+    fn on_signal(which: i32, how: u64) -> u64 = "signal";
+    fn control(fd: i32, what: i32, to: i32) -> i32 = "fcntl";
+    fn rename_at(dir: i32, from: std.ffi.CStr, destination: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+}
+
+/// Has the C library give back big pieces of memory soon after they're freed. Otherwise every thread
+/// hangs on to some, which can add up to more than twice the memory. It's for a program that's about to
+/// do one big job. Blood makes its own choice at the first big allocation, so that has to come before.
+pub fn give_back_early() needs { Mem } {
+    let big: Vec<u8> = Vec.zeroed_u8(262_144)
+    let _ = Mem.addr(mut big.slice_mut(0, 0), 0)
+    // M_MMAP_THRESHOLD: more than this goes straight back.
+    let _ = Mem.set(-3, 1_048_576)
+    // M_TRIM_THRESHOLD: a thread can keep about this much for next time. More than this is no quicker.
+    let _ = Mem.set(-1, 1_048_576)
+}
+
+priv const PAGE: u64 = 4096
+/// Two reads this close together are cheaper as one.
+priv const GAP: u64 = 65_536
+/// Read and check this much at a time, so it's all still in the CPU's cache for the check.
+priv const STEP: u64 = 262_144
+
+/// An arena's usual size. They ask for 2 MB pages, because touching new memory 4 KB at a time takes
+/// longer than filling it.
+priv const ARENA: u64 = 16_777_216
+priv const HUGE: u64 = 2_097_152
+
+/// That many zeros, in 2 MB pages where they fit.
+fn roomy(size: u64) -> Vec<u8> needs { Mem } {
+    let out: Vec<u8> = Vec.zeroed_u8(size)
+    let base: u64 = Mem.addr(mut out.slice_mut(0, 0), 0)
+    let (from, to) = (round_up(base, HUGE) - base, (base + size) / HUGE * HUGE)
+    if to > base + from { let _ = Mem.advise(mut out.slice_mut(from, to - base), 14) }
+    out
+}
+
+/// A large piece of memory that blocks share. It's used from the start up, and again from the start
+/// once nothing in it is needed any more.
+///
+/// It starts on a page. Copying out of the system's file cache is two to three times slower into
+/// memory that starts 16 bytes into one, which is where large pieces usually do.
+struct Arena { mem: Vec<u8>, skip: u64, used: u64, live: u64 }
+
+/// A part of an arena.
+@derive(Copy)
+struct Berth { arena: u64, at: u64, len: u64 }
+
+struct Space { all: Vec<Arena> }
+
+fn Space.take(mut s: Space, size: u64, step: u64) -> Berth needs { Mem } {
+    if size == 0 { return Berth.none() }
+    // A small piece to begin with, so a tiny read or jump doesn't have to touch a whole 2 MB page.
+    if s.all.len() == 0 && step < PAGE && size < 65_536 {
+        s.all.push(Arena { mem: Vec.zeroed_u8(round_up(std.num.max(size, 16_384), PAGE)), skip: 0, used: size, live: 1 })
+        return Berth { arena: 0, at: 0, len: size }
+    }
+    s.fit(size, step, if s.all.len() == 0 && size <= 4_194_304 { round_up(size + 131_072, HUGE) } else { std.num.max(round_up(size, HUGE), ARENA) })
+}
+
+/// The same, from memory that's no bigger than it has to be.
+fn Space.snug(mut s: Space, size: u64) -> Berth needs { Mem } { s.fit(size, PAGE, round_up(size, HUGE)) }
+
+/// Finds a place for something, or sets aside `room` bytes to put it in.
+fn Space.fit(mut s: Space, size: u64, step: u64, room: u64) -> Berth needs { Mem } {
+    for i in 0..s.all.len() {
+        let at: u64 = round_up(s.all[i].used, step)
+        if s.all[i].skip + at + size > s.all[i].mem.len() { continue }
+        s.all[i].used = at + size
+        s.all[i].live += 1
+        return Berth { arena: i, at: s.all[i].skip + at, len: size }
+    }
+    let mem: Vec<u8> = Vec.zeroed_u8(room + HUGE + PAGE)
+    let base: u64 = Mem.addr(mut mem.slice_mut(0, 0), 0)
+    let skip: u64 = round_up(base, HUGE) - base
+    let _ = Mem.advise(mut mem.slice_mut(skip, skip + room), 14)
+    s.all.push(Arena { mem: move mem, skip, used: size, live: 1 })
+    Berth { arena: s.all.len() - 1, at: skip, len: size }
+}
+
+fn Space.give(mut s: Space, x: Berth) {
+    if x.len == 0 { return }
+    let i: u64 = x.arena
+    s.all[i].live -= 1
+    if s.all[i].live == 0 { s.all[i].used = 0 } else if x.at + x.len == s.all[i].skip + s.all[i].used { s.all[i].used -= x.len }
+}
+
+fn Berth.none() -> Berth { Berth { arena: 0, at: 0, len: 0 } }
+
+/// Everything needed for reading: memory for bytes as they are in the file, memory for what gets
+/// unpacked, and the last few blocks looked at. What's read stays here until it's handed back.
+///
+/// `kept` is for recordings held in memory: every block, starting at `first` for each file. They never
+/// leave it. A page opened for one only says where it is.
+///
+/// It can go from one recording to the next, and be used for several at once. What it remembers of a file is only
+/// for that opening of it: see `Source`. It keeps the last `OPENS` blocks looked at, the start of `NEARS` files from
+/// far away, and `SHELF_KEEPS` of unpacked packs. What's left of files that were closed makes room for the others.
+pub struct Kit { identity: u64, shelf: Shelf, raw: Space, out: Space, shop: Shop, tmp: Vec<u8>, tmp_skip: u64, none: Vec<u8>, open: Vec<Page>, kept: Vec<Page>, first: Vec<u64>, near: Vec<Near>, pub read: u64, pub reads: u64 }
+
+/// The start of a file from far away, as it came when it was opened. Big runs in it are used where they are. It has
+/// its arena to itself, whose `live` is 1 when nobody is using any of it.
+@derive(Copy)
+struct Near { opened: u64, arena: u64 }
+priv const NEARS: u64 = 8
+priv const OPENS: u64 = 8
+
+pub fn Kit.new() -> Kit { Kit { identity: std.sync.next_unique_id(), shelf: Shelf.new(), raw: Space { all: [] }, out: Space { all: [] }, shop: Shop.new(), tmp: [], tmp_skip: 0, none: [], open: [], kept: [], first: [], near: [], read: 0, reads: 0 } }
+
+/// Touches some memory ahead of time, so the first question doesn't have to wait for it.
+pub fn Kit.warm(mut k: Kit, size: u64) needs { Mem } { let a: Berth = k.raw.take(size, PAGE); let at: u64 = a.at; while at < a.at + size { k.raw.all[a.arena].mem[at] = 0; at += PAGE }; k.raw.give(a); let b: Berth = k.out.take(PAGE, PAGE); k.out.all[b.arena].mem[b.at] = 0; k.out.give(b) }
+
+/// Bytes reserved in scratch buffers and arenas, plus the unpacked packs.
+pub fn Kit.held(k: Kit) -> u64 { let t: u64 = k.tmp.len() + k.shelf.held; for a in k.raw.all { t += a.mem.len() }; for a in k.out.all { t += a.mem.len() }; t }
+
+/// Ensures `kit.tmp` has at least `need` page-aligned bytes for transient compressed reads.
+fn Kit.ensure_tmp(mut k: Kit, need: u64) needs { Mem } {
+    if k.tmp.len() >= k.tmp_skip + need { return }
+    let room: u64 = round_up(std.num.max(need, 524_288), PAGE)
+    let mem: Vec<u8> = Vec.zeroed_u8(room + PAGE)
+    let base: u64 = Mem.addr(mut mem.slice_mut(0, 0), 0)
+    k.tmp_skip = round_up(base, PAGE) - base
+    k.tmp = move mem
+}
+
+/// Where a run of values is: in the bytes read from the file (1), or among those unpacked (2).
+@derive(Copy)
+struct Spot { from: u8, arena: u32, at: u64, len: u64 }
+
+/// One column, or one nested in it. The ones nested in it come next, up to `end`. When only some of a big
+/// run was read, `data` starts `off` bytes into it. Recordings can have thousands of these, so keep it small.
+@derive(Copy)
+struct Bit { kind: Kind, repr: u8, size: u32, count: u64, end: u64, data: Spot, ends: Spot, valid: Spot, off: u64, repr_a: u64, repr_b: u64 }
+
+/// A block being read. Its bytes sit in memory as they do in the file, page for page. `ready`
+/// is for the ones in `Kit.kept`, and `home` for a page that stands for one: its number there plus 1.
+/// `opened` is its file's, from `Source`.
+pub struct Page { pub k: Block, opened: u64, owner: u64, file: Berth, base: u64, cols: Vec<ColumnInfo>, short: bool, full: bool, ready: Option<Loaded>, home: u64 }
+
+/// Some of a block's columns, ready to use.
+pub struct Loaded { made: Berth, raws: Vec<Berth>, used: u64, bits: Vec<Bit>, pub tops: Vec<u64> }
+
+fn Part.read_into(p: Part, mut shelf: Shelf, mut to: [u8], from: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if to.len == 0 { return }
+    if p.fd.on() { p.front.read(p.fd, mut shelf, mut to, from)?; return }
+    if from + to.len > p.data.len() { fail Damaged { at: from } }
+    let _ = std.slice.copy_bytes(mut to, p.data[from..from + to.len])
+}
+
+fn Part.fill(p: Part, mut kit: Kit, g: Page, from: u64, to: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if from >= to { return }
+    let at: u64 = g.file.at + from - g.base
+    if p.fd.far { p.ensure(from, to)? }
+    kit.read += to - from
+    kit.reads += 1
+    p.read_into(mut kit.shelf, mut kit.raw.all[g.file.arena].mem.slice_mut(at, at + to - from), from)?
+}
+
+/// Bytes of a block, by where they are in the file.
+@inline fn Space.view(s: view Space, g: Page, from: u64, n: u64) -> [u8] from { s } { let at: u64 = g.file.at + from - g.base; s.all[g.file.arena].mem[at..at + n] }
+
+/// Checks bytes `a..b` of a run that has been read, rounded out to whole pieces.
+fn Space.good(s: Space, g: Page, c: ColumnInfo, a: u64, b: u64) -> bool {
+    if a >= b { return true }
+    let size: u64 = c.size.to_u64()
+    let from: u64 = a / PIECE * PIECE
+    checked_run(s.view(g, c.from + from, std.num.min(round_up(b, PIECE), size) - from), s.view(g, c.sums, pieces(size) * 8), size, a, b)
+}
+
+/// The arena with the start of this file, which is copied there the first time. The one that has been there longest
+/// makes room, unless all of them are in use.
+fn Kit.near_by(mut kit: Kit, p: Part) -> Option<u64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    for x in kit.near { if x.opened == p.fd.opened { return .Some(x.arena) } }
+    let arena: u64 = kit.raw.all.len()
+    let last: u64 = NEARS
+    if kit.near.len() == NEARS {
+        let i: u64 = 0
+        while i < NEARS && kit.raw.all[kit.near[i].arena].live > 1 { i += 1 }
+        if i == NEARS { return .None }
+        arena = kit.near[i].arena
+        last = i
+    }
+    let mem: Vec<u8> = Vec.zeroed_u8(p.fd.near + PAGE)
+    let skip: u64 = PAGE - Mem.addr(mut mem.slice_mut(0, 0), 0) % PAGE
+    // Nothing makes room before this has worked, or its arena would belong to nobody.
+    p.fd.read(mut mem.slice_mut(skip, skip + p.fd.near), 0)?
+    if last < NEARS { if (try kit.near.remove(last)) is .Err(_) { return .None } }
+    let used: u64 = mem.len()
+    let a: Arena = Arena { mem: move mem, skip, used, live: 1 }
+    if arena == kit.raw.all.len() { kit.raw.all.push(move a) } else { kit.raw.all[arena] = move a }
+    kit.near.push(Near { opened: p.fd.opened, arena })
+    .Some(arena)
+}
+
+/// A big run, or the parts of it in `runs`, where it already is. `lo..hi` is all that `runs` covers.
+fn Part.in_place(p: Part, g: Page, c: ColumnInfo, runs: [(u64, u64)], lo: u64, hi: u64, mut kit: Kit, mut l: Loaded) -> Option<Spot> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let .Some(at) = p.front.together(c.from + lo, c.from + hi) else { return .None }
+    // Before sealing, every run starts on a multiple of 64, and whoever gets numbers counts on that.
+    if at + hi - lo > p.fd.near || (at % 64 != (c.from + lo) % 64 && c.kind.stored().width() > 1) { return .None }
+    let .Some(arena) = kit.near_by(p)? else { return .None }
+    let size: u64 = c.size.to_u64()
+    let sums: [u8] = kit.raw.view(g, c.sums, pieces(size) * 8)
+    let from: u64 = kit.raw.all[arena].skip + at
+    let done: u64 = lo
+    for i in 0..std.num.max(runs.len, 1) {
+        let (a, b) = (lo, hi)
+        if runs.len > 0 {
+            if runs[i].0 >= runs[i].1 { continue }
+            a = std.num.max(done, runs[i].0 / PIECE * PIECE); b = std.num.min(round_up(runs[i].1, PIECE), size)
+        }
+        if a >= b { continue }
+        if !checked_run(kit.raw.all[arena].mem[from + a - lo..from + b - lo], sums, size, a, b) { fail Damaged { at: c.from } }
+        done = b
+    }
+    kit.raw.all[arena].live += 1
+    l.raws.push(Berth { arena, at: 0, len: 1 })
+    .Some(Spot { from: 1, arena: arena.to_u32(), at: from, len: hi - lo })
+}
+
+/// A page refers to byte ranges owned by this Kit and input bytes owned by
+/// this Part. Reject a mixed pair before following any of those offsets.
+@inline fn Page.belongs(g: Page, p: Part, kit: Kit) fails { std.os.Errno } {
+    if g.opened != p.fd.opened || g.owner != kit.identity || g.home > kit.kept.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+/// Reads the start of a block: what's in it, and its short runs. `all` reads the rest as well.
+pub fn Part.page(p: Part, k: Block, all: bool, mut kit: Kit) -> Page needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let base: u64 = k.at / PAGE * PAGE
+    // Partial pages only reserve room for header + directory + short runs; big runs are pulled into
+    // tight slabs (for raw zero-copy) or `kit.tmp` (for compressed runs) on demand.
+    let reserve: u64 = if all { k.end() - base } else { k.at + k.head() - base }
+    let g: Page = Page { k, opened: p.fd.opened, owner: kit.identity, file: kit.raw.take(reserve, PAGE), base, cols: [], short: true, full: all, ready: .None, home: 0 }
+    errdefer kit.shut_page(g)
+    let first: u64 = k.head()
+    if first > GAP && !all { first = HEADER + k.dir.to_u64(); g.short = k.small == 0 }
+    let have: u64 = k.at + first
+    if all { have = std.num.min(k.end(), std.num.max(have, k.at / STEP * STEP + STEP)) }
+    p.fill(mut kit, g, k.at, have)?
+    let cols: Vec<ColumnInfo> = columns_of(kit.raw.view(g, k.at, HEADER + k.dir.to_u64()), k, p.o.id)?
+    let f: view Vec<Field> = p.o.schemas[k.channel.to_u64()].fields
+    if cols.len() != f.len() { fail Damaged { at: k.at } }
+    for i in 0..cols.len() { if !cols[i].is_a(f[i]) { fail Damaged { at: k.at } } }
+    g.cols = move cols
+    if !all { return g }
+    // The big runs, in the order they come. Each piece is checked as soon as all of it is here.
+    let big: Vec<(u64, u64, u64)> = []
+    for c in g.cols { c.bigs(mut big) }
+    let (i, piece) = (0u64, 0u64)
+    loop {
+        while i < big.len() {
+            let (from, size, sums) = big[i]
+            let upto: u64 = if from + size <= have { size } else if have > from { (have - from) / PIECE * PIECE } else { 0 }
+            if upto > piece * PIECE {
+                let at: u64 = piece * PIECE
+                if !checked_run(kit.raw.view(g, from + at, upto - at), kit.raw.view(g, sums, pieces(size) * 8), size, at, upto) { fail Damaged { at: from } }
+                piece = upto / PIECE
+            }
+            if upto < size { break }
+            i += 1; piece = 0
+        }
+        if have == k.end() { break }
+        let next: u64 = std.num.min(k.end(), have + STEP)
+        p.fill(mut kit, g, have, next)?
+        have = next
+    }
+    if i < big.len() { fail Damaged { at: k.at } }
+    g
+}
+
+fn ColumnInfo.bigs(c: ColumnInfo, mut out: Vec<(u64, u64, u64)>) {
+    if c.big { out.push((c.from, c.size.to_u64(), c.sums)) }
+    for k in c.kids { k.bigs(mut out) }
+}
+
+/// Whether its values can be used as they are in the file.
+@inline fn ColumnInfo.as_is(c: ColumnInfo) -> bool { c.tag == RAW && !c.has_nulls }
+
+/// Whether a leaf column can stay in shorthand (`REPR_CONST` or `REPR_LINEAR`) without materializing bytes.
+/// `.U8` stays plain so byte payloads (`Text`/`Bytes`/`List<U8>`) always have a contiguous `[u8]` slice.
+@inline fn ColumnInfo.is_short_leaf(c: ColumnInfo) -> bool { !c.has_nulls && !(c.kind is .U8) && (c.tag == CONST || c.tag == LINEAR) }
+
+/// Whether a list/text/bytes column can stay in uniform-stride shorthand (`REPR_UNIFORM`).
+@inline fn ColumnInfo.is_uniform_len(c: ColumnInfo) -> bool { !c.has_nulls && c.tag == CONST && (c.kind is .List | .Text | .Bytes) }
+
+/// Room to unpack a column in.
+fn ColumnInfo.unpacked(c: ColumnInfo) -> u64 {
+    let n: u64 = c.count.to_u64()
+    let t: u64 = 0
+    if !c.kind.nests() && !c.kind.is_blob() { t = if c.as_is() || c.is_short_leaf() { 0 } else { n * c.kind.width() } }
+    else if c.kind is .List | .Text | .Bytes { t = if c.is_uniform_len() { 0 } else { n * 4 } }
+    else if c.kind is .Union { t = n * 5 }
+    else { t = if c.has_nulls { n } else { 0 } }
+    t = round_up(t + (if c.has_nulls { n } else { 0 }), LINE)
+    for k in c.kids { t += k.unpacked() }
+    t
+}
+
+/// Unpacks some columns of a page. With `all`, everything has been read and checked by `page`.
+///
+/// `runs` are the rows wanted, in order, or none for every row. For things stored as they are, such
+/// as pictures, only the pieces those rows are in get read, and only those rows may be looked at.
+///
+/// If something's damaged, the page is still as it was, so its other columns can be read, and `kit` has its memory
+/// back. The page is still the caller's to hand back.
+pub fn Part.pull(p: Part, mut g: Page, want: [u64], runs: [(u64, u64)], all: bool, mut kit: Kit) -> Loaded needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    g.belongs(p, kit)?
+    if g.home > 0 { if kit.kept[g.home - 1].ready is .Some(r) { return r.only(want) } }
+    let room: u64 = 0
+    for w in want { room += g.cols[w].unpacked() }
+    let l: Loaded = Loaded { made: kit.out.take(room, LINE), raws: [], used: 0, bits: [], tops: [] }
+    errdefer kit.free(l)
+    let same: Vec<(u64, u64, Spot)> = []
+    // A block that's been read and checked in full needs neither again.
+    for w in want { l.tops.push(l.bits.len()); p.unpack(g, g.cols[w], runs, all || g.full, mut kit, mut l, mut same)? }
+    l
+}
+
+/// Some of its columns.
+fn Loaded.only(l: Loaded, want: [u64]) -> Loaded {
+    let out: Loaded = Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] }
+    for w in want {
+        let (from, to) = (l.tops[w], out.bits.len())
+        out.tops.push(to)
+        for i in from..l.bits[from].end { let b: Bit = l.bits[i]; b.end = b.end - from + to; out.bits.push(b) }
+    }
+    out
+}
+
+/// Reads and checks a big run into a tight slab in `kit.raw` (for zero-copy raw columns).
+fn Part.pull_big_raw(p: Part, g: Page, c: ColumnInfo, runs: [(u64, u64)], mut kit: Kit, mut l: Loaded) -> (Spot, u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let size: u64 = c.size.to_u64()
+    let none: Spot = Spot { from: 0, arena: 0, at: 0, len: 0 }
+    if size == 0 { return (none, 0) }
+    let (lo, hi) = (0u64, size)
+    if runs.len > 0 {
+        let (any, min_b, max_b) = (false, size, 0u64)
+        for r in runs {
+            if r.0 >= r.1 { continue }
+            if !any || r.0 < min_b { min_b = r.0 }
+            if r.1 > max_b { max_b = r.1 }
+            any = true
+        }
+        if !any { return (none, 0) }
+        lo = min_b / PIECE * PIECE
+        hi = std.num.min(round_up(max_b, PIECE), size)
+    }
+    if p.fd.near > 0 { if p.in_place(g, c, runs, lo, hi, mut kit, mut l)? is .Some(s) { return (s, lo) } }
+    let pad: u64 = (c.from + lo) % PAGE
+    let slab: Berth = kit.raw.take(pad + hi - lo, PAGE)
+    l.raws.push(slab)
+    let sums_len: u64 = pieces(size) * 8
+    if runs.len == 0 {
+        if p.fd.far { p.ensure(c.from, c.from + size)? }
+        let at: u64 = 0
+        while at < size {
+            let to: u64 = std.num.min(at + STEP, size)
+            let dst: u64 = slab.at + pad + at
+            kit.read += to - at
+            kit.reads += 1
+            p.read_into(mut kit.shelf, mut kit.raw.all[slab.arena].mem.slice_mut(dst, dst + to - at), c.from + at)?
+            if !checked_run(kit.raw.all[slab.arena].mem[dst..dst + to - at], kit.raw.view(g, c.sums, sums_len), size, at, to) { fail Damaged { at: c.from } }
+            at = to
+        }
+    } else {
+        let i: u64 = 0
+        while i < runs.len {
+            if runs[i].0 >= runs[i].1 { i += 1; continue }
+            let a: u64 = runs[i].0 / PIECE * PIECE
+            let b: u64 = std.num.min(round_up(runs[i].1, PIECE), size)
+            i += 1
+            while i < runs.len && runs[i].0 <= b + GAP && (p.fd.far || b - a < STEP) {
+                if runs[i].0 < runs[i].1 { b = std.num.max(b, std.num.min(round_up(runs[i].1, PIECE), size)) }
+                i += 1
+            }
+            if p.fd.far && b > a { p.ensure(c.from + a, c.from + b)? }
+            let at: u64 = a
+            while at < b {
+                let to: u64 = std.num.min(at + STEP, b)
+                let dst: u64 = slab.at + pad + at - lo
+                kit.read += to - at
+                kit.reads += 1
+                p.read_into(mut kit.shelf, mut kit.raw.all[slab.arena].mem.slice_mut(dst, dst + to - at), c.from + at)?
+                if !checked_run(kit.raw.all[slab.arena].mem[dst..dst + to - at], kit.raw.view(g, c.sums, sums_len), size, at, to) { fail Damaged { at: c.from } }
+                at = to
+            }
+        }
+    }
+    (Spot { from: 1, arena: slab.arena.to_u32(), at: slab.at + pad, len: hi - lo }, lo)
+}
+
+/// Reads and checks a compressed big run into `kit.tmp` (reused across calls). Returns its offset in `kit.tmp`.
+fn Part.pull_big_tmp(p: Part, g: Page, c: ColumnInfo, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let size: u64 = c.size.to_u64()
+    let pad: u64 = c.from % PAGE
+    kit.ensure_tmp(pad + size)
+    let base: u64 = kit.tmp_skip + pad
+    let sums_len: u64 = pieces(size) * 8
+    if p.fd.far { p.ensure(c.from, c.from + size)? }
+    let at: u64 = 0
+    while at < size {
+        let to: u64 = std.num.min(at + STEP, size)
+        kit.read += to - at
+        kit.reads += 1
+        p.read_into(mut kit.shelf, mut kit.tmp.slice_mut(base + at, base + to), c.from + at)?
+        if !checked_run(kit.tmp[base + at..base + to], kit.raw.view(g, c.sums, sums_len), size, at, to) { fail Damaged { at: c.from } }
+        at = to
+    }
+    base
+}
+
+/// Makes sure a short run (or a run in a `full` block) has been read and is right.
+fn Part.need_short(p: Part, g: Page, c: ColumnInfo, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let size: u64 = c.size.to_u64()
+    if size == 0 { return }
+    if !g.short { p.fill(mut kit, g, c.from, c.from + size)? }
+    if !kit.raw.good(g, c, 0, size) { fail Damaged { at: c.from } }
+}
+
+fn Part.unpack(p: Part, g: Page, c: ColumnInfo, runs: [(u64, u64)], all: bool, mut kit: Kit, mut l: Loaded, mut same: Vec<(u64, u64, Spot)>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let n: u64 = c.count.to_u64()
+    let none: Spot = Spot { from: 0, arena: 0, at: 0, len: 0 }
+    let me: u64 = l.bits.len()
+    let arena: u64 = l.made.arena
+    let x: Bit = Bit { kind: c.kind, size: c.each, count: n, end: 0, data: none, ends: none, valid: none, repr: REPR_PLAIN, off: 0, repr_a: 0, repr_b: 0 }
+    let stored: Kind = c.kind.stored()
+    let w: u64 = stored.width()
+    let holds: bool = c.kind.nests() || c.kind.is_blob()
+    if !holds && c.is_short_leaf() {
+        if c.size != 0 { fail Damaged { at: c.from } }
+        if c.tag == LINEAR {
+            if n == 0 || c.kind.is_float() || c.kind is .Bool | .F16 { fail Damaged { at: c.from } }
+            x.repr = REPR_LINEAR; x.repr_a = c.a; x.repr_b = c.b
+        } else {
+            x.repr = REPR_CONST; x.repr_a = c.a
+        }
+        x.end = me + 1
+        l.bits.push(x)
+        return
+    }
+    if !holds && c.as_is() {
+        if c.size.to_u64() != n * w { fail Damaged { at: c.from } }
+        if !c.big {
+            p.need_short(g, c, mut kit)?
+            x.data = Spot { from: 1, arena: g.file.arena.to_u32(), at: g.file.at + c.from - g.base, len: n * w }
+        } else if all {
+            x.data = Spot { from: 1, arena: g.file.arena.to_u32(), at: g.file.at + c.from - g.base, len: n * w }
+        } else {
+            let some: Vec<(u64, u64)> = []
+            for r in runs { some.push((r.0 * w, r.1 * w)) }
+            let (data, off) = p.pull_big_raw(g, c, some, mut kit, mut l)?
+            x.data = data; x.off = off
+        }
+        x.end = me + 1
+        l.bits.push(x)
+        return
+    }
+    let from_tmp: bool = c.big && !all
+    let tmp_base: u64 = 0
+    if !c.big { p.need_short(g, c, mut kit)? }
+    else if !all { tmp_base = p.pull_big_tmp(g, c, mut kit)? }
+    let lengths: bool = c.kind is .List | .Text | .Bytes
+    if lengths && c.tag == CONST && !c.has_nulls {
+        if c.size != 0 || c.a * n != c.kids[0].count.to_u64() { fail Damaged { at: c.from } }
+        x.repr = REPR_UNIFORM
+        x.repr_a = c.a
+    } else if (c.kind is .Fixed | .Struct) && !c.has_nulls {
+        if c.tag != CONST || (n > 0 && c.a != 1) { fail Damaged { at: c.from } }
+    } else if n == 0 {
+        if c.tag != CONST || c.has_nulls || c.size != 0 { fail Damaged { at: c.from } }
+        if lengths && c.kids[0].count != 0 { fail Damaged { at: c.from } }
+        if c.kind is .Union { for k in c.kids { if k.count != 0 { fail Damaged { at: c.from } } } }
+    } else {
+        let size: u64 = n * w + (if c.has_nulls { n } else { 0 })
+        let at: u64 = l.made.at + l.used
+        let src: [u8] = if from_tmp { kit.tmp[tmp_base..tmp_base + c.size.to_u64()] } else { kit.raw.view(g, c.from, c.size.to_u64()) }
+        decode_into(stored, c.tag, c.a, c.b, c.has_nulls, src, n, mut kit.shop, mut kit.out.all[arena].mem.slice_mut(at, at + size)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+        l.used += round_up(size + (if c.kind is .Union { n * 4 } else { 0 }), LINE)
+        if c.has_nulls { x.valid = Spot { from: 2, arena: arena.to_u32(), at: at + n * w, len: n } }
+        if lengths {
+            if !add_up(mut kit.out.all[arena].mem.slice_mut(at, at + n * 4), n, 0, c.kids[0].count.to_u64()) { fail Damaged { at: c.from } }
+            x.ends = Spot { from: 2, arena: arena.to_u32(), at, len: n * 4 }
+        } else if c.kind is .Union {
+            let used: Vec<u32> = Vec.filled(c.kids.len(), 0u32)
+            let which: Vec<u8> = kit.out.all[arena].mem[at..at + n].to_vec()
+            if !place_kids(which, n, mut used, mut kit.out.all[arena].mem.slice_mut(at + size, at + size + n * 4)) { fail Damaged { at: c.from } }
+            for k in 0..used.len() { if used[k] != c.kids[k].count { fail Damaged { at: c.from } } }
+            x.data = Spot { from: 2, arena: arena.to_u32(), at, len: n }
+            x.ends = Spot { from: 2, arena: arena.to_u32(), at: at + size, len: n * 4 }
+        } else if !holds { x.data = Spot { from: 2, arena: arena.to_u32(), at, len: n * w } }
+    }
+    l.bits.push(x)
+    // The same rows, one level down.
+    let deeper: Vec<(u64, u64)> = []
+    for r in runs {
+        if r.0 >= r.1 || r.1 > n { continue }
+        if lengths {
+            if x.repr == REPR_UNIFORM { deeper.push((r.0 * x.repr_a, r.1 * x.repr_a)) }
+            else { let e: [u8] = kit.at(x.ends); deeper.push((if r.0 == 0 { 0 } else { u32_at(e, r.0 - 1).to_u64() }, u32_at(e, r.1 - 1).to_u64())) }
+        }
+        else if c.kind is .Fixed { deeper.push((r.0 * c.each.to_u64(), r.1 * c.each.to_u64())) }
+        else if c.kind is .Struct { deeper.push(r) }
+    }
+    if runs.len > 0 && deeper.len() == 0 && !(c.kind is .Union) { deeper.push((0, 0)) }
+    for k in 0..c.kids.len() { p.unpack(g, c.kids[k], deeper, all, mut kit, mut l, mut same)? }
+    if c.kind.is_blob() { let b: Bit = l.bits[me + 1]; l.bits[me].data = b.data; l.bits[me].off = b.off; l.bits.truncate(me + 1) }
+    l.bits[me].end = l.bits.len()
+    if c.kind is .Text && runs.len == 0 && !kit.whole_text(l.bits[me]) { fail Damaged { at: c.from } }
+}
+
+/// `from` and `step` more, twice that, three times that...
+@overflow(wrap)
+fn rise(mut to: [u8], step: u64, n: u64, from: u64) {
+    let v: u64 = from
+    for i in 0..n { v += step; std.bytes.store_u32_le_slice(mut to, i * 4, (v & 0xFFFF_FFFF).to_u32()) }
+}
+
+@inline fn Kit.at(k: view Kit, s: Spot) -> [u8] from { k } { if s.from == 1 { k.raw.all[s.arena.to_u64()].mem[s.at..s.at + s.len] } else if s.from == 2 { k.out.all[s.arena.to_u64()].mem[s.at..s.at + s.len] } else { k.none[0..0] } }
+
+/// Bytes `a..b` of its values.
+@inline fn Kit.slice(k: view Kit, x: Bit, a: u64, b: u64) -> [u8] from { k } { k.at(x.data)[a - x.off..b - x.off] }
+
+fn ascii(d: [u8]) -> bool {
+    let (i, all) = (0u64, std.simd.u8x32.splat(0))
+    while i + 32 <= d.len { all = all | std.simd.u8x32.load_slice(d, i); i += 32 }
+    if std.simd.boolx32.any(std.simd.u8x32.in_range(all, 0x80, 0xFF)) { return false }
+    let rest: u8 = 0
+    while i < d.len { rest |= d[i]; i += 1 }
+    rest < 0x80
+}
+
+/// Whether a text column is UTF-8, with whole characters in every row.
+fn Kit.whole_text(k: Kit, b: Bit) -> bool {
+    let d: [u8] = k.at(b.data)
+    // Plain ASCII, as nearly all of it is, has nothing to check and no characters to cut in half.
+    if ascii(d) { return true }
+    if !std.bytes.is_valid_utf8(d) { return false }
+    if b.repr == REPR_UNIFORM {
+        for r in 0..b.count { let at: u64 = (r + 1) * b.repr_a; if at < d.len && d[at] & 0xC0 == 0x80 { return false } }
+        return true
+    }
+    let e: [u8] = k.at(b.ends)
+    for r in 0..b.count { let at: u64 = u32_at(e, r).to_u64(); if at < d.len && d[at] & 0xC0 == 0x80 { return false } }
+    true
+}
+
+/// A copy of rows `a..b` of a column, in the form the rest of the code uses.
+@overflow(wrap)
+pub fn Loaded.rows_of(l: Loaded, kit: Kit, i: u64, a: u64, b: u64) -> Column {
+    let x: Bit = l.bits[i]
+    let c: Column = Column.new(x.kind)
+    c.size = x.size
+    let w: u64 = x.kind.width()
+    if x.valid.from > 0 { c.valid = kit.at(x.valid)[a..b].to_vec() }
+    if w > 0 {
+        if x.repr == REPR_CONST && x.valid.from == 0 { return Column.of_const(x.kind, b - a, x.repr_a) }
+        if x.repr == REPR_LINEAR && x.valid.from == 0 { return Column.of_linear(x.kind, b - a, x.repr_a + x.repr_b * a, x.repr_b) }
+        if a < b { c.data = kit.slice(x, a * w, b * w).to_vec() }
+        return c
+    }
+    let (from, to) = (a, b)
+    if x.repr == REPR_UNIFORM {
+        from = a * x.repr_a
+        to = b * x.repr_a
+        c.repr = REPR_UNIFORM
+        c.repr_n = b - a
+        c.repr_a = x.repr_a
+        if x.kind.is_blob() { if from < to { c.data = kit.slice(x, from, to).to_vec() }; return c }
+    } else if x.ends.from > 0 && !(x.kind is .Union) {
+        let e: [u8] = kit.at(x.ends)
+        from = if a == 0 { 0 } else { u32_at(e, a - 1).to_u64() }
+        to = if b == 0 { 0 } else { u32_at(e, b - 1).to_u64() }
+        c.ends = Vec.zeroed_u8((b - a) * 4)
+        for r in a..b { std.bytes.store_u32_le(mut c.ends.items, (r - a) * 4, (u32_at(e, r).to_u64() - from).to_u32()) }
+        if x.kind.is_blob() { if from < to { c.data = kit.slice(x, from, to).to_vec() }; return c }
+    }
+    if x.kind is .Fixed { from = a * x.size.to_u64(); to = b * x.size.to_u64() }
+    let k: u64 = i + 1
+    if x.kind is .Union {
+        // Copied whole, then cut down: unions are rare.
+        c.data = kit.at(x.data).to_vec()
+        c.ends = kit.at(x.ends).to_vec()
+        while k < x.end { c.kids.push(l.rows_of(kit, k, 0, l.bits[k].count)); k = l.bits[k].end }
+        if x.valid.from > 0 { c.valid = kit.at(x.valid).to_vec() }
+        if a == 0 && b == x.count { return c }
+        let some: Column = c.like()
+        some.append(c, a, b)
+        return some
+    }
+    while k < x.end { c.kids.push(l.rows_of(kit, k, from, to)); k = l.bits[k].end }
+    c
+}
+
+/// Columns in one piece each: for every run of values its bytes, its list ends and its nulls. What's in
+/// one piece already is used where it is. The rest is copied.
+///
+/// Go over everything once with `go` false to see how much room each needs, then again to copy.
+pub struct Flat { space: Space, at: Vec<Spot>, pub used: Vec<u64>, pub go: bool, pub copied: u64, apart: bool }
+
+/// Runs that aren't in one piece, or not in a form that can be used.
+priv const MINE: u8 = 3
+
+pub fn Flat.new() -> Flat { Flat { space: Space { all: [] }, at: [], used: [], go: false, copied: 0, apart: false } }
+
+/// One that never points at where things were read, for when that isn't kept.
+pub fn Flat.apart() -> Flat { Flat { apart: true, ..Flat.new() } }
+
+/// Makes sure the three runs from `slot` on are there.
+fn Flat.reach(mut f: Flat, slot: u64) { while f.used.len() < slot + 3 { f.used.push(0); f.at.push(Spot { from: if f.apart { MINE } else { 0 }, arena: 0, at: 0, len: 0 }) } }
+
+pub fn Flat.ready(mut f: Flat) needs { Mem } {
+    let room: u64 = 0
+    for i in 0..f.used.len() { if f.at[i].from == MINE { f.at[i].at = room; room = round_up(room + f.used[i], LINE); f.copied += f.used[i] } }
+    // Big pages are only worth it for something big.
+    if room < HUGE { f.space.all.push(Arena { mem: Vec.zeroed_u8(room), skip: 0, used: room, live: 1 }) } else { let _ = f.space.snug(room) }
+    let all: Berth = Berth { arena: 0, at: f.space.all[0].skip, len: room }
+    for i in 0..f.used.len() { if f.at[i].from == MINE { f.at[i].arena = all.arena.to_u32(); f.at[i].at += all.at; f.used[i] = 0 } }
+    f.go = true
+}
+
+pub fn Flat.bytes(f: Flat) -> u64 { let t: u64 = 0; for x in f.used { t += x }; t }
+
+/// Adds a piece of a run. As long as each starts where the last one stopped, there's nothing to copy.
+fn Flat.put(mut f: Flat, j: u64, kit: Kit, s: Spot) {
+    if s.len == 0 { return }
+    if !f.go {
+        let x: Spot = f.at[j]
+        if f.used[j] == 0 { f.at[j] = Spot { from: if x.from == MINE { MINE } else { s.from }, ..s } }
+        else if x.from != MINE && (x.from != s.from || x.arena != s.arena || x.at + x.len != s.at) { f.at[j].from = MINE }
+        else { f.at[j].len += s.len }
+    } else if f.at[j].from == MINE { let at: u64 = f.at[j].at + f.used[j]; let _ = std.slice.copy_bytes(mut f.space.all[f.at[j].arena.to_u64()].mem.slice_mut(at, at + s.len), kit.at(s)) } else { return }
+    f.used[j] += s.len
+}
+
+/// A whole field at once, already put together.
+fn Flat.lay(mut f: Flat, slot: u64, c: Column) {
+    f.reach(slot)
+    f.lay_run(slot, c.data[0..c.data.len()])
+    f.lay_run(slot + 1, c.ends[0..c.ends.len()])
+    f.lay_run(slot + 2, c.valid[0..c.valid.len()])
+    let s: u64 = slot + 3
+    for k in c.kids { f.lay(s, k); s += k.slots() }
+}
+
+fn Flat.lay_run(mut f: Flat, j: u64, b: [u8]) {
+    if !f.go { f.at[j].from = MINE } else { let at: u64 = f.at[j].at; let _ = std.slice.copy_bytes(mut f.space.all[f.at[j].arena.to_u64()].mem.slice_mut(at, at + b.len), b) }
+    f.used[j] = b.len
+}
+
+/// List ends that counted from `from`, counted from `base` instead.
+@overflow(wrap)
+fn move_ends(mut to: [u8], e: [u8], from: u64, base: u64) {
+    let by: u32 = ((base - from) & 0xFFFF_FFFF).to_u32()
+    for r in 0..e.len / 4 { std.bytes.store_u32_le_slice(mut to, r * 4, u32_at(e, r) + by) }
+}
+
+/// Whether the runs from `slot` on hold what `c` does. Nulls aren't compared at the top.
+pub fn Flat.holds(f: Flat, kit: Kit, slot: u64, c: Column, top: bool) -> bool {
+    if c.repr != REPR_PLAIN { let m: Column = c.clone(); m.materialize(); return f.holds(kit, slot, m, top) }
+    if f.run(kit, slot) != c.data[0..c.data.len()] && (c.kind is .Union || !c.kind.nests()) { return false }
+    if c.kind is .List | .Text | .Bytes | .Union { if f.run(kit, slot + 1) != c.ends[0..c.ends.len()] { return false } }
+    if !top {
+        // No run means no nulls, and so does one that's all ones.
+        let (v, w) = (f.run(kit, slot + 2), c.valid[0..c.valid.len()])
+        if v.len == 0 || w.len == 0 { for x in v { if x != 1 { return false } }; for x in w { if x != 1 { return false } } } else if v != w { return false }
+    }
+    let s: u64 = slot + 3
+    for k in c.kids { if !f.holds(kit, s, k, false) { return false }; s += k.slots() }
+    true
+}
+
+fn Column.slots(c: Column) -> u64 { let n: u64 = 3; for k in c.kids { n += k.slots() }; n }
+
+/// A run: a copy, or where it was read.
+pub fn Flat.run(f: view Flat, kit: view Kit, i: u64) -> [u8] from { f, kit } { let s: Spot = f.at[i]; if s.from == MINE { f.space.all[s.arena.to_u64()].mem[s.at..s.at + f.used[i]] } else { kit.at(Spot { len: f.used[i], ..s }) } }
+
+/// Whether pieces of a field can go end to end as they are. Not if there's a union, or if only some of
+/// them have nulls further down, or were made differently.
+fn in_step(loads: [Loaded], like: Column) -> bool {
+    let kinds: Vec<Kind> = []
+    like.kinds_in(mut kinds)
+    let nulls: Vec<Option<bool>> = Vec.filled(kinds.len(), .None)
+    for l in loads {
+        let from: u64 = l.tops[0]
+        if l.bits[from].end - from != kinds.len() { return false }
+        for j in 0..kinds.len() {
+            let x: Bit = l.bits[from + j]
+            if x.kind != kinds[j] || x.kind is .Union { return false }
+            if j == 0 || x.count == 0 { continue }
+            if nulls[j] is .Some(had) { if had != x.valid.from > 0 { return false } } else { nulls[j] = .Some(x.valid.from > 0) }
+        }
+    }
+    true
+}
+
+fn Column.kinds_in(c: Column, mut out: Vec<Kind>) { out.push(c.kind); for k in c.kids { k.kinds_in(mut out) } }
+
+/// Adds rows `a..b`. `slot` is where this column's runs start. Only for what's `in_step`.
+@overflow(wrap)
+pub fn Loaded.pour(l: Loaded, kit: Kit, i: u64, a: u64, b: u64, slot: u64, mut f: Flat) {
+    let x: Bit = l.bits[i]
+    f.reach(slot)
+    if x.valid.from > 0 { f.put(slot + 2, kit, x.valid.part(a, b)) }
+    let w: u64 = x.kind.width()
+    if w > 0 {
+        if x.repr == REPR_PLAIN { f.put(slot, kit, x.part(a * w, b * w)); return }
+        // One value over and over, or going up in steps: written out here.
+        let n: u64 = b - a
+        if n == 0 { return }
+        if f.go {
+            let s: Spot = f.at[slot]
+            let dst: u64 = s.at + f.used[slot]
+            let out: [u8] = f.space.all[s.arena.to_u64()].mem.slice_mut(dst, dst + n * w)
+            if x.repr == REPR_CONST { fill(mut out, x.repr_a, n, w) }
+            else if w == 8 { for r in 0..n { std.bytes.store_u64_le_slice(mut out, r * 8, x.repr_a + x.repr_b * (a + r)) } }
+            else if w == 4 { for r in 0..n { std.bytes.store_u32_le_slice(mut out, r * 4, ((x.repr_a + x.repr_b * (a + r)) & 0xFFFF_FFFF).to_u32()) } }
+            else { for r in 0..n { put_low(mut out, r, x.repr_a + x.repr_b * (a + r), w) } }
+        } else { f.at[slot].from = MINE }
+        f.used[slot] += n * w
+        return
+    }
+    let (from, to) = (a, b)
+    if x.repr == REPR_UNIFORM {
+        from = a * x.repr_a
+        to = b * x.repr_a
+        if !f.go { if a < b { f.at[slot + 1].from = MINE } } else if a < b {
+            let s: Spot = f.at[slot + 1]
+            let had: u64 = f.used[slot + 1]
+            let base: u64 = if had == 0 { 0 } else { std.bytes.load_u32_le(f.space.all[s.arena.to_u64()].mem, s.at + had - 4).to_u64() }
+            let dst: [u8] = f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + (b - a) * 4)
+            let v: u64 = base
+            for r in 0..b - a { v += x.repr_a; std.bytes.store_u32_le_slice(mut dst, r * 4, (v & 0xFFFF_FFFF).to_u32()) }
+        }
+        f.used[slot + 1] += (b - a) * 4
+        if x.kind.is_blob() { f.put(slot, kit, x.part(from, to)); return }
+    } else if x.ends.from > 0 && !(x.kind is .Union) {
+        let e: [u8] = kit.at(x.ends)
+        from = if a == 0 { 0 } else { u32_at(e, a - 1).to_u64() }
+        to = if b == 0 { 0 } else { u32_at(e, b - 1).to_u64() }
+        // The ends have to count from the start of the copy. For a run from the very first row they do.
+        let j: u64 = slot + 1
+        if !f.go && (from > 0 || f.used[j] > 0 && f.at[j].from != MINE && f.at[j].at + f.at[j].len != x.ends.at + a * 4) { f.at[j].from = MINE }
+        if f.go && f.at[j].from == MINE {
+            let s: Spot = f.at[j]
+            let had: u64 = f.used[j]
+            // Where the last list so far ends.
+            let base: u64 = if had == 0 { 0 } else { std.bytes.load_u32_le(f.space.all[s.arena.to_u64()].mem, s.at + had - 4).to_u64() }
+            move_ends(mut f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + (b - a) * 4), e[a * 4..b * 4], from, base)
+            f.used[j] += (b - a) * 4
+        } else { f.put(j, kit, x.ends.part(a * 4, b * 4)) }
+        if x.kind.is_blob() { f.put(slot, kit, x.part(from, to)); return }
+    }
+    if x.kind is .Fixed { from = a * x.size.to_u64(); to = b * x.size.to_u64() }
+    let k: u64 = i + 1
+    while k < x.end { l.pour(kit, k, from, to, slot + (k - i) * 3, mut f); k = l.bits[k].end }
+}
+
+@inline fn Spot.part(s: Spot, a: u64, b: u64) -> Spot { Spot { at: s.at + a, len: b - a, ..s } }
+@inline fn Bit.part(x: Bit, a: u64, b: u64) -> Spot { x.data.part(a - x.off, b - x.off) }
+
+/// Number of Flat slots occupied by this column tree (matches `Loaded.pour` / `Column.slots`).
+fn ColumnInfo.flat_slots(c: ColumnInfo) -> u64 {
+    let n: u64 = 3
+    if !c.kind.is_blob() { for k in c.kids { n += k.flat_slots() } }
+    n
+}
+
+/// Whether this column tree contains a Union (which `Flat` doesn't support directly).
+fn ColumnInfo.has_union(c: ColumnInfo) -> bool {
+    if c.kind is .Union { return true }
+    if !c.kind.is_blob() { for k in c.kids { if k.has_union() { return true } } }
+    false
+}
+
+/// Whether both have nulls in the same places further down.
+fn ColumnInfo.in_step(c: ColumnInfo, with: ColumnInfo) -> bool {
+    for k in 0..c.kids.len() { if c.kids[k].has_nulls != with.kids[k].has_nulls || !c.kids[k].in_step(with.kids[k]) { return false } }
+    true
+}
+
+/// Pass 1 of direct-to-flat streaming: adds exact byte sizes from `ColumnInfo` without reading big runs.
+pub fn ColumnInfo.size_flat(c: ColumnInfo, slot: u64, mut f: Flat) {
+    let n: u64 = c.count.to_u64()
+    f.reach(slot)
+    if c.has_nulls { f.used[slot + 2] += n }
+    let w: u64 = c.kind.width()
+    if w > 0 { f.used[slot] += n * w; return }
+    if c.kind is .List | .Text | .Bytes {
+        f.used[slot + 1] += n * 4
+        if c.kind.is_blob() { f.used[slot] += c.kids[0].count.to_u64(); return }
+    }
+    let at: u64 = slot + 3
+    for k in c.kids { k.size_flat(at, mut f); at += k.flat_slots() }
+}
+
+/// Pass 2 of direct-to-flat streaming: reads and unpacks a whole-block column directly into `f`
+/// with zero intermediate `kit.out` or `kit.raw` retention.
+pub fn Part.pour_direct(p: Part, mut g: Page, c: ColumnInfo, slot: u64, mut kit: Kit, mut f: Flat) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    g.belongs(p, kit)?
+    let n: u64 = c.count.to_u64()
+    let stored: Kind = c.kind.stored()
+    let w: u64 = stored.width()
+    let holds: bool = c.kind.nests() || c.kind.is_blob()
+    // Uncompressed raw leaf column: read straight into Flat and verify in L2 cache.
+    if !holds && c.as_is() {
+        let size: u64 = c.size.to_u64()
+        if size != n * w { fail Damaged { at: c.from } }
+        if size == 0 { return }
+        let s: Spot = f.at[slot]
+        let dst: u64 = s.at + f.used[slot]
+        if !c.big {
+            p.need_short(g, c, mut kit)?
+            let _ = std.slice.copy_bytes(mut f.space.all[s.arena.to_u64()].mem.slice_mut(dst, dst + size), kit.raw.view(g, c.from, size))
+        } else if g.full {
+            let _ = std.slice.copy_bytes(mut f.space.all[s.arena.to_u64()].mem.slice_mut(dst, dst + size), kit.raw.view(g, c.from, size))
+        } else {
+            let sums_len: u64 = pieces(size) * 8
+            if p.fd.far { p.ensure(c.from, c.from + size)? }
+            let at: u64 = 0
+            while at < size {
+                let to: u64 = std.num.min(at + STEP, size)
+                kit.read += to - at
+                kit.reads += 1
+                p.read_into(mut kit.shelf, mut f.space.all[s.arena.to_u64()].mem.slice_mut(dst + at, dst + to), c.from + at)?
+                if !checked_run(f.space.all[s.arena.to_u64()].mem[dst + at..dst + to], kit.raw.view(g, c.sums, sums_len), size, at, to) { fail Damaged { at: c.from } }
+                at = to
+            }
+        }
+        f.used[slot] += size
+        return
+    }
+    let from_tmp: bool = c.big && !g.full
+    let tmp_base: u64 = 0
+    if !c.big { p.need_short(g, c, mut kit)? }
+    else if !g.full { tmp_base = p.pull_big_tmp(g, c, mut kit)? }
+    let lengths: bool = c.kind is .List | .Text | .Bytes
+    if n == 0 {
+        if c.tag != CONST || c.has_nulls || c.size != 0 { fail Damaged { at: c.from } }
+        if lengths && c.kids[0].count != 0 { fail Damaged { at: c.from } }
+        return
+    }
+    let text_data_start: u64 = if c.kind is .Text { f.used[slot] } else { 0 }
+    let text_ends_start: u64 = if c.kind is .Text { f.used[slot + 1] } else { 0 }
+    let text_base: u64 = 0
+    if lengths {
+        let s: Spot = f.at[slot + 1]
+        let had: u64 = f.used[slot + 1]
+        let base: u64 = if had == 0 { 0 } else { std.bytes.load_u32_le(f.space.all[s.arena.to_u64()].mem, s.at + had - 4).to_u64() }
+        text_base = base
+        if c.tag == CONST && !c.has_nulls {
+            if c.a * n != c.kids[0].count.to_u64() || base + c.a * n > std.u32.MAX.to_u64() { fail Damaged { at: c.from } }
+            let dst: [u8] = f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + n * 4)
+            let v: u64 = base
+            for i in 0..n { v += c.a; std.bytes.store_u32_le_slice(mut dst, i * 4, v.to_u32()) }
+            f.used[slot + 1] += n * 4
+        } else if !c.has_nulls {
+            let src: [u8] = if from_tmp { kit.tmp[tmp_base..tmp_base + c.size.to_u64()] } else { kit.raw.view(g, c.from, c.size.to_u64()) }
+            decode_into(.U32, c.tag, c.a, c.b, false, src, n, mut kit.shop, mut f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + n * 4)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+            if !add_up(mut f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + n * 4), n, base, base + c.kids[0].count.to_u64()) { fail Damaged { at: c.from } }
+            f.used[slot + 1] += n * 4
+        } else {
+            let size: u64 = n * 5
+            let tmp_slab: Berth = kit.out.take(size, LINE)
+            let src: [u8] = if from_tmp { kit.tmp[tmp_base..tmp_base + c.size.to_u64()] } else { kit.raw.view(g, c.from, c.size.to_u64()) }
+            decode_into(.U32, c.tag, c.a, c.b, true, src, n, mut kit.shop, mut kit.out.all[tmp_slab.arena].mem.slice_mut(tmp_slab.at, tmp_slab.at + size)) catch { Damaged { .. } => { kit.out.give(tmp_slab); fail Damaged { at: c.from } } }
+            if !add_up(mut kit.out.all[tmp_slab.arena].mem.slice_mut(tmp_slab.at, tmp_slab.at + n * 4), n, base, base + c.kids[0].count.to_u64()) { kit.out.give(tmp_slab); fail Damaged { at: c.from } }
+            let _ = std.slice.copy_bytes(mut f.space.all[s.arena.to_u64()].mem.slice_mut(s.at + had, s.at + had + n * 4), kit.out.all[tmp_slab.arena].mem[tmp_slab.at..tmp_slab.at + n * 4])
+            f.used[slot + 1] += n * 4
+            f.put(slot + 2, kit, Spot { from: 2, arena: tmp_slab.arena.to_u32(), at: tmp_slab.at, len: 0 }.part(n * 4, size))
+            kit.out.give(tmp_slab)
+        }
+        if c.kind.is_blob() {
+            p.pour_direct(mut g, c.kids[0], slot, mut kit, mut f)?
+            if c.kind is .Text {
+                let sd: Spot = f.at[slot]
+                let d: [u8] = f.space.all[sd.arena.to_u64()].mem[sd.at + text_data_start..sd.at + f.used[slot]]
+                if !std.bytes.is_valid_utf8(d) { fail Damaged { at: c.from } }
+                let se: Spot = f.at[slot + 1]
+                let e: [u8] = f.space.all[se.arena.to_u64()].mem[se.at + text_ends_start..se.at + f.used[slot + 1]]
+                for r in 0..n { let at: u64 = u32_at(e, r).to_u64() - text_base; if at < d.len && d[at] & 0xC0 == 0x80 { fail Damaged { at: c.from } } }
+            }
+            return
+        }
+    } else if (c.kind is .Fixed | .Struct) && !c.has_nulls {
+        if c.tag != CONST || (n > 0 && c.a != 1) { fail Damaged { at: c.from } }
+    } else if !holds && !c.has_nulls {
+        // Compressed non-null leaf column (e.g. LIDAR SPLIT|LZ4): unpack directly into Flat!
+        let s: Spot = f.at[slot]
+        let dst: u64 = s.at + f.used[slot]
+        let src: [u8] = if from_tmp { kit.tmp[tmp_base..tmp_base + c.size.to_u64()] } else { kit.raw.view(g, c.from, c.size.to_u64()) }
+        decode_into(stored, c.tag, c.a, c.b, false, src, n, mut kit.shop, mut f.space.all[s.arena.to_u64()].mem.slice_mut(dst, dst + n * w)) catch { Damaged { .. } => { fail Damaged { at: c.from } } }
+        f.used[slot] += n * w
+        return
+    } else {
+        let size: u64 = n * w + (if c.has_nulls { n } else { 0 })
+        let tmp_slab: Berth = kit.out.take(size, LINE)
+        let src: [u8] = if from_tmp { kit.tmp[tmp_base..tmp_base + c.size.to_u64()] } else { kit.raw.view(g, c.from, c.size.to_u64()) }
+        decode_into(stored, c.tag, c.a, c.b, c.has_nulls, src, n, mut kit.shop, mut kit.out.all[tmp_slab.arena].mem.slice_mut(tmp_slab.at, tmp_slab.at + size)) catch { Damaged { .. } => { kit.out.give(tmp_slab); fail Damaged { at: c.from } } }
+        if !holds { f.put(slot, kit, Spot { from: 2, arena: tmp_slab.arena.to_u32(), at: tmp_slab.at, len: 0 }.part(0, n * w)) }
+        if c.has_nulls { f.put(slot + 2, kit, Spot { from: 2, arena: tmp_slab.arena.to_u32(), at: tmp_slab.at, len: 0 }.part(n * w, size)) }
+        kit.out.give(tmp_slab)
+        if !holds { return }
+    }
+    let at: u64 = slot + 3
+    for k in c.kids { p.pour_direct(mut g, k, at, mut kit, mut f)?; at += k.flat_slots() }
+}
+
+/// Memory all its columns would take on their own (logical bytes).
+pub fn Loaded.bytes(l: Loaded) -> u64 {
+    let t: u64 = 0
+    for b in l.bits {
+        let d: u64 = if b.repr == REPR_CONST || b.repr == REPR_LINEAR { b.count * b.kind.width() } else { b.data.len }
+        let e: u64 = if b.repr == REPR_UNIFORM { b.count * 4 } else { b.ends.len }
+        t += d + e + b.valid.len
+    }
+    t
+}
+
+pub fn Kit.free(mut kit: Kit, l: Loaded) { kit.out.give(l.made); for r in l.raws { kit.raw.give(r) } }
+
+pub fn Kit.shut_page(mut kit: Kit, g: Page) { kit.raw.give(g.file) }
+
+/// Which rows have times in `from..to`, given the clock's values.
+pub fn Kit.times_in(k: Kit, g: Page, l: Loaded, clock: u64, from: i64, to: i64) -> Vec<(u64, u64)> { k.hits_bit(l, 0, k.sorted(g, clock), from, to) }
+
+pub fn Kit.done(mut kit: Kit, move g: Page, move l: Loaded) { kit.raw.give(g.file); kit.out.give(l.made); for r in l.raws { kit.raw.give(r) } }
+
+/// A whole block, every column ready.
+pub fn Part.whole(p: Part, k: Block, mut kit: Kit) -> (Page, Loaded) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = p.page(k, true, mut kit)?
+    errdefer kit.shut_page(g)
+    let every: Vec<u64> = []
+    for i in 0..g.cols.len() { every.push(i) }
+    let l: Loaded = p.pull(mut g, every, [], true, mut kit)?
+    (move g, move l)
+}
+
+/// Reads the start of a block, or takes back one that was closed a moment ago, or is always here.
+fn Kit.open(mut kit: Kit, parts: Vec<Part>, part: u64, block: u64) -> Page needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let opened: u64 = parts[part].fd.opened
+    if part < kit.first.len() {
+        let at: u64 = kit.first[part] + block
+        if at < kit.kept.len() && kit.kept[at].opened == opened { return Page { k: kit.kept[at].k, opened, owner: kit.identity, file: Berth.none(), base: 0, cols: [], short: true, full: true, ready: .None, home: at + 1 } }
+    }
+    let k: Block = parts[part].o.blocks[block]
+    for i in 0..kit.open.len() { if kit.open[i].opened == opened && kit.open[i].k.at == k.at { if (try kit.open.swap_remove(i)) is .Ok(g) { return move g } } }
+    parts[part].page(k, false, mut kit)?
+}
+
+/// Done with a block for now. The last few stay open, because one question often needs a block twice.
+fn Kit.close(mut kit: Kit, move g: Page, move l: Loaded) {
+    kit.free(l)
+    if g.home > 0 { return }
+    if kit.open.len() >= OPENS { if (try kit.open.remove(0)) is .Ok(x) { kit.raw.give(x.file) } }
+    kit.open.push(move g)
+}
+
+/// Whether column `i` of a block never goes down, and whether it has nulls.
+@inline fn Kit.sorted(k: Kit, g: Page, i: u64) -> bool { if g.home > 0 { k.kept[g.home - 1].cols[i].sorted } else { g.cols[i].sorted } }
+@inline fn Kit.gaps(k: Kit, g: Page, i: u64) -> bool { if g.home > 0 { k.kept[g.home - 1].cols[i].has_nulls } else { g.cols[i].has_nulls } }
+
+/// Forgets the blocks kept open.
+pub fn Kit.shut(mut kit: Kit) { for x in kit.open { kit.raw.give(x.file) }; kit.open.clear() }
+
+/// The values of the `i`th column asked for.
+@inline fn Kit.data(k: view Kit, l: Loaded, i: u64) -> [u8] from { k } { k.at(l.bits[l.tops[i]].data) }
+
+/// Value `row` of 64-bit column `col`, handling `REPR_CONST` and `REPR_LINEAR` in O(1).
+@inline @overflow(wrap)
+fn Kit.bit_u64(k: view Kit, l: Loaded, col: u64, row: u64) -> u64 {
+    let b: Bit = l.bits[l.tops[col]]
+    if b.repr == REPR_CONST { return b.repr_a }
+    if b.repr == REPR_LINEAR { return b.repr_a + b.repr_b * row }
+    u64_at(k.at(b.data), row)
+}
+
+/// First row at or after `t` in a sorted 64-bit clock column, handling `REPR_CONST` and `REPR_LINEAR`.
+fn Kit.lower_bit(k: view Kit, l: Loaded, col: u64, t: i64) -> u64 {
+    let b: Bit = l.bits[l.tops[col]]
+    let n: u64 = b.count
+    if b.repr == REPR_CONST { return if b.repr_a.to_i64() < t { n } else { 0 } }
+    if b.repr == REPR_LINEAR {
+        let (lo, hi) = (0u64, n)
+        while lo < hi { let mid: u64 = (lo + hi) / 2; if (b.repr_a.wrapping_add(b.repr_b.wrapping_mul(mid))).to_i64() < t { lo = mid + 1 } else { hi = mid } }
+        return lo
+    }
+    lower_in(k.at(b.data), t)
+}
+
+/// `hits_in` on a loaded clock column, handling `REPR_CONST` and `REPR_LINEAR`.
+fn Kit.hits_bit(k: view Kit, l: Loaded, col: u64, sorted: bool, from: i64, to: i64) -> Vec<(u64, u64)> {
+    let b: Bit = l.bits[l.tops[col]]
+    let n: u64 = b.count
+    if b.repr == REPR_PLAIN { return hits_in(k.at(b.data), sorted, from, to) }
+    let out: Vec<(u64, u64)> = []
+    if sorted {
+        let a: u64 = if from == std.i64.MIN { 0 } else { k.lower_bit(l, col, from) }
+        let z: u64 = if to == std.i64.MAX { n } else { k.lower_bit(l, col, to) }
+        if a < z { out.push((a, z)) }
+        return out
+    }
+    let i: u64 = 0
+    while i < n {
+        let a: u64 = i
+        while i < n && k.bit_u64(l, col, i).to_i64() >= from && before(k.bit_u64(l, col, i).to_i64(), to) { i += 1 }
+        if i > a { out.push((a, i)) } else { i += 1 }
+    }
+    out
+}
+
+/// First row at or after `t`, in sorted times.
+fn lower_in(times: [u8], t: i64) -> u64 {
+    let (lo, hi) = (0u64, times.len / 8)
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if u64_at(times, mid).to_i64() < t { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// `hits`, on times still in their buffer.
+fn hits_in(times: [u8], sorted: bool, from: i64, to: i64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n: u64 = times.len / 8
+    if sorted {
+        let a: u64 = if from == std.i64.MIN { 0 } else { lower_in(times, from) }
+        let b: u64 = if to == std.i64.MAX { n } else { lower_in(times, to) }
+        if a < b { out.push((a, b)) }
+        return out
+    }
+    let i: u64 = 0
+    while i < n {
+        let a: u64 = i
+        while i < n && u64_at(times, i).to_i64() >= from && before(u64_at(times, i).to_i64(), to) { i += 1 }
+        if i > a { out.push((a, i)) } else { i += 1 }
+    }
+    out
+}
+
+/// Which rows of a column have a value, without reading what the values are. Empty means all do.
+fn Part.reals(p: Part, mut g: Page, column: u64, mut kit: Kit) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !kit.gaps(g, column) { return [] }
+    let l: Loaded = p.pull(mut g, [column], [(0, 0)], false, mut kit)?
+    let v: Vec<u8> = kit.at(l.bits[l.tops[0]].valid).to_vec()
+    kit.free(l)
+    v
+}
+
+/// Part of a field: some rows of one block. The clock is column 0 of `at`, the values column 1.
+pub struct Stretch { pub page: Page, pub at: Loaded, pub runs: Vec<(u64, u64)>, part: u64 }
+
+/// Every value given in a stretch of time, oldest first, left where they were read. `n` rows in all.
+pub struct Series { pub n: u64, pub all: Vec<Stretch> }
+
+pub fn Series.done(move s: Series, mut kit: Kit) { kit.free_all(s.all) }
+
+fn Kit.free_all(mut kit: Kit, all: Vec<Stretch>) { for x in all { kit.shut_page(x.page); kit.free(x.at) } }
+
+/// The same rows as `between`, in place. Nothing when that can't be: when the rows aren't stored in order
+/// (by time, then by row ID), or blocks overlap, or the kinds differ, or rows share a moment in files that could
+/// be in doubt about their order. Then `between` sorts a copy and says what's in doubt.
+pub fn series(parts: Vec<Part>, n: Name, clock: str, from: i64, to: i64, mut kit: Kit) -> Option<Series> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    series_with(parts, n, clock, from, to, !may_blur(parts), mut kit)?
+}
+
+/// `series`, but only with `ties` may rows share a moment.
+fn series_with(parts: Vec<Part>, n: Name, clock: str, from: i64, to: i64, ties: bool, mut kit: Kit) -> Option<Series> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let every: Vec<Place> = places(parts, n, clock)
+    if every.len() == 0 { return .None }
+    let all: Vec<Place> = []
+    if every.len() == 1 {
+        if every[0].still { return .None }
+        all = move every
+    } else {
+        let (some, mixed, _) = of_one_kind(parts, every)
+        if mixed { return .None }
+        for x in some { if x.still { return .None } }
+        all = move some
+        all.sort_by { a, b => a.lo.cmp(b.lo) }
+    }
+    series_of(parts, all, from, to, ties, mut kit)?
+}
+
+/// Already selected, compatible non-static blocks in order of their start. Nothing if two rows share a moment.
+fn series_in(parts: Vec<Part>, all: [Place], from: i64, to: i64, mut kit: Kit) -> Option<Series> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    series_of(parts, all, from, to, false, mut kit)?
+}
+
+fn series_of(parts: Vec<Part>, all: [Place], from: i64, to: i64, ties: bool, mut kit: Kit) -> Option<Series> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Series = Series { n: 0, all: [] }
+    errdefer kit.free_all(out.all)
+    let last: Option<i64> = .None
+    for x in all {
+        if x.hi < from || !before(x.lo, to) { continue }
+        let p: view Part = parts[x.part]
+        let g: Page = kit.open(parts, x.part, x.block)?
+        errdefer kit.shut_page(g)
+        let whole: bool = x.lo >= from && before(x.hi, to)
+        let sorted: bool = kit.sorted(g, x.clock)
+        let has: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+        let runs: Vec<(u64, u64)> = []
+        let tl: Loaded = p.pull(mut g, [x.clock], [], false, mut kit)?
+        if !whole {
+            runs = kit.hits_bit(tl, 0, sorted, from, to)
+            if runs.len() == 0 { kit.close(move g, move tl); continue }
+        } else { runs.push((0, x.rows_in(parts))) }
+        if has.len() > 0 { runs = only_real(runs, has) }
+        // Check the order BEFORE reading/verifying the value column. `level`: some rows share a moment.
+        let ok: bool = true
+        let level: bool = false
+        let next_last: Option<i64> = last
+        let add_n: u64 = 0
+        let tb: Bit = tl.bits[tl.tops[0]]
+        for r in runs {
+            if r.0 == r.1 { continue }
+            let prev: i64 = kit.bit_u64(tl, 0, r.0).to_i64()
+            if next_last is .Some(z) { ok = ok && prev >= z; level = level || prev == z }
+            if tb.repr == REPR_CONST {
+                level = level || r.1 - r.0 > 1
+                next_last = .Some(prev)
+            } else if tb.repr == REPR_LINEAR {
+                ok = ok && (r.1 - r.0 == 1 || tb.repr_b.to_i64() >= 0)
+                level = level || (r.1 - r.0 > 1 && tb.repr_b == 0)
+                next_last = .Some(kit.bit_u64(tl, 0, r.1 - 1).to_i64())
+            } else {
+                let times: [u8] = kit.at(tb.data)
+                let (bad, same) = (0u64, 0u64)
+                for i in r.0 + 1..r.1 { let t: i64 = u64_at(times, i).to_i64(); bad += if t >= prev { 0 } else { 1 }; same += if t == prev { 1 } else { 0 }; prev = t }
+                ok = ok && bad == 0
+                level = level || same > 0
+                next_last = .Some(prev)
+            }
+            add_n += r.1 - r.0
+        }
+        if ok && level { ok = ties && ids_rise(parts, x, mut g, tl, runs, mut out.all, mut kit)? }
+        kit.free(tl)
+        if !ok { kit.close(move g, Loaded { made: Berth.none(), raws: [], used: 0, bits: [], tops: [] }); Series.done(move out, mut kit); return .None }
+        last = next_last
+        out.n += add_n
+        let some: Vec<(u64, u64)> = if whole { [] } else { runs.clone() }
+        let l: Loaded = p.pull(mut g, [x.clock, x.column], some, false, mut kit)?
+        out.all.push(Stretch { page: move g, at: move l, runs: move runs, part: x.part })
+    }
+    .Some(move out)
+}
+
+/// Whether rows that share a moment are stored in the order of their IDs, with none twice. `before` holds
+/// the stretches that came earlier, as the first row here can share a moment with the last one there.
+fn ids_rise(parts: Vec<Part>, x: Place, mut g: Page, tl: Loaded, runs: Vec<(u64, u64)>, mut before: Vec<Stretch>, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[x.part]
+    let s: view Schema = p.o.schemas[p.o.blocks[x.block].channel.to_u64()]
+    if !s.ids { return false }
+    let clks: u64 = s.clocks.to_u64()
+    let ids: Loaded = p.pull(mut g, [clks, clks + 1], [], false, mut kit)?
+    let rises: bool = true
+    let last: Option<(i64, u64, u64)> = .None
+    if before.len() > 0 {
+        let e: u64 = before.len() - 1
+        let q: view Part = parts[before[e].part]
+        let row: u64 = before[e].runs[before[e].runs.len() - 1].1 - 1
+        let at: i64 = kit.bit_u64(before[e].at, 0, row).to_i64()
+        if at == kit.bit_u64(tl, 0, runs[0].0).to_i64() {
+            let c: u64 = q.o.schemas[before[e].page.k.channel.to_u64()].clocks.to_u64()
+            let old: Loaded = q.pull(mut before[e].page, [c, c + 1], [], false, mut kit)?
+            last = .Some((at, kit.bit_u64(old, 0, row), kit.bit_u64(old, 1, row)))
+            kit.free(old)
+        }
+    }
+    for r in runs {
+        for i in r.0..r.1 {
+            let (t, hi, lo) = (kit.bit_u64(tl, 0, i).to_i64(), kit.bit_u64(ids, 0, i), kit.bit_u64(ids, 1, i))
+            if last is .Some(z) { if z.0 == t && !(hi > z.1 || (hi == z.1 && lo > z.2)) { rises = false; break } }
+            last = .Some((t, hi, lo))
+        }
+        if !rises { break }
+    }
+    kit.free(ids)
+    rises
+}
+
+fn Place.rows_in(x: Place, parts: Vec<Part>) -> u64 { parts[x.part].o.blocks[x.block].rows.to_u64() }
+
+fn only_real(runs: Vec<(u64, u64)>, has: Vec<u8>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for r in runs {
+        let i: u64 = r.0
+        while i < r.1 { let a: u64 = i; while i < r.1 && has[i] != 0 { i += 1 }; if i > a { out.push((a, i)) } else { i += 1 } }
+    }
+    out
+}
+
+/// A copy, in one piece: the clock, then the values.
+pub fn Series.rows(s: Series, kit: Kit) -> Rows {
+    let out: Rows = Rows { n: 0, cols: [], still: false }
+    s.copy_to(kit, mut out)
+    if out.cols.len() == 2 { out.cols[1].valid.clear() }
+    out
+}
+
+fn Series.copy_to(s: Series, kit: Kit, mut out: Rows) {
+    out.n += s.n
+    for x in s.all {
+        for r in x.runs {
+            for c in 0..2 {
+                let some: Column = x.at.rows_of(kit, x.at.tops[c], r.0, r.1)
+                if out.cols.len() <= c { out.cols.push(some.like()) }
+                out.cols[c].append(some, 0, some.len())
+            }
+        }
+    }
+}

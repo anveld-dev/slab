@@ -1,0 +1,92 @@
+/// Which rows of several files go in an MCAP. What's in more than one of them goes in once, by the rules in `once.blood`.
+namespace slab.mcap
+
+/// The rows of a block that go in, by part and block. A block that isn't here goes in whole. `settled` is what the
+/// receipts of a recording come to without the others, by part and the recording's number there. `repeats` were left out.
+/// `notes` are those of channels that say something else now, by part and channel.
+struct Once { rows: std.Map<(u64, u64), Vec<(u64, u64)>>, settled: std.Map<(u64, u32), slab.Standing>, notes: std.Map<(u64, u64), Vec<(str, str)>>, repeats: u64 }
+
+fn Once.of(parts: Vec<slab.Part>, selected: Vec<u64>) -> Once needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let out: Once = Once { rows: std.Map.new(), settled: std.Map.new(), notes: std.Map.new(), repeats: 0 }
+    if selected.len() < 2 { return out }
+    let (_, every) = slab.everything_in(parts)
+    let lanes: Vec<slab.Lane> = [l.clone() for l in every if selected.contains(l.part) && l.to.role != slab.DEFINITIONS]
+    let all: Vec<slab.Take> = []
+    for i in 0..lanes.len() {
+        let part: u64 = lanes[i].part
+        for block in parts[part].by_channel[lanes[i].channel] { all.push(slab.Take { file: 0, part, block, lane: i, before: false, maybe: false, runs: [], home: (part, block) }) }
+    }
+    let kits: slab.Kits = slab.Kits.new()
+    defer slab.Kits.done(move kits)
+    let left: std.Map<(u64, u64), Vec<(u64, u64)>> = std.Map.new()
+    for t in slab.once_each(parts, mut lanes, kits, all.clone(), "", false)? { left.insert(t.home, t.runs.clone()) }
+    for l in lanes { if l.to.note(slab.UNORDERED) != parts[l.part].o.schemas[l.channel].note(slab.UNORDERED) { out.notes.insert((l.part, l.channel), l.to.notes.clone()) } }
+    let gone: std.Map<u64, u64> = std.Map.new()
+    for t in all {
+        let runs: Vec<(u64, u64)> = left.lookup(t.home) ?? []
+        if runs.is_empty() && left.contains(t.home) { continue }
+        let less: u64 = parts[t.part].o.blocks[t.block].rows.to_u64()
+        for r in runs { less -= r.1 - r.0 }
+        out.rows.insert(t.home, move runs)
+        out.repeats += less
+        gone.insert(t.lane, (gone.lookup(t.lane) ?? 0) + less)
+    }
+    out.settle(parts, lanes, gone)
+    out
+}
+
+/// A channel of file `part` with the notes that go in.
+fn Once.channel(o: Once, part: u64, s: slab.Schema) -> slab.Schema {
+    let x: slab.Schema = s.clone()
+    if o.notes.lookup((part, s.channel.to_u64())) is .Some(n) { x.notes = move n }
+    x
+}
+
+/// Channels go in one after another, those that are messages first. That can change which row of a moment is last, and then
+/// they say so. Files keep their order, so only a message in a later file than something else can end up before it, or one
+/// further on in the same file.
+fn Once.note_moves(mut o: Once, parts: Vec<slab.Part>, selected: Vec<u64>) needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let some: Vec<(u64, u64)> = []
+    for messages in [true, false] { for i in selected { for s in parts[i].o.schemas { if s.message.is_some() == messages && s.role == slab.READINGS { some.push((i, s.channel.to_u64())) } } } }
+    let bad: Vec<slab.Clash> = slab.clashes_in(parts, some, o.rows, { a, b => if some[a].0 < some[b].0 || parts[some[a].0].o.schemas[some[a].1].ids || parts[some[b].0].o.schemas[some[b].1].ids { .Never } else { .Places } })?
+    for x in bad { if x.first { for i in [x.a, x.b] {
+        let s: slab.Schema = o.channel(some[i].0, parts[some[i].0].o.schemas[some[i].1])
+        let all: Vec<str> = s.in_doubt()
+        slab.add_name(mut all, x.clock)
+        s.note_doubt(all)
+        o.notes.insert(some[i], s.notes.clone())
+    } } }
+}
+
+/// How many rows of a block go in, and which if that's not all of them.
+fn Once.goes_in(o: Once, part: u64, block: u64, rows: u64) -> (u64, Vec<(u64, u64)>) {
+    let .Some(runs) = o.rows.lookup((part, block)) else { return (rows, []) }
+    let n: u64 = 0
+    for x in runs { n += x.1 - x.0 }
+    (n, move runs)
+}
+
+/// Receipts say how many rows there are. Where some were left out, they have to say it of what's left.
+fn Once.settle(mut o: Once, parts: Vec<slab.Part>, lanes: Vec<slab.Lane>, gone: std.Map<u64, u64>) {
+    let left: slab.Counts = slab.Counts { all: std.Map.new() }
+    let changed: std.Set<u32> = std.Set.new()
+    for i in 0..lanes.len() {
+        let l: view slab.Lane = lanes[i]
+        let .Some(which) = l.to.counts_for() else { continue }
+        let less: u64 = gone.lookup(i) ?? 0
+        left.add(l.to.recording.to_u64(), which, parts[l.part].rows_in(l.channel) - less)
+        if less > 0 { let _ = changed.insert(l.to.recording) }
+    }
+    for who in changed.items_view() {
+        let alone: bool = !lanes.any({ l => l.to.recording == who && parts[l.part].o.recordings[parts[l.part].o.schemas[l.channel].recording.to_u64()].claims_capture() })
+        let s: slab.Standing = slab.standing_together(parts, lanes, who, alone, .None, .Some(left.clone()))
+        for l in lanes { if l.to.recording == who { o.settled.insert((l.part, parts[l.part].o.schemas[l.channel].recording), s.clone()) } }
+    }
+}
+
+/// Only these rows of some columns.
+fn thinned(c: Vec<slab.Column>, runs: Vec<(u64, u64)>) -> Vec<slab.Column> {
+    let out: Vec<slab.Column> = [x.like() for x in c]
+    for r in runs { for i in 0..c.len() { out[i].append(c[i], r.0, r.1) } }
+    out
+}

@@ -1,0 +1,55 @@
+/// Commands that go over a whole recording, which stays on the disk: `check`, `repair`, `tidy`, `front` and `info`.
+namespace slab.bench.whole
+
+/// Runs a command if it's one of these, and gives back the exit code.
+pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.sys.IoError, slab.Damaged, slab.Unsupported, slab.Refused, std.os.Errno } {
+    if !(a[0] == "check" || a[0] == "repair" || a[0] == "tidy" || a[0] == "front" || a[0] == "info") { return .None }
+    if a[0] == "info" && slab.is_web(a[1]) {
+        let far: slab.Part = slab.Part.far(a[1])?
+        info(far.o)
+        slab.Part.close(move far)
+        return .Some(0)
+    }
+    let r: slab.Remains = slab.Remains.open(a[1])?
+    // That takes a few milliseconds, and only matters if there's a lot.
+    if r.size > slab.SMALL { slab.give_back_early() }
+    if a[0] == "check" || a[0] == "front" {
+        defer slab.Remains.close(move r)
+        if a[0] == "check" { return .Some(check(r)?) }
+        let _ = r.seal(a[2])?
+        return .Some(0)
+    }
+    let was: u64 = r.size
+    let p: slab.Part = slab.Remains.part(move r)
+    defer slab.Part.close(move p)
+    if a[0] == "info" { info(p.o); return .Some(0) }
+    if a[0] == "repair" {
+        let missing: u64 = p.o.lost_blocks
+        let left: slab.Left = p.leave_bad()?
+        std.sys.Stdio.eprintln("$missing blocks missing, ${left.damaged} damaged, ${p.o.blocks.len()} saved")
+        for x in left.lost { std.sys.Stdio.eprintln("lost ${x.rows} rows of ${x.path}${if x.field == "" { "" } else { ", but only ${x.field}" }}") }
+    }
+    let remark: bool = a.len() == 4 && a[3] == "remark"
+    if !remark { let bad: u64 = p.wrong_marks()?; if bad > 0 { std.sys.Stdio.eprintln("$bad keyframe marks are wrong, and were kept. Add `remark` to replace them.") } }
+    let r: slab.Tidied = p.tidy(a[2], std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), remark)?
+    std.sys.Stdio.eprintln("${p.o.blocks.len()} chunks, $was bytes -> ${r.chunks} chunks, ${r.size} bytes, ${r.rows} rows")
+    .Some(0)
+}
+
+fn check(f: slab.Remains) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
+    let r: slab.Report = f.check()?
+    std.sys.Stdio.eprintln("perfect=${r.perfect()} blocks=${r.blocks} rows=${r.rows} bad_blocks=${r.bad_blocks} bad_columns=${r.bad_columns} lost_bytes=${r.lost} good_index=${r.good_index} good_header=${r.good_header}${if r.bad_index > 0 { " bad_index_parts=${r.bad_index}" } else { "" }}${if r.faults > 0 { " seal damaged" } else { "" }}")
+    if f.marked_incomplete() { std.sys.Stdio.eprintln("It says that something was lost before it was written.") }
+    if r.perfect() { 0 } else { 1 }
+}
+
+/// What's in it, going by the index.
+fn info(o: slab.Opened) needs { std.sys.Stdio } {
+    for s in o.schemas {
+        let rows: u64 = 0
+        let n: u64 = 0
+        for b in o.blocks { if b.channel == s.channel { rows += b.rows.to_u64(); n += 1 } }
+        std.sys.Stdio.eprintln("${s.path}: $rows rows in $n chunks")
+        for x in s.fields { std.sys.Stdio.eprintln("    ${x.name} ${x.kind} ${x.unit}") }
+    }
+}

@@ -1,0 +1,26 @@
+/// What the packed-block code shares, from Blood's own pkg/lz4.
+namespace slab.lz4
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Truncated,
+    Corrupt,
+    OutputTooLarge,
+    BadMagic,
+    UnsupportedVersion,
+    UnsupportedFeature,
+    HeaderChecksumMismatch,
+    ChecksumMismatch,
+}
+pub struct CompressScratch {
+    priv table: buf<u32>
+    priv tmp: buf<u8>
+    priv origin: u64
+}
+pub fn CompressScratch.new() -> CompressScratch {
+    CompressScratch {
+        table: std.buf.new<u32>(),
+        tmp: std.buf.new<u8>(),
+        origin: ORIGIN_INIT,
+    }
+}

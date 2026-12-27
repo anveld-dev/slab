@@ -1,0 +1,331 @@
+/// Which of several rows at one moment counts, and whether that's known.
+///
+/// Slab says it's the one with the highest ID, or else the last one written. That's only right while rows are in the order
+/// they were recorded in. Joining files that share moments can lose it. The file then says so in a note on its channels, and
+/// this is the only place that makes something of those notes. Whatever turns the last row of a moment into an answer asks
+/// here, and shows the doubt if there is any.
+///
+/// - `Contest` takes the rows of one moment, one at a time. The rules use it as they go.
+/// - `Blur` has every stretch of time in which a value is in doubt. That's for everything else.
+///
+/// A file with no such note is what it says it is, and finding that out takes no reading at all.
+namespace slab
+
+/// A note on channels: the clocks, as a JSON list, on which rows of the same moment might not be in the order they were
+/// recorded in. A clock called "" stands for rows without one.
+pub const UNORDERED: str = "slab:unordered"
+
+/// A note on channels whose rows might not be there, or have another value, if nothing had been lost. That's so for what's
+/// calculated from a value in doubt, and for the rows a cut takes along when it can't tell which one was still true.
+pub const MAYBE: str = "slab:maybe"
+
+/// A note on channels whose row IDs were made up by an export, with a number for that export. Within one the IDs keep rows
+/// in order. Between two they mean nothing.
+pub const NUMBERED: str = "slab:numbered"
+
+/// What's known about a row: it's in its place, its place at the moment was lost, or it might not be there at all.
+@derive(Copy, Eq)
+pub enum Sure { Known, Lost, Maybe }
+
+/// Whether the order of rows at the same moment on this clock is in doubt. A note we can't read is about all of them.
+pub fn Schema.doubted(s: Schema, clock: str) -> bool {
+    let .Some(x) = s.note(UNORDERED) else { return false }
+    let names: Vec<str> = std.json.decode<Vec<str>>(x) catch { std.json.Bad { .. } => { return true } }
+    names.contains(clock)
+}
+
+/// How sure the rows of a channel are on a clock. Rows without a clock are on "", whichever one was asked for.
+pub fn Schema.sure(s: Schema, clock: str) -> Sure {
+    if s.notes.is_empty() { return .Known }
+    if s.note(MAYBE).is_some() { return .Maybe }
+    // Imported rows of a moment are all true, whichever comes last. See `rules_crowd.blood`.
+    if s.doubted(if s.clocks == 0 { "" } else { clock }) && !s.rests_on_import() { .Lost } else { .Known }
+}
+
+/// Whether anything in a file is in doubt. About rows with a clock, "" only matters once they lose it.
+fn Opened.blurred(o: Opened) -> bool { o.schemas.any({ s => s.note(MAYBE).is_some() || (if s.note(UNORDERED) is .Some(x) { s.clocks == 0 || x != ONLY_STILL } else { false }) }) }
+
+/// What `UNORDERED` says on a channel with a clock if rows of different moments aren't in the order they were recorded in,
+/// and that's all. Nobody goes by that, unless a copy leaves out its last clock.
+const ONLY_STILL: str = "[\"\"]"
+
+/// What a channel's row IDs are good for: rows with the same answer can be put in order by them. Without one, only where
+/// a row is written counts.
+fn Schema.book(s: Schema) -> str {
+    if !s.ids { return "" }
+    if s.note(NUMBERED) is .Some(n) { return "$NUMBERED $n" }
+    if s.origin().is_some() { "" } else { "ids" }
+}
+
+/// The rows of one moment that could be the one that counts. `key` is a number for what a row says.
+@derive(Copy)
+pub struct Contest { first: Option<u64>, differ: bool, lost: bool, maybe: bool }
+
+pub fn Contest.new() -> Contest { Contest { first: .None, differ: false, lost: false, maybe: false } }
+
+pub fn Contest.add(mut t: Contest, key: u64, s: Sure) {
+    if t.first is .Some(x) { if x != key { t.differ = true } } else { t.first = .Some(key) }
+    if s is .Lost { t.lost = true }
+    if s is .Maybe { t.maybe = true }
+}
+
+/// Whether another one could have been the last. It makes no difference if they all say the same.
+pub fn Contest.unsure(t: Contest) -> bool { t.maybe || (t.lost && t.differ) }
+
+/// When a value is in doubt. `spans` are in order and apart: the first moment that is, and the last before it's known again.
+/// `moments` is how many moments it comes from.
+pub struct Blur { pub spans: Vec<(i64, i64)>, pub moments: u64 }
+
+pub fn Blur.none() -> Blur { Blur { spans: [], moments: 0 } }
+pub fn Blur.any(b: Blur) -> bool { !b.spans.is_empty() }
+
+/// Whether the value that holds at `t` is in doubt.
+pub fn Blur.at(b: Blur, t: i64) -> bool { b.within(t, t) }
+
+/// Whether it is at any time from `from` to `to`, with both included.
+pub fn Blur.within(b: Blur, from: i64, to: i64) -> bool {
+    let (lo, hi) = (0u64, b.spans.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if b.spans[mid].1 < from { lo = mid + 1 } else { hi = mid } }
+    lo < b.spans.len() && b.spans[lo].0 <= to
+}
+
+/// What everyone says about a value in doubt.
+pub const IN_DOUBT: str = "in doubt: files were put together without knowing which reading came last"
+
+/// The same about a camera's picture, where it's one more reason why nobody can tell if that's the right one.
+pub const ORDER_LOST: str = "Files were put together without knowing which reading came last, so this frame, or one it builds on, may not be the one that counts."
+
+/// The same as a sentence about something that has been in doubt, or nothing if it never was.
+pub fn Blur.why(b: Blur, what: str) -> str {
+    if !b.any() { return "" }
+    "$what is $IN_DOUBT at ${if b.moments == 1 { "one moment" } else { "${b.moments} moments" }}."
+}
+
+/// Whether anything in these files could be in doubt. If not, there's nothing to look for.
+pub fn may_blur(parts: Vec<Part>) -> bool { parts.len() > 1 || parts.any({ p => p.blurred }) }
+
+/// One row with a say in a value.
+@derive(Copy)
+struct Voice { t: i64, place: u64, row: u64, key: u64 }
+
+/// What a clear says, whatever it's cleared with.
+priv const CLEARED: u64 = 0xC1EA_2ED0_0000_0001
+
+/// When a field is in doubt on a clock, with everything that has a say in it: its rows in all files, and clears on its path.
+/// With `from_above` also those on paths above that reach down.
+pub fn blur_of(parts: Vec<Part>, n: Name, clock: str, from_above: bool, mut kit: Kit) -> Blur needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    blur_between(parts, n, clock, from_above, std.i64.MIN, std.i64.MAX, mut kit)?
+}
+
+/// The same for what's given from `from` to `to`, with both included. A value from before that isn't looked at.
+pub fn blur_between(parts: Vec<Part>, n: Name, clock: str, from_above: bool, from: i64, to: i64, mut kit: Kit) -> Blur needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !may_blur(parts) { return Blur.none() }
+    heard(parts, (0, parts.len()), n, clock, from_above).blur(parts, from, to, mut kit)?
+}
+
+/// Everything in doubt in some of the files, those from `some.0` up to `some.1`: the path, field and clock, and when, also
+/// if it's a clear on a path above that is. A field without a clock is on "". Nothing is read of files that say nothing of the kind.
+fn blurs_in(parts: Vec<Part>, some: (u64, u64), mut kit: Kit) -> Vec<(Name, str, Blur)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<(Name, str, Blur)> = []
+    let known: Set<str> = Set.new()
+    for p in some.0..some.1 {
+        if some.1 - some.0 == 1 && !parts[p].blurred { continue }
+        for s in parts[p].o.schemas {
+            if s.role != READINGS || parts[p].by_channel[s.channel.to_u64()].is_empty() { continue }
+            let r: view Recording = parts[p].o.recordings[s.recording.to_u64()]
+            let clocks: Vec<str> = if s.clocks == 0 { [""] } else { [s.fields[c].name.clone() for c in 0..s.clocks.to_u64()] }
+            for i in s.first_value()..s.fields.len() { for clock in clocks {
+                if !known.insert("${r.app}\n${r.name}\n${r.is_layout}\n${s.path}\n${s.fields[i].name}\n$clock") { continue }
+                let n: Name = Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: s.fields[i].name.clone(), is_layout: r.is_layout }
+                let b: Blur = heard(parts, some, n, clock, true).blur(parts, std.i64.MIN, std.i64.MAX, mut kit)?
+                if b.any() { out.push((move n, clock.clone(), move b)) }
+            } }
+        }
+    }
+    out
+}
+
+fn Heard.blur(h: Heard, parts: Vec<Part>, from: i64, to: i64, mut kit: Kit) -> Blur needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Blur = Blur.none()
+    let some: Vec<Vec<u64>> = h.at_once(from)
+    let k: u64 = 0
+    while k < some.len() {
+        let open: bool = false
+        if h.suspect(some[k]) {
+            let ends: Vec<(i64, i64)> = h.moments_in_doubt(parts, some[k], from, to, mut kit)?
+            for (at, next) in ends { out.moments += 1; out.add(at, next); open = next == std.i64.MAX }
+        }
+        k += 1
+        // It stays that way until someone says something again.
+        if open && !h.still {
+            let at: u64 = out.spans.len() - 1
+            for later in some[k..some.len()] { if h.first_said(parts, later, mut kit)? is .Some(t) { out.spans[at] = (out.spans[at].0, t - 1); break } }
+        }
+    }
+    out
+}
+
+/// Whether the value that holds at `t` is in doubt, or whether there is one. Unlike a `Found`, this also knows when it's in
+/// doubt that nothing was found.
+pub fn doubt_at(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !may_blur(parts) { return false }
+    let h: Heard = heard(parts, (0, parts.len()), n, clock, from_above)
+    if h.still { return blur_between(parts, n, clock, from_above, 0, 0, mut kit)?.any() }
+    let last: Option<i64> = .None
+    for (a, b, want) in [(0u64, h.own, Want.Any), (h.own, h.all.len(), Want.ClockedYes)] {
+        if last_of(parts, mut kit, [x for x in h.all[a..b] if !x.still], t, want)? is .Some(x) { last = .Some(std.num.max(x.rank.t, last ?? x.rank.t)) }
+    }
+    let .Some(at) = last else { return false }
+    blur_between(parts, n, clock, from_above, at, at, mut kit)?.any()
+}
+
+fn Blur.add(mut b: Blur, from: i64, to: i64) {
+    let k: u64 = b.spans.len()
+    if k > 0 && b.spans[k - 1].1 != std.i64.MAX && b.spans[k - 1].1 + 1 == from { b.spans[k - 1] = (b.spans[k - 1].0, to) } else { b.spans.push((from, to)) }
+}
+
+/// Whether some of a field's rows on this clock might not be there, or say something else. Then nothing is certain that goes
+/// by which rows there are, like when a value was first past a limit.
+pub fn may_not_be_there(parts: Vec<Part>, n: Name, clock: str) -> bool {
+    parts.any({ p => p.blurred }) && places(parts, n, clock).any({ x => parts[x.part].o.schema_of(x.block).note(MAYBE).is_some() })
+}
+
+/// Whether a field has a value without a clock that's in doubt. That one counts at any time.
+pub fn still_in_doubt(parts: Vec<Part>, n: Name) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if !may_blur(parts) || !places(parts, n, "").any({ x => x.still }) { return false }
+    blur_of(parts, n, "", true, mut Kit.new())?.any()
+}
+
+/// The blocks in some files with a say in a value: first `values` with the value itself, then clears on its own path up to `own`, and then
+/// the ones above. If the value has no clock anywhere it's `still`, and only what has none counts.
+struct Heard { all: Vec<Place>, values: u64, own: u64, sure: Vec<Sure>, books: Vec<str>, still: bool, brought: Vec<bool>, item: str }
+
+fn heard(parts: Vec<Part>, some: (u64, u64), n: Name, clock: str, from_above: bool) -> Heard {
+    let all: Vec<Place> = places_in(parts, some, n, clock)
+    let (values, own): (u64, u64) = (all.len(), all.len())
+    // A value without a clock is the only one that counts.
+    let still: bool = all.any({ x => x.still })
+    if n.field != CLEAR && parts.any({ p => p.clears }) {
+        let above: Name = n.at(CLEAR)
+        for x in places_in(parts, some, above, clock) { all.push(x) }
+        own = all.len()
+        while from_above {
+            let .Some(up) = parent(above.path) else { break }
+            above.path = up
+            for x in places_in(parts, some, above, clock) { all.push(x) }
+        }
+    }
+    let sure: Vec<Sure> = [parts[x.part].o.schema_of(x.block).sure(clock) for x in all]
+    let books: Vec<str> = [parts[x.part].o.schema_of(x.block).book() for x in all]
+    Heard { brought: [parts[x.part].o.schema_of(x.block).rests_on_import() for x in all], all: move all, values, own, sure: move sure, books: move books, still, item: n.item.clone() }
+}
+
+fn Heard.says(h: Heard, i: u64) -> Says { if i < h.values { .Value } else if i < h.own { .Own } else { .Above } }
+
+/// The blocks that count from `from` on, oldest first. Those with times in common are together.
+fn Heard.at_once(h: Heard, from: i64) -> Vec<Vec<u64>> {
+    let some: Vec<u64> = [i for i in 0..h.all.len() if h.all[i].still == h.still && (h.still || h.all[i].hi >= from)]
+    if h.still { return if some.is_empty() { [] } else { [move some] } }
+    some.sort_by { a, b => if h.all[a].lo != h.all[b].lo { h.all[a].lo.cmp(h.all[b].lo) } else { a.cmp(b) } }
+    let out: Vec<Vec<u64>> = []
+    let end: i64 = std.i64.MIN
+    for i in some {
+        if out.is_empty() || h.all[i].lo > end { out.push([]) }
+        let last: u64 = out.len() - 1
+        out[last].push(i)
+        end = std.num.max(end, h.all[i].hi)
+    }
+    out
+}
+
+/// Whether anything these blocks say could be in doubt. If not, there's no need to read them.
+fn Heard.suspect(h: Heard, some: Vec<u64>) -> bool { some.any({ i => h.sure[i] != .Known || h.strangers(some[0], i) }) }
+
+/// Whether nothing says which of two rows comes first: they're in different files, and their IDs aren't from one source.
+fn Heard.strangers(h: Heard, a: u64, b: u64) -> bool { h.all[a].part != h.all[b].part && !(h.brought[a] && h.brought[b]) && (h.books[a] == "" || h.books[a] != h.books[b]) }
+
+/// The first time at which one of these blocks says something.
+fn Heard.first_said(h: Heard, parts: Vec<Part>, some: Vec<u64>, mut kit: Kit) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let voices: Vec<Voice> = []
+    for i in some { voices_in(parts, h.all[i], i, h.says(i), mut kit, mut voices)? }
+    let first: Option<i64> = .None
+    for v in voices { first = .Some(std.num.min(v.t, first ?? v.t)) }
+    first
+}
+
+/// Every moment in these blocks at which it's in doubt what counts, and the last one before something else is said.
+fn Heard.moments_in_doubt(h: Heard, parts: Vec<Part>, some: Vec<u64>, since: i64, until: i64, mut kit: Kit) -> Vec<(i64, i64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let voices: Vec<Voice> = []
+    for i in some { voices_in(parts, h.all[i], i, h.says(i), mut kit, mut voices)? }
+    voices.sort_by { a, b => if a.t != b.t { a.t.cmp(b.t) } else if a.place != b.place { a.place.cmp(b.place) } else { a.row.cmp(b.row) } }
+    // Only what's at a moment that could be in doubt has to be read.
+    let (asked, ends): (Vec<Voice>, Vec<(u64, u64, i64)>) = ([], [])
+    let from: u64 = 0
+    while from < voices.len() {
+        let to: u64 = from + 1
+        let first: u64 = voices[from].place
+        while to < voices.len() && voices[to].t == voices[from].t { to += 1 }
+        let doubt: bool = voices[from..to].any({ v => h.sure[v.place] is .Maybe || (h.sure[v.place] is .Lost && to - from > 1) || h.strangers(first, v.place) })
+        let next: i64 = if h.still || to == voices.len() { std.i64.MAX } else { voices[to].t - 1 }
+        if doubt && (h.still || (voices[from].t >= since && voices[from].t <= until)) { let at: u64 = asked.len(); for v in voices[from..to] { asked.push(v) }; ends.push((at, asked.len(), next)) }
+        from = to
+    }
+    keys_of(parts, h.all, h.values, h.item, mut kit, mut asked)?
+    let out: Vec<(i64, i64)> = []
+    for (a, b, next) in ends {
+        let (t, first): (Contest, u64) = (Contest.new(), asked[a].place)
+        for v in asked[a..b] { t.add(v.key, if h.strangers(first, v.place) { .Lost } else { h.sure[v.place] }) }
+        if t.unsure() { out.push((if h.still { std.i64.MIN } else { asked[a].t }, next)) }
+    }
+    out
+}
+
+/// What a block has to say something with. A clear on a path above only counts if it reaches down.
+@derive(Copy, Eq)
+enum Says { Value, Own, Above }
+
+/// The rows of block `i` that have something to say.
+fn voices_in(parts: Vec<Part>, x: Place, i: u64, how: Says, mut kit: Kit, mut out: Vec<Voice>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let p: view Part = parts[x.part]
+    let g: Page = kit.open(parts, x.part, x.block)?
+    let real: Vec<u8> = p.reals(mut g, x.column, mut kit)?
+    let want: Vec<u64> = if how is .Above { [x.column] } else { [] }
+    if !x.still { want.push(x.clock) }
+    let l: Loaded = p.pull(mut g, want, [], false, mut kit)?
+    for row in 0..p.o.blocks[x.block].rows.to_u64() {
+        if (real.len() > 0 && real[row] == 0) || (how is .Above && !says_yes_in(kit, l, l.tops[0], row)) { continue }
+        out.push(Voice { t: if x.still { 0 } else { kit.bit_u64(l, want.len() - 1, row).to_i64() }, place: i, row, key: if how is .Value { 0 } else { CLEARED } })
+    }
+    kit.close(move g, move l)
+}
+
+/// What a row says that has the field, but not the value inside it that was asked for.
+priv const NOT_THERE: u64 = 0xC1EA_2ED0_0000_0002
+
+/// Finds out what some rows say, or just what they say at one `item` in them.
+fn keys_of(parts: Vec<Part>, all: Vec<Place>, values: u64, item: str, mut kit: Kit, mut some: Vec<Voice>) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let order: Vec<u64> = [i for i in 0..some.len() if some[i].place < values]
+    order.sort_by { a, b => if some[a].place != some[b].place { some[a].place.cmp(some[b].place) } else { some[a].row.cmp(some[b].row) } }
+    let from: u64 = 0
+    while from < order.len() {
+        let (to, runs): (u64, Vec<(u64, u64)>) = (from, [])
+        let x: Place = all[some[order[from]].place]
+        while to < order.len() && some[order[to]].place == some[order[from]].place { if to == from || some[order[to]].row != some[order[to - 1]].row { add_row(mut runs, some[order[to]].row) }; to += 1 }
+        let g: Page = kit.open(parts, x.part, x.block)?
+        let l: Loaded = parts[x.part].pull(mut g, [x.column], runs, false, mut kit)?
+        let b: Vec<u8> = []
+        let way: Option<Vec<u64>> = if item == "" { .None } else { way_inside(parts[x.part].o.schema_of(x.block).fields[x.column], item) }
+        for r in runs {
+            let c: Column = l.rows_of(kit, l.tops[0], r.0, r.1)
+            // A value counts the same whether it's on its own or the only one in a list.
+            for row in r.0..r.1 {
+                b.clear()
+                let there: bool = if way is .Some(w) { c.spell_inside(row - r.0, w, mut b) } else { c.spell_listed(row - r.0, mut b); true }
+                let key: u64 = if there { sum(b) } else { NOT_THERE }
+                while from < to && some[order[from]].row == row { some[order[from]].key = key; from += 1 }
+            }
+        }
+        kit.close(move g, move l)
+        from = to
+    }
+}

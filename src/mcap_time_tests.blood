@@ -1,0 +1,44 @@
+namespace slab
+
+priv fn native_clock_file(about: str, clocks: str) -> Vec<u8> {
+    one_channel("camera", "protobuf", [("slab:about", about.clone()), ("slab:elapsed-clocks", clocks.clone()), ("lens", "left")], ["", "frame"])
+}
+
+test "MCAP time: a native message can use either elapsed clock without telemetry alongside" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("elapsed-camera")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dst = tmp.join("camera.mcap")?
+        let about: str = encoded(Recording { app: "lab", name: "cam", is_layout: false, notes: [] }.packed(0))
+        let r: Option<slab.mcap.Imported> = .None
+        for (tag, log, publish) in [("log_time", ELAPSED, UNIX), ("publish_time", UNIX, ELAPSED), ("log_time,publish_time", ELAPSED, ELAPSED)] {
+            let parts: Vec<Part> = [mcap_part(native_clock_file(about, tag), mut r)?]
+            defer close_all(move parts)
+            let _ = slab.mcap.save(parts, dst)?
+            let p = mcap_part(std.sys.Fs.read(dst)?, mut r)?
+            defer Part.close(move p)
+            assert p.o.recordings[0].name == "cam"
+            let .Some(k) = p.o.schemas.find_index({ s => s.path == "/x" }) else { assert false; return }
+            let s: view Schema = p.o.schemas[k]
+            assert s.fields[0].unit == log && s.fields[1].unit == publish
+            assert s.notes == [("lens", "left")]
+        }
+    }
+}
+
+test "MCAP time: a foreign note doesn't change clocks and an unknown clock isn't silently accepted" {
+    provide { std.tasks.PoolTasks, std.os.Libc, Mem } {
+        let r: Option<slab.mcap.Imported> = .None
+        let p = mcap_part(native_clock_file("unrelated", "log_time"), mut r)?
+        defer Part.close(move p)
+        let .Some(k) = p.o.schemas.find_index({ s => s.path == "/x" }) else { assert false; return }
+        let s: view Schema = p.o.schemas[k]
+        assert s.fields[0].unit == UNIX && s.fields[1].unit == UNIX
+        assert s.notes.any({ t => t.0 == "slab:elapsed-clocks" && t.1 == "log_time" })
+        let about: str = encoded(Recording { app: "lab", name: "cam", is_layout: false, notes: [] }.packed(0))
+        let wrong = native_clock_file(about, "wall")
+        let w = Writer.new(1, 8)
+        let refused: bool = try { let _ = slab.mcap.import(wrong, "camera", mut w)?; false } catch { Refused { .. } => true, _ => false }
+        assert refused
+    }
+}

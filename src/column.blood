@@ -1,0 +1,608 @@
+/// A column of values in memory, laid out like Arrow buffers. Columns nest: a list, a fixed-size
+/// vector, a struct or a union holds its values in columns of its own.
+namespace slab
+
+@derive(Copy, Eq, Show)
+pub enum Kind { I64, F64, F32, I32, I16, I8, U64, U32, U16, U8, Bool, Text, Bytes, F16, List, Fixed, Struct, Union }
+
+pub fn Kind.code(k: Kind) -> u8 {
+    match k { .I64 => 0, .F64 => 1, .F32 => 2, .I32 => 3, .I16 => 4, .I8 => 5, .U64 => 6, .U32 => 7, .U16 => 8, .U8 => 9, .Bool => 10, .Text => 11, .Bytes => 12, .F16 => 13, .List => 14, .Fixed => 15, .Struct => 16, .Union => 17 }
+}
+
+pub fn Kind.from_code(c: u8) -> Kind fails { Damaged } {
+    match c {
+        0 => .I64, 1 => .F64, 2 => .F32, 3 => .I32, 4 => .I16, 5 => .I8, 6 => .U64, 7 => .U32, 8 => .U16, 9 => .U8, 10 => .Bool, 11 => .Text, 12 => .Bytes, 13 => .F16, 14 => .List, 15 => .Fixed, 16 => .Struct, 17 => .Union,
+        _ => { fail Damaged { at: 0 } },
+    }
+}
+
+/// Bytes per value, or 0 when it varies.
+@inline pub fn Kind.width(k: Kind) -> u64 {
+    match k { .I64 | .F64 | .U64 => 8, .F32 | .I32 | .U32 => 4, .I16 | .U16 | .F16 => 2, .I8 | .U8 | .Bool => 1, _ => 0 }
+}
+
+@inline pub fn Kind.is_blob(k: Kind) -> bool { k is .Text | .Bytes }
+@inline pub fn Kind.nests(k: Kind) -> bool { k is .List | .Fixed | .Struct | .Union }
+
+@inline pub fn Kind.is_float(k: Kind) -> bool { k is .F64 | .F32 }
+@inline pub fn Kind.is_signed(k: Kind) -> bool { k is .I64 | .I32 | .I16 | .I8 }
+
+/// Something in the file isn't what its checksums or sizes say it should be.
+@derive(Copy, Eq, Show)
+pub struct Damaged { pub at: u64 }
+
+pub const REPR_PLAIN: u8 = 0
+pub const REPR_CONST: u8 = 1
+pub const REPR_LINEAR: u8 = 2
+pub const REPR_UNIFORM: u8 = 3
+
+pub struct Column {
+    pub kind: Kind
+    /// `Fixed` only: how many values each row has.
+    pub size: u32
+    /// Little-endian values, or all the text and bytes run together. `Union`: which kid each value
+    /// is in, one byte each.
+    pub data: Vec<u8>
+    /// Text and bytes: where each value ends in `data`. `List`: where each list ends in its kid.
+    /// `Union`: where each value is in its kid. All `u32`.
+    pub ends: Vec<u8>
+    /// One byte per value, 0 meaning null. Empty means nothing is null.
+    pub valid: Vec<u8>
+    /// `List` and `Fixed` have one, `Struct` and `Union` one per field. Every kid of a struct is as
+    /// long as the struct. A union's kids hold only their own values, in order.
+    pub kids: Vec<Column>
+    /// Shorthand for constant, evenly spaced, or uniform-length columns (`REPR_*`).
+    pub repr: u8
+    pub repr_n: u64
+    pub repr_a: u64
+    pub repr_b: u64
+}
+
+pub fn Column.new(kind: Kind) -> Column { Column { kind, size: 0, data: [], ends: [], valid: [], kids: [], repr: REPR_PLAIN, repr_n: 0, repr_a: 0, repr_b: 0 } }
+
+/// A fixed-width column from bytes already laid out.
+pub fn Column.of(kind: Kind, move data: Vec<u8>) -> Column { Column { kind, size: 0, data: move data, ends: [], valid: [], kids: [], repr: REPR_PLAIN, repr_n: 0, repr_a: 0, repr_b: 0 } }
+
+pub fn Column.of_const(kind: Kind, n: u64, val: u64) -> Column { Column { kind, size: 0, data: [], ends: [], valid: [], kids: [], repr: REPR_CONST, repr_n: n, repr_a: val, repr_b: 0 } }
+
+pub fn Column.of_linear(kind: Kind, n: u64, start: u64, step: u64) -> Column { Column { kind, size: 0, data: [], ends: [], valid: [], kids: [], repr: REPR_LINEAR, repr_n: n, repr_a: start, repr_b: step } }
+
+/// An empty column for a field.
+pub fn Column.blank(f: Field) -> Column {
+    let c: Column = Column.new(f.kind)
+    c.size = f.size
+    for k in f.kids { c.kids.push(Column.blank(k)) }
+    c
+}
+
+/// An empty column of the same shape.
+pub fn Column.like(o: Column) -> Column {
+    let c: Column = Column.new(o.kind)
+    c.size = o.size
+    for k in o.kids { c.kids.push(k.like()) }
+    c
+}
+
+pub fn Column.len(c: Column) -> u64 {
+    if c.repr != REPR_PLAIN { return c.repr_n }
+    match c.kind {
+        .Text | .Bytes | .List => c.ends.len() / 4,
+        .Union => c.data.len(),
+        .Fixed => c.kids[0].len() / c.size.to_u64(),
+        .Struct => c.kids[0].len(),
+        _ => c.data.len() / c.kind.width(),
+    }
+}
+
+/// Memory it takes up (logical bytes).
+pub fn Column.bytes(c: Column) -> u64 {
+    let d: u64 = if c.repr == REPR_CONST || c.repr == REPR_LINEAR { c.repr_n * c.kind.width() } else { c.data.len() }
+    let e: u64 = if c.repr == REPR_UNIFORM { c.repr_n * 4 } else { c.ends.len() }
+    let n: u64 = d + e + c.valid.len()
+    for k in c.kids { n += k.bytes() }
+    n
+}
+
+/// Expands lazy `CONST`/`LINEAR`/`UNIFORM` shorthand into plain buffers.
+@overflow(wrap)
+pub fn Column.materialize(mut c: Column) {
+    if c.repr == REPR_CONST {
+        let w: u64 = c.kind.width()
+        c.data = Vec.zeroed_u8(c.repr_n * w)
+        if c.repr_n > 0 { fill(mut c.data.view_of_mut(), c.repr_a, c.repr_n, w) }
+        c.repr = REPR_PLAIN
+    } else if c.repr == REPR_LINEAR {
+        let w: u64 = c.kind.width()
+        c.data = Vec.zeroed_u8(c.repr_n * w)
+        if w == 8 { for i in 0..c.repr_n { std.bytes.store_u64_le(mut c.data.items, i * 8, c.repr_a + c.repr_b * i) } }
+        else if w == 4 { for i in 0..c.repr_n { std.bytes.store_u32_le(mut c.data.items, i * 4, ((c.repr_a + c.repr_b * i) & 0xFFFF_FFFF).to_u32()) } }
+        else { for i in 0..c.repr_n { put_low(mut c.data.view_of_mut(), i, c.repr_a + c.repr_b * i, w) } }
+        c.repr = REPR_PLAIN
+    } else if c.repr == REPR_UNIFORM {
+        c.ends = Vec.zeroed_u8(c.repr_n * 4)
+        rise(mut c.ends.view_of_mut(), c.repr_a, c.repr_n, 0)
+        c.repr = REPR_PLAIN
+    }
+    for k in mut c.kids { k.materialize() }
+}
+
+/// Whether there's nothing in it: only nulls, or text and bytes that are all empty.
+pub fn all_empty(c: Column) -> bool { for i in 0..c.len() { if !c.is_null(i) && (!c.kind.is_blob() || c.blob(i).len() > 0) { return false } }; true }
+
+/// Same values and same nulls.
+pub fn Column.same(a: Column, b: Column) -> bool {
+    if a.kind != b.kind || a.size != b.size || a.len() != b.len() || a.kids.len() != b.kids.len() { return false }
+    if a.repr == REPR_PLAIN && b.repr == REPR_PLAIN {
+        if a.data != b.data || a.ends != b.ends { return false }
+    } else {
+        let n: u64 = a.len()
+        let w: u64 = a.kind.width()
+        if w > 0 {
+            for i in 0..n { if a.bits(i) != b.bits(i) { return false } }
+        } else if a.kind is .List {
+            for i in 0..n { let sa = a.span(i); let sb = b.span(i); if sa.0 != sb.0 || sa.1 != sb.1 { return false } }
+        } else if a.kind.is_blob() {
+            if a.data != b.data { return false }
+            for i in 0..n { let sa = a.span(i); let sb = b.span(i); if sa.0 != sb.0 || sa.1 != sb.1 { return false } }
+        } else if a.kind is .Union {
+            if a.data != b.data || a.ends != b.ends { return false }
+        }
+    }
+    for k in 0..a.kids.len() { if !a.kids[k].same(b.kids[k]) { return false } }
+    if a.valid.len() + b.valid.len() > 0 { for i in 0..a.len() { if a.is_null(i) != b.is_null(i) { return false } } }
+    true
+}
+
+@inline fn u64_at(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i * 8) }
+@inline fn u32_at(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i * 4) }
+
+/// Value `i` as raw bits, widened with zeros.
+@inline fn bits_at(b: [u8], i: u64, w: u64) -> u64 {
+    if w == 8 { u64_at(b, i) } else if w == 4 { u32_at(b, i).to_u64() } else if w == 2 { b[i * 2].to_u64() | (b[i * 2 + 1].to_u64() << 8) } else { b[i].to_u64() }
+}
+
+/// Raw bits as a full-width number: signed kinds keep their sign. One that's full-width already stays as it is, because
+/// `Opened.range` has those.
+@inline @overflow(wrap) fn widen(kind: Kind, bits: u64) -> u64 {
+    match kind {
+        .I32 => ((bits & 0xFFFF_FFFF) ^ 0x8000_0000) - 0x8000_0000,
+        .I16 => ((bits & 0xFFFF) ^ 0x8000) - 0x8000,
+        .I8 => ((bits & 0xFF) ^ 0x80) - 0x80,
+        _ => bits,
+    }
+}
+
+/// The low `w` bytes of `v`.
+@inline fn push_low(mut out: Vec<u8>, v: u64, w: u64) {
+    if w == 8 { out.push_u64_le(v) } else if w == 4 { out.push_u32_le((v & 0xFFFF_FFFF).to_u32()) } else if w == 2 { out.push_u16_le((v & 0xFFFF).to_u16()) } else { out.push((v & 255).to_u8()) }
+}
+
+/// A 16-bit float's value.
+fn half(bits: u64) -> f64 {
+    let e: u64 = (bits >> 10) & 31
+    let m: f64 = (bits & 1023).to_f64()
+    let x: f64 = if e == 31 { if m == 0.0 { std.f64.from_bits(0x7FF0_0000_0000_0000) } else { std.f64.from_bits(0x7FF8_0000_0000_0000) } }
+        else if e == 0 { m / 16777216.0 } else { (1.0 + m / 1024.0) * std.f64.from_bits((e + 1008) << 52) }
+    if bits & 0x8000 != 0 { -x } else { x }
+}
+
+/// Raw bits as a number to plot.
+@inline pub fn plot_value(kind: Kind, bits: u64) -> f64 {
+    match kind {
+        .F64 => std.f64.from_bits(bits),
+        .F32 => std.f32.from_bits((bits & 0xFFFF_FFFF).to_u32()).to_f64(),
+        .F16 => half(bits),
+        .I64 | .I32 | .I16 | .I8 => widen(kind, bits).to_i64().to_f64(),
+        _ => bits.to_f64(),
+    }
+}
+
+@inline fn low_mask(v: u64, w: u64) -> u64 {
+    if w == 8 { v } else if w == 4 { v & 0xFFFF_FFFF } else if w == 2 { v & 0xFFFF } else { v & 255 }
+}
+
+@inline @overflow(wrap) pub fn Column.bits(c: Column, i: u64) -> u64 {
+    let w: u64 = c.kind.width()
+    if c.repr == REPR_CONST { return low_mask(c.repr_a, w) }
+    if c.repr == REPR_LINEAR { return low_mask(c.repr_a + c.repr_b * i, w) }
+    bits_at(c.data, i, w)
+}
+@inline pub fn Column.is_null(c: Column, i: u64) -> bool { c.valid.len() > 0 && c.valid[i] == 0 }
+
+/// Where value `i` of a text, bytes or list column starts and ends.
+@inline fn Column.span(c: Column, i: u64) -> (u64, u64) {
+    if c.repr == REPR_UNIFORM { return (i * c.repr_a, (i + 1) * c.repr_a) }
+    let a: u64 = if i == 0 { 0 } else { u32_at(c.ends, i - 1).to_u64() }
+    (a, u32_at(c.ends, i).to_u64())
+}
+
+/// The same, for other packages.
+pub fn Column.range_at(c: Column, i: u64) -> (u64, u64) { c.span(i) }
+
+pub fn Column.blob(c: Column, i: u64) -> Vec<u8> {
+    let (a, b) = c.span(i)
+    c.data[a..b].to_vec()
+}
+
+@inline pub fn Column.push_bits(mut c: Column, bits: u64) {
+    if c.repr != REPR_PLAIN { c.materialize() }
+    push_low(mut c.data, bits, c.kind.width())
+    if c.valid.len() > 0 { c.valid.push(1) }
+}
+
+pub fn Column.push_blob(mut c: Column, b: [u8]) {
+    if c.repr != REPR_PLAIN { c.materialize() }
+    c.data.push_bytes(b)
+    c.ends.push_u32_le(c.data.len().to_u32())
+    if c.valid.len() > 0 { c.valid.push(1) }
+}
+
+pub fn Column.push_null(mut c: Column) {
+    if c.repr != REPR_PLAIN { c.materialize() }
+    if c.valid.len() == 0 { c.valid.resize_u8(c.len(), 1) }
+    c.push_nothing()
+    c.valid.push(0)
+}
+
+/// Fills a slot nobody will look at: zeros, or empty.
+fn Column.push_nothing(mut c: Column) {
+    if c.repr != REPR_PLAIN { c.materialize() }
+    match c.kind {
+        .Text | .Bytes => { c.ends.push_u32_le(c.data.len().to_u32()) },
+        .List => { c.ends.push_u32_le(c.kids[0].len().to_u32()) },
+        .Fixed => { for _ in 0..c.size { c.kids[0].push_spare() } },
+        .Struct => { for k in 0..c.kids.len() { c.kids[k].push_spare() } },
+        .Union => { c.ends.push_u32_le(c.kids[0].len().to_u32()); c.data.push(0); c.kids[0].push_spare() },
+        _ => { push_low(mut c.data, 0, c.kind.width()) },
+    }
+}
+
+fn Column.push_spare(mut c: Column) { c.push_nothing(); if c.valid.len() > 0 { c.valid.push(1) } }
+
+/// Copies values `a..b` of `from` onto the end.
+@overflow(wrap)
+pub fn Column.append(mut c: Column, from: Column, a: u64, b: u64) {
+    if a >= b { return }
+    if c.repr != REPR_PLAIN { c.materialize() }
+    let had: u64 = c.len()
+    let w: u64 = c.kind.width()
+    if w > 0 {
+        if from.repr == REPR_CONST {
+            let off: u64 = c.data.len()
+            c.data.resize_u8(off + (b - a) * w, 0)
+            fill(mut c.data.slice_mut(off, off + (b - a) * w), from.repr_a, b - a, w)
+        } else if from.repr == REPR_LINEAR {
+            for i in a..b { push_low(mut c.data, from.repr_a + from.repr_b * i, w) }
+        } else {
+            c.data.push_bytes(from.data[a * w..b * w])
+        }
+    } else if c.kind is .Fixed {
+        c.kids[0].append(from.kids[0], a * c.size.to_u64(), b * c.size.to_u64())
+    } else if c.kind is .Struct {
+        for k in 0..c.kids.len() { c.kids[k].append(from.kids[k], a, b) }
+    } else if c.kind is .Union {
+        for i in a..b {
+            let k: u64 = from.data[i].to_u64()
+            let at: u64 = u32_at(from.ends, i).to_u64()
+            c.ends.push_u32_le(c.kids[k].len().to_u32())
+            c.data.push(from.data[i])
+            c.kids[k].append(from.kids[k], at, at + 1)
+        }
+    } else if c.kind is .List {
+        let (start, _) = from.span(a)
+        let (_, end) = from.span(b - 1)
+        let base: u64 = c.kids[0].len()
+        c.kids[0].append(from.kids[0], start, end)
+        if from.repr == REPR_UNIFORM {
+            let step: u64 = from.repr_a
+            for i in 0..b - a { c.ends.push_u32_le((base + (i + 1) * step).to_u32()) }
+        } else {
+            for i in a..b { c.ends.push_u32_le((u32_at(from.ends, i).to_u64() - start + base).to_u32()) }
+        }
+    } else {
+        let (start, _) = from.span(a)
+        let (_, end) = from.span(b - 1)
+        let base: u64 = c.data.len()
+        c.data.push_bytes(from.data[start..end])
+        if from.repr == REPR_UNIFORM {
+            let step: u64 = from.repr_a
+            for i in 0..b - a { c.ends.push_u32_le((base + (i + 1) * step).to_u32()) }
+        } else {
+            for i in a..b { c.ends.push_u32_le((u32_at(from.ends, i).to_u64() - start + base).to_u32()) }
+        }
+    }
+    if from.valid.len() > 0 {
+        if c.valid.len() == 0 { c.valid.resize_u8(had, 1) }
+        c.valid.push_bytes(from.valid[a..b])
+    } else if c.valid.len() > 0 { c.valid.resize_u8(had + b - a, 1) }
+}
+
+/// The same values in the order given by `keys`.
+fn Column.reorder(c: Column, keys: [Key]) -> Column {
+    let w: u64 = c.kind.width()
+    let out: Column = c.like()
+    if w == 8 && c.valid.len() == 0 && c.repr == REPR_PLAIN {
+        out.data = Vec.zeroed_u8(keys.len * 8)
+        for j in 0..keys.len { std.bytes.store_u64_le(mut out.data.items, j * 8, u64_at(c.data, keys[j].i)) }
+    } else if w == 4 && c.valid.len() == 0 && c.repr == REPR_PLAIN {
+        out.data = Vec.zeroed_u8(keys.len * 4)
+        for j in 0..keys.len { std.bytes.store_u32_le(mut out.data.items, j * 4, u32_at(c.data, keys[j].i)) }
+    } else if c.is_even() { return c.in_order(keys, 1) } else {
+        let j: u64 = 0
+        while j < keys.len { let a: u64 = j; j = run_end(keys, j); out.append(c, keys[a].i, keys[a].i + j - a) }
+    }
+    out
+}
+
+/// Where the rows that follow each other in the column stop doing so.
+@inline fn run_end(keys: [Key], from: u64) -> u64 {
+    let j: u64 = from + 1
+    while j < keys.len && keys[j].i == keys[j - 1].i + 1 { j += 1 }
+    j
+}
+
+/// How many values each list has, if that's the same for all of them.
+fn Column.each_has(c: Column) -> Option<u64> {
+    if c.repr == REPR_UNIFORM { return .Some(c.repr_a) }
+    let n: u64 = c.ends.len() / 4
+    if c.repr != REPR_PLAIN || n == 0 { return .None }
+    let each: u64 = u32_at(c.ends, 0).to_u64()
+    for i in 1..n { if u32_at(c.ends, i).to_u64() != (i + 1) * each { return .None } }
+    .Some(each)
+}
+
+/// Whether every row takes the same number of plain bytes, as a position or a rotation does.
+fn Column.is_even(c: Column) -> bool {
+    if c.valid.len() > 0 { return false }
+    if c.kind.width() > 0 { return c.repr == REPR_PLAIN }
+    if c.kind is .Fixed { return c.kids[0].is_even() }
+    if c.kind is .List { if c.each_has() is .Some(_) { return c.kids[0].is_even() } }
+    false
+}
+
+/// `reorder` for a column that `is_even`, where each key stands for `per` values in a row.
+fn Column.in_order(c: Column, keys: [Key], per: u64) -> Column {
+    let out: Column = c.like()
+    if c.kind.width() > 0 {
+        let w: u64 = c.kind.width() * per
+        out.data = Vec.with_capacity<u8>(keys.len * w)
+        let j: u64 = 0
+        while j < keys.len { let a: u64 = j; j = run_end(keys, j); out.data.push_bytes(c.data[keys[a].i * w..(keys[a].i + j - a) * w]) }
+    } else if c.kind is .Fixed { out.kids[0] = c.kids[0].in_order(keys, per * c.size.to_u64()) } else {
+        let each: u64 = c.each_has() ?? 0
+        out.ends = Vec.with_capacity<u8>(keys.len * per * 4)
+        for i in 0..keys.len * per { out.ends.push_u32_le(((i + 1) * each).to_u32()) }
+        out.kids[0] = c.kids[0].in_order(keys, per * each)
+    }
+    out
+}
+
+@derive(Copy)
+struct Key { t: i64, i: u64 }
+
+/// Rows of several columns. Column 0 is the clock they go by, unless `still`: data with no clock,
+/// true for the whole recording. `blur` is when it's in doubt which value counts, for the ones that answer a question. Whoever
+/// shows them has to say so.
+pub struct Rows { pub n: u64, pub cols: Vec<Column>, pub still: bool, pub blur: Blur = Blur { spans: [], moments: 0 } }
+
+pub fn Rows.new(kinds: [Kind]) -> Rows {
+    let cols: Vec<Column> = []
+    for k in kinds { cols.push(Column.new(k)) }
+    Rows { n: 0, cols: move cols, still: false }
+}
+
+/// No rows yet, for some of a channel's fields.
+pub fn Rows.blank(fields: [Field], pick: [u64], still: bool) -> Rows {
+    let cols: Vec<Column> = []
+    for k in pick { cols.push(Column.blank(fields[k])) }
+    Rows { n: 0, cols: move cols, still }
+}
+
+pub fn Rows.like(r: Rows) -> Rows {
+    let cols: Vec<Column> = []
+    for c in r.cols { cols.push(c.like()) }
+    Rows { n: 0, cols: move cols, still: r.still }
+}
+
+/// An empty copy of some of its columns.
+pub fn Rows.pick(r: Rows, pick: [u64]) -> Rows {
+    let cols: Vec<Column> = []
+    for k in pick { cols.push(r.cols[k].like()) }
+    Rows { n: 0, cols: move cols, still: r.still }
+}
+
+pub fn Rows.bytes(r: Rows) -> u64 {
+    let t: u64 = 0
+    for c in r.cols { t += c.bytes() }
+    t
+}
+
+@inline pub fn Rows.time(r: Rows, i: u64) -> i64 { if r.still { 0 } else { r.cols[0].bits(i).to_i64() } }
+
+pub fn Rows.append(mut r: Rows, from: Rows, a: u64, b: u64) {
+    if a >= b { return }
+    for k in 0..r.cols.len() { r.cols[k].append(from.cols[k], a, b) }
+    r.n += b - a
+}
+
+/// Sorts by column 0, keeping the current order on a tie. Does nothing if already sorted.
+pub fn Rows.sort(mut r: Rows) { if !r.still { r.sort_by(0) } }
+
+/// Sorts by any 64-bit column, keeping the current order on a tie.
+pub fn Rows.sort_by(mut r: Rows, by: u64) {
+    let sorted: bool = true
+    let t: view Column = r.cols[by]
+    // Flipping the top bit puts unsigned numbers in the right order when compared as signed.
+    let flip: u64 = if t.kind is .U64 { 0x8000_0000_0000_0000 } else { 0 }
+    for i in 1u64..std.num.max(1u64, r.n) { if (t.bits(i) ^ flip).to_i64() < (t.bits(i - 1) ^ flip).to_i64() { sorted = false; break } }
+    if sorted { return }
+    let keys: Vec<Key> = Vec.with_capacity<Key>(r.n)
+    for i in 0..r.n { keys.push(Key { t: (t.bits(i) ^ flip).to_i64(), i }) }
+    keys.sort_by { a, b => if a.t == b.t { a.i.cmp(b.i) } else { a.t.cmp(b.t) } }
+    for k in 0..r.cols.len() { r.cols[k] = r.cols[k].reorder(keys) }
+}
+
+@derive(Copy)
+struct IdKey { t: i64, a: i64, b: i64, i: u64 }
+
+/// Sorts by column 0 (unless `still`), breaking ties by `clocks` and `clocks + 1`, then current order.
+/// Equivalent to `sort_by(clocks + 1); sort_by(clocks); sort()` but checks sortedness in one pass
+/// and copies columns at most once.
+fn Rows.sort_with_ids(mut r: Rows, clocks: u64) {
+    if r.n < 2 { return }
+    let t0: view Column = r.cols[0]
+    let id_a: view Column = r.cols[clocks]
+    let id_b: view Column = r.cols[clocks + 1]
+    let flip_a: u64 = if id_a.kind is .U64 { 0x8000_0000_0000_0000 } else { 0 }
+    let flip_b: u64 = if id_b.kind is .U64 { 0x8000_0000_0000_0000 } else { 0 }
+    let sorted: bool = true
+    let prev_t: i64 = if r.still { 0 } else { t0.bits(0).to_i64() }
+    let prev_a: i64 = (id_a.bits(0) ^ flip_a).to_i64()
+    let prev_b: i64 = (id_b.bits(0) ^ flip_b).to_i64()
+    for i in 1u64..r.n {
+        let cur_t: i64 = if r.still { 0 } else { t0.bits(i).to_i64() }
+        let cur_a: i64 = (id_a.bits(i) ^ flip_a).to_i64()
+        let cur_b: i64 = (id_b.bits(i) ^ flip_b).to_i64()
+        if cur_t < prev_t || (cur_t == prev_t && (cur_a < prev_a || (cur_a == prev_a && cur_b < prev_b))) {
+            sorted = false; break
+        }
+        prev_t = cur_t; prev_a = cur_a; prev_b = cur_b
+    }
+    if sorted { return }
+    let raw: Vec<IdKey> = Vec.with_capacity<IdKey>(r.n)
+    for i in 0..r.n {
+        raw.push(IdKey { t: if r.still { 0 } else { t0.bits(i).to_i64() }, a: (id_a.bits(i) ^ flip_a).to_i64(), b: (id_b.bits(i) ^ flip_b).to_i64(), i })
+    }
+    raw.sort_by { x, y =>
+        if x.t != y.t { x.t.cmp(y.t) }
+        else if x.a != y.a { x.a.cmp(y.a) }
+        else if x.b != y.b { x.b.cmp(y.b) }
+        else { x.i.cmp(y.i) }
+    }
+    let keys: Vec<Key> = Vec.with_capacity<Key>(r.n)
+    for x in raw { keys.push(Key { t: x.t, i: x.i }) }
+    for k in 0..r.cols.len() { r.cols[k] = r.cols[k].reorder(keys) }
+}
+
+/// Whether sorting by the first of these clocks would put rows at one moment of another clock in a different order.
+fn Rows.sort_mixes(r: Rows, clocks: u64) -> bool {
+    if r.still || clocks < 2 { return false }
+    let order: Vec<Key> = [Key { t: r.cols[0].bits(i).to_i64(), i } for i in 0..r.n]
+    let sorted: bool = true
+    for i in 1u64..std.num.max(1u64, r.n) { if order[i].t < order[i - 1].t { sorted = false; break } }
+    if sorted { return false }
+    order.sort_by { a, b => if a.t == b.t { a.i.cmp(b.i) } else { a.t.cmp(b.t) } }
+    for c in 1..clocks {
+        // The last row at each moment so far, in the new order.
+        let last: Map<u64, u64> = Map.new()
+        for k in order {
+            let t: u64 = r.cols[c].bits(k.i)
+            if last.lookup(t) is .Some(was) { if was > k.i { return true } }
+            last.insert(t, k.i)
+        }
+    }
+    false
+}
+
+/// Puts an answer in its final order: by the clock asked for, then the main clock, then arrival.
+/// `asked` adds the main clock as a last column for this, and it is dropped here.
+pub fn Rows.settle(mut r: Rows, clock: u64) {
+    if clock > 0 { r.sort_by(r.cols.len() - 1); let _ = try r.cols.pop() }
+    r.sort()
+}
+
+/// The fields a query has to fetch besides its clock.
+pub fn asked(clock: u64, want: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = want.to_vec()
+    if clock > 0 { out.push(0) }
+    out
+}
+
+/// First row at or after `t`, in a sorted column of times.
+pub fn lower(times: Column, t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = times.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if times.bits(mid).to_i64() < t { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// One step of a zoomed-out plot: the smallest and largest value in it. Empty when `lo > hi`.
+@derive(Copy, Eq, Show)
+pub struct Bin { pub lo: f64, pub hi: f64 }
+
+pub fn Bin.empty() -> Bin { Bin { lo: std.f64.from_bits(0x7FF0_0000_0000_0000), hi: std.f64.from_bits(0xFFF0_0000_0000_0000) } }
+
+@inline pub fn Bin.take(mut b: Bin, lo: f64, hi: f64) {
+    if lo < b.lo { b.lo = lo }
+    if hi > b.hi { b.hi = hi }
+}
+
+/// Every step covers `2^shift` nanoseconds and starts on a multiple of that, so the same moment
+/// always lands in the same step however the plot was asked for.
+pub struct Overview { pub shift: i64, pub first: i64, pub bins: Vec<Bin> }
+
+@inline @overflow(wrap) fn steps(first: i64, last: i64) -> u64 { last.to_u64() - first.to_u64() + 1 }
+
+/// An empty overview of `from <= time < to` with at most `most` steps.
+pub fn Overview.blank(from: i64, to: i64, most: u64) -> Overview {
+    if to <= from { return Overview { shift: 0, first: 0, bins: [] } }
+    let last: i64 = to - 1
+    let s: i64 = 0
+    while s < 63 && (steps(from >> s, last >> s) == 0 || steps(from >> s, last >> s) > std.num.max(most, 2)) { s += 1 }
+    Overview { shift: s, first: from >> s, bins: Vec.filled(steps(from >> s, last >> s), Bin.empty()) }
+}
+
+/// The times it covers: first, and last inclusive.
+@overflow(wrap)
+pub fn Overview.range(o: Overview) -> (i64, i64) {
+    (o.first << o.shift, ((o.first.to_u64() + o.bins.len()).to_i64() << o.shift) - 1)
+}
+
+@inline pub fn Overview.put(mut o: Overview, t: i64, lo: f64, hi: f64) {
+    let b: i64 = t >> o.shift
+    if b < o.first { return }
+    let p: u64 = steps(o.first, b) - 1
+    if p < o.bins.len() { o.bins[p].take(lo, hi) }
+}
+
+/// Adds every value of `y` that isn't null or NaN. In a list or vector, that is every number in it.
+pub fn Overview.put_all(mut o: Overview, times: Column, y: Column) {
+    if y.kind.nests() {
+        for i in 0..times.len() { let b: Bin = Bin.empty(); numbers(y, i, i + 1, mut b); if b.lo <= b.hi { o.put(times.bits(i).to_i64(), b.lo, b.hi) } }
+        return
+    }
+    if y.kind.width() == 0 { return }
+    for i in 0..times.len() {
+        if y.is_null(i) { continue }
+        let v: f64 = plot_value(y.kind, y.bits(i))
+        if v == v { o.put(times.bits(i).to_i64(), v, v) }
+    }
+}
+
+/// The numbers inside a column, if there is one kind of them: through lists and vectors, but not
+/// structs or unions. Text, for want of a better answer, when there are none.
+pub fn Column.plots(c: Column) -> Kind {
+    if c.kind is .List | .Fixed { c.kids[0].plots() } else if c.kind.width() > 0 { c.kind } else { .Text }
+}
+
+/// Smallest and largest number in rows `a..b`, however deeply listed.
+pub fn numbers(c: Column, a: u64, b: u64, mut into: Bin) {
+    let w: u64 = c.kind.width()
+    let nulls: bool = c.valid.len() > 0
+    if w == 0 && !(c.kind is .List | .Fixed) { return }
+    if w == 0 && !nulls {
+        if b <= a { return }
+        if c.kind is .Fixed { numbers(c.kids[0], a * c.size.to_u64(), b * c.size.to_u64(), mut into) }
+        else { let (x, _) = c.span(a); let (_, y) = c.span(b - 1); numbers(c.kids[0], x, y, mut into) }
+        return
+    }
+    for i in a..b {
+        if nulls && c.valid[i] == 0 { continue }
+        if w > 0 { let v: f64 = plot_value(c.kind, c.bits(i)); if v == v { into.take(v, v) } }
+        else if c.kind is .Fixed { numbers(c.kids[0], i * c.size.to_u64(), (i + 1) * c.size.to_u64(), mut into) }
+        else { let (x, y) = c.span(i); numbers(c.kids[0], x, y, mut into) }
+    }
+}

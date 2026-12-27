@@ -1,0 +1,11 @@
+/// A second reader for a file that's already open.
+namespace slab
+
+/// The same file for another thread, with a place in it of its own. It has a copy of the index, so nothing is read
+/// again. It's the very file that `p` has open, also if another one has got its name since. Nothing if there's no such
+/// thing, as with a file on a web server.
+pub fn Part.again(p: Part) -> Option<Part> needs { std.os.Libc } {
+    if p.fd.far { return .None }
+    let fd: Source = if p.fd.disk is .Some(fd) { Source.file((try std.os.open(open_name(fd), std.os.O_RDONLY, 0)).ok() ?? { return .None }) } else { Source.none() }
+    .Some(Part { front: p.front.clone(), fd: move fd, data: p.data.clone(), o: p.o.clone(), told: p.told.clone(), by_channel: p.by_channel.clone(), clears: p.clears, long: p.long, known_lost: p.known_lost, only_packs: p.only_packs, blurred: p.blurred, cut: p.cut.clone(), shorter: p.shorter, sealed: p.sealed })
+}

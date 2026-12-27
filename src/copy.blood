@@ -1,0 +1,649 @@
+/// Putting blocks from some files into a new one, for `tools.blood`.
+///
+/// Nothing is held for long: a window of the new file is read from wherever its parts are, every 16 KB piece
+/// is checked against the check value it came with, and the window is written while the next one is read. Once
+/// it's all there, the file is opened again, and has to say what was planned. Only then does it get its name.
+namespace slab
+
+/// How much of a file is copied at once. There are two of these: one being read, one being written.
+priv const WINDOW: u64 = 8_388_608
+/// How much of it each thread takes.
+priv const TILE: u64 = 524_288
+/// About how much unpacked data is packed again at once.
+priv const ROUND: u64 = 25_165_824
+/// How hard to look for repeats in blocks that were cut. The usual 64 takes a quarter longer in all, and makes
+/// a file with a lot of cuts half a percent smaller.
+priv const CUT_DEPTH: u64 = 16
+/// Heads kept from when the front of a file is put together, in bytes.
+priv const SPARE_HEADS: u64 = 4_194_304
+
+// Blocks that change.
+
+/// Packs the blocks that only partly go in a file into one of their own, and points `all` at it.
+fn pack_again(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, mut all: Vec<Take>, near: str) -> Part needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    // Every row wanted from one block, so it's only unpacked once.
+    let order: Vec<u64> = []
+    for i in 0..all.len() { if all[i].runs.len() > 0 { order.push(i) } }
+    order.sort_by { a, b => if all[a].part != all[b].part { all[a].part.cmp(all[b].part) } else if all[a].block != all[b].block { all[a].block.cmp(all[b].block) } else { a.cmp(b) } }
+    let groups: Vec<(u64, u64)> = []
+    for i in 0..order.len() {
+        let m: u64 = groups.len()
+        if i > 0 && all[order[i]].part == all[order[i - 1]].part && all[order[i]].block == all[order[i - 1]].block { groups[m - 1] = (groups[m - 1].0, i + 1) } else { groups.push((i, i + 1)) }
+    }
+    let sizes: Vec<u64> = got_all(std.tasks.par_map_dynamic(groups, 1) { g => room_or(parts, kits, all[order[g.0]]) })?
+
+    let d: Draft = Draft.new(near)?
+    let places: Vec<u64> = try { pack_groups(parts, lanes, kits, all, order, groups, sizes, mut d)? } catch {
+        std.os.Errno { code } => { Draft.close(move d); fail std.os.Errno { code } },
+        Damaged { at } => { Draft.close(move d); fail Damaged { at } },
+        Refused { why } => { Draft.close(move d); fail Refused { why } },
+    }
+    let Draft { fd, back, size } = move d
+    std.os.close_quiet(move fd)
+    let o: Option<Opened> = try { open_far(back, size)? } catch { _ => .None }
+    let .Some(o) = move o else { Source.close(move back); fail Damaged { at: 0 } }
+    if o.blocks.len() != places.len() { Source.close(move back); fail Damaged { at: 0 } }
+    for j in 0..places.len() {
+        let i: u64 = places[j]
+        all[i].part = parts.len()
+        all[i].block = j
+        all[i].runs.clear()
+    }
+    Part.with(move back, [], move o)
+}
+
+/// Packs what's wanted from each group of rows, a round at a time. Gives back which of `all` each block is for.
+fn pack_groups(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, all: Vec<Take>, order: Vec<u64>, groups: Vec<(u64, u64)>, sizes: Vec<u64>, mut d: Draft) -> Vec<u64> needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let id: u64 = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+    let w: Writer = Writer.new(id, 64)
+    w.depth = CUT_DEPTH
+    let channels: Map<u64, u32> = Map.new()
+    for i in order {
+        let n: u64 = all[i].lane
+        if channels.contains(n) { continue }
+        let s: Schema = lanes[n].to.clone()
+        s.recording = 0
+        channels.insert(n, w.describe(s)?)
+    }
+    let places: Vec<u64> = []
+    let from: u64 = 0
+    while from < groups.len() {
+        let (to, size) = (from, 0u64)
+        while to < groups.len() && (to == from || size + sizes[to] <= ROUND) { size += sizes[to]; to += 1 }
+        let some: Vec<Vec<(u64, Packed)>> = got_all(std.tasks.par_map_dynamic(groups.slice(from, to), 1) { g => rows_or(parts, lanes, kits, w, channels, all, order, g) })?
+        for x in move some { for y in move x { let (i, p) = move y; places.push(i); let _ = w.place(move p)? } }
+        let b: Vec<u8> = w.take()
+        d.put(b, id)?
+        d.size += b.len()
+        from = to
+    }
+    w.close()?
+    let b: Vec<u8> = w.take()
+    d.put(b, id)?
+    d.size += b.len()
+    places
+}
+
+/// How much a block holds once it's unpacked.
+fn room_or(parts: Vec<Part>, kits: Kits, t: Take) -> Tried<u64> needs { std.os.Libc, Mem } {
+    try {
+        let kit: Kit = kits.take()
+        let g: Page = parts[t.part].page(parts[t.part].o.blocks[t.block], false, mut kit)?
+        let n: u64 = 0
+        for c in g.cols { n += c.room() }
+        kit.shut_page(g)
+        kits.give(move kit)
+        .Yes(n)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// The new blocks made from one old one, packed the way it was. Working that out again is most of the time
+/// packing takes.
+fn rows_or(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, w: Writer, channels: Map<u64, u32>, all: Vec<Take>, order: Vec<u64>, g: (u64, u64)) -> Tried<Vec<(u64, Packed)>> needs { std.os.Libc, std.tasks.Tasks, Mem } {
+    try {
+        let kit: Kit = kits.take()
+        let t: view Take = all[order[g.0]]
+        let p: view Part = parts[t.part]
+        let k: Block = p.o.blocks[t.block]
+        let page: Page = p.page(k, true, mut kit)?
+        let want: Vec<u64> = lanes[t.lane].fields.clone()
+        if want.len() == 0 { for i in 0..page.cols.len() { want.push(i) } }
+        let known: Vec<Hint> = []
+        for i in want { page.cols[i].how(mut known) }
+        let l: Loaded = p.pull(mut page, want, [], true, mut kit)?
+        let to: u32 = channels.lookup(t.lane) ?? 0
+        let made: Vec<Made<u64>> = std.tasks.par_map_dynamic(order.slice(g.0, g.1), 1) { i => pack_rows(kit, l, w, to, all[i].runs, known, i) }
+        kit.done(move page, move l)
+        kits.give(move kit)
+        let out: Vec<(u64, Packed)> = []
+        for x in move made { match move x { .Yes(b, i) => { out.push((i, move b)) }, .No(why) => { return .No(why) } } }
+        .Yes(move out)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// Packs some rows of a block.
+fn pack_rows(kit: Kit, l: Loaded, w: Writer, channel: u32, runs: Vec<(u64, u64)>, known: Vec<Hint>, i: u64) -> Made<u64> {
+    let cols: Vec<Column> = []
+    for c in 0..l.tops.len() {
+        let x: Column = l.rows_of(kit, l.tops[c], runs[0].0, runs[0].1)
+        for r in 1..runs.len() { let y: Column = l.rows_of(kit, l.tops[c], runs[r].0, runs[r].1); x.append(y, 0, y.len()) }
+        cols.push(move x)
+    }
+    try { .Yes(w.pack(channel, cols, Start { anew: false, known: known.clone() })?, i) } catch { Refused { why } => .No(why) }
+}
+
+/// How a column and everything in it was packed, in the order `Writer.put_column` goes. Pictures that hardly
+/// shrank are left as they are this time: it's the slowest thing there is to do, for a few percent.
+fn ColumnInfo.how(c: ColumnInfo, mut out: Vec<Hint>) {
+    let hardly: bool = c.tag & PLAIN == RAW && c.size.to_u64() > c.count.to_u64() * c.kind.stored().width() / 8 * 7
+    out.push(if hardly { Hint { tag: RAW, keep: 1 } } else { Hint { tag: c.tag, keep: 0 } })
+    for k in c.kids { k.how(mut out) }
+}
+
+// Blocks that don't, or only lose some columns.
+
+/// A long run of bytes in a block, and where its check values are in `Slim.sums`.
+@derive(Copy)
+struct Run { from: u64, size: u64, sums: u64 }
+
+/// The start of a block without the columns that aren't wanted, and where the rest of it is. `k` is what the
+/// index will say about it, apart from its place. `brief` is what the index keeps of its ranges.
+struct Slim { dir: Vec<u8>, small: Vec<u8>, runs: Vec<Run>, sums: Vec<u8>, brief: Vec<u8>, k: Block }
+
+/// How long the long runs are together. Each starts on a new line.
+fn Slim.big(s: Slim) -> u64 { let n: u64 = 0; for r in s.runs { n = round_up(n, LINE) + r.size }; n }
+
+fn ColumnInfo.runs_in(c: ColumnInfo, raw: [u8], base: u64, mut out: Slim) fails { Damaged } {
+    let n: u64 = c.size.to_u64()
+    if n > 0 {
+        let sums: [u8] = raw[c.sums - base..c.sums - base + pieces(n) * 8]
+        if c.big { out.runs.push(Run { from: c.from, size: n, sums: out.sums.len() }); out.sums.push_bytes(sums) }
+        else {
+            let b: [u8] = raw[c.from - base..c.from - base + n]
+            if !checked_run(b, sums, n, 0, n) { fail Damaged { at: c.from } }
+            out.small.push_bytes(b)
+        }
+    }
+    for k in c.kids { k.runs_in(raw, base, mut out)? }
+}
+
+/// Reads and checks the start of a block, and leaves out all but `keep` of its columns.
+fn Part.slim(p: Part, k: Block, keep: Vec<u64>, mut shelf: Shelf) -> Slim needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let raw: Vec<u8> = Vec.zeroed_u8(k.head())
+    let len: u64 = raw.len()
+    p.read_into(mut shelf, mut raw.slice_mut(0, len), k.at)?
+    let cols: Vec<ColumnInfo> = columns_of(raw, k, p.o.id)?
+    let f: view Vec<Field> = p.o.schemas[k.channel.to_u64()].fields
+    if cols.len() != f.len() { fail Damaged { at: k.at } }
+    for i in 0..cols.len() { if !cols[i].is_a(f[i]) { fail Damaged { at: k.at } } }
+    let dir: [u8] = raw[HEADER..HEADER + k.dir.to_u64() - 4]
+    let out: Slim = Slim { dir: [], small: [], runs: [], sums: [], brief: [], k }
+    if keep.len() == 0 {
+        for c in cols { c.runs_in(raw, k.at, mut out)? }
+        out.dir = dir.to_vec()
+        out.brief = p.o.brief(k)
+        return out
+    }
+    // Where each column is in the directory: its entry, then its range.
+    let marks: Vec<(u64, u64, u64)> = []
+    let c: Cursor = Cursor { at: 0, end: dir.len }
+    let _ = read_fixed(mut c, dir)?
+    let next: Places2 = Places2 { small: 0, big: 0 }
+    for i in 0..cols.len() {
+        let (a, room) = (c.at, MAX_BLOB_BYTES)
+        let x: ColumnInfo = read_entry(mut c, dir, 0, k.rows.to_u64(), 1, mut next, mut room)?
+        let b: u64 = c.at
+        if (i > 0 || k.still) && x.has_range && (x.kind.nests() || (x.tag != CONST && x.tag != LINEAR)) { let _ = c.skip(x.plots().width() * 2)? }
+        marks.push((a, b, c.at))
+    }
+    // The first clock's range goes at the front, and nowhere else. With no clock left, it's true the whole time.
+    out.k.still = keep[0] >= p.o.schemas[k.channel.to_u64()].clocks.to_u64()
+    if out.k.still { out.k.first_time = 0; out.k.last_time = 0 } else if keep[0] != 0 { out.k.first_time = cols[keep[0]].lo.to_i64(); out.k.last_time = cols[keep[0]].hi.to_i64() }
+    let briefs: Vec<(u64, u64)> = p.o.briefs(k)
+    out.dir.push_bytes(dir[0..DATA_FIXED])
+    for j in 0..keep.len() {
+        let i: u64 = keep[j]
+        let main: bool = j == 0 && !out.k.still
+        cols[i].runs_in(raw, k.at, mut out)?
+        out.dir.push_bytes(dir[marks[i].0..if main { marks[i].1 } else { marks[i].2 }])
+        out.brief.push_bytes(p.o.ranges[briefs[i].0..if main { briefs[i].0 + 1 } else { briefs[i].1 }])
+    }
+    out.k.dir = out.dir.len().to_u32() + 4
+    out.k.small = out.small.len().to_u32()
+    std.bytes.store_u64_le(mut out.dir.items, 8, out.k.first_time.to_u64())
+    std.bytes.store_u64_le(mut out.dir.items, 16, out.k.last_time.to_u64())
+    out.dir[24] = if out.k.still { 1 } else { 0 }
+    std.bytes.store_u16_le(mut out.dir.items, 25, keep.len().to_u16())
+    std.bytes.store_u32_le(mut out.dir.items, DATA_FIXED - 4, out.k.small)
+    out
+}
+
+fn slim_or(parts: Vec<Part>, lanes: Vec<Lane>, t: Take) -> Tried<Slim> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = Shelf.new()
+    try {
+        let x: Slim = parts[t.part].slim(parts[t.part].o.blocks[t.block], lanes[t.lane].fields, mut shelf)?
+        // Only its size and its place in the index matter for now.
+        x.dir = []; x.small = []; x.sums = []
+        .Yes(move x)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// Where the index has each of a block's ranges.
+fn Opened.briefs(o: Opened, k: Block) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = k.ranges
+    for i in 0..o.schemas[k.channel.to_u64()].fields.len() {
+        let code: u8 = o.ranges[at]
+        let w: u64 = match try Kind.from_code(code & 63) { .Ok(x) => x.width(), .Err(_) => 0 }
+        let n: u64 = if code & 128 != 0 && (i > 0 || k.still) { 1 + 2 * w } else { 1 }
+        out.push((at, at + n))
+        at += n
+    }
+    out
+}
+
+/// All of them.
+fn Opened.brief(o: Opened, k: Block) -> Vec<u8> { let all: Vec<(u64, u64)> = o.briefs(k); o.ranges[k.ranges..all[all.len() - 1].1].to_vec() }
+
+/// How long the long runs in a block are, going by the index.
+fn Block.big(k: Block) -> u64 { if k.body > k.small { k.end() - round_up(k.at + k.head(), LINE) } else { 0 } }
+
+/// A schema as bytes, whatever its number. If it's `plain`, that's without what a cut noted on it.
+fn Schema.bare_bytes(s: Schema, plain: bool) -> Vec<u8> {
+    let x: Schema = s.clone()
+    x.channel = 0
+    if plain { x.notes = [n.clone() for n in s.notes if !about_cuts(n.0)] }
+    x.packed()
+}
+
+pub fn Schema.note(s: Schema, key: str) -> Option<str> { for n in s.notes { if n.0 == key { return .Some(n.1.clone()) } }; .None }
+
+/// Some columns of one row, without reading the rest of a picture's block.
+fn Part.one_row(p: Part, k: Block, want: Vec<u64>, row: u64, mut kit: Kit) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let g: Page = p.page(k, false, mut kit)?
+    let l: Loaded = p.pull(mut g, want, [(row, row + 1)], false, mut kit)?
+    let out: Vec<Column> = [l.rows_of(kit, i, row, row + 1) for i in l.tops]
+    kit.done(move g, move l)
+    out
+}
+
+// The new file.
+
+/// A file that's been laid out while its data is still where it came from. `o` is what opening it will say, and `from`
+/// where each of its blocks comes from.
+struct Planned { o: Opened, from: Vec<Take> }
+
+/// The start of a block as it will be in the new file, and where the rest of it comes from.
+struct Top { bytes: Vec<u8>, runs: Vec<Run>, sums: Vec<u8> }
+
+/// Leaves room for a data block, whose bytes get there some other way. `big` is how long its long runs are.
+fn Writer.leave(mut w: Writer, k: Block, big: u64) -> Block fails { Refused } {
+    let from: u64 = w.written + k.head()
+    let gap: u64 = if big > 0 { round_up(from, LINE) - from } else { 0 }
+    let b: Block = Block { at: w.written, seq: w.seq, body: size32(k.small.to_u64() + gap + big)?, ranges: 0, ..k }
+    w.written = b.end()
+    w.seq += 1
+    b
+}
+
+/// Works out where everything goes in a new file with these blocks, in this order.
+fn lay_out(parts: Vec<Part>, lanes: Vec<Lane>, move takes: Vec<Take>, names: Vec<Recording>) -> Planned needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let w: Writer = Writer.new(std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), 64)
+    let bare: bool = names.len() == 1 && names[0].app == "" && names[0].name == "" && !names[0].is_layout && names[0].notes.len() == 0
+    if !bare { for r in names { let _ = w.record(r, .None)? } }
+    // Definitions come before the channels that use them.
+    let first: Vec<Take> = []
+    let rest: Vec<Take> = []
+    for t in move takes { if lanes[t.lane].to.role == DEFINITIONS { first.push(move t) } else { rest.push(move t) } }
+    let d: Planned = Planned { o: Opened { id: w.id, schemas: [], recordings: [], blocks: [], ranges: [], clean: true, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }, from: [] }
+    let known: Map<Vec<u8>, u32> = Map.new()
+    let to: Vec<u32> = Vec.filled(lanes.len(), std.u32.MAX)
+    // Two for each lane: rows from before the start, and those that might not have to be there.
+    let marked: Vec<u32> = Vec.filled(lanes.len() * 2, std.u32.MAX)
+    for i in 0..lanes.len() { if lanes[i].to.role == DEFINITIONS { to[i] = w.channel_for(lanes[i].to, mut known)? } }
+    d.place(parts, lanes, move first, to, marked, mut w)?
+    for i in 0..lanes.len() { if to[i] == std.u32.MAX { to[i] = w.channel_for(lanes[i].to, mut known)? } }
+    for t in rest {
+        if !t.before || marked[t.mark()] != std.u32.MAX { continue }
+        let s: Schema = lanes[t.lane].to.clone()
+        if s.note(BEFORE).is_none() { s.notes.push((BEFORE, "yes")) }
+        if t.maybe && s.note(MAYBE).is_none() { s.notes.push((MAYBE, "yes")) }
+        marked[t.mark()] = w.channel_for(s, mut known)?
+    }
+    d.place(parts, lanes, move rest, to, marked, mut w)?
+    d.o.schemas = std.mem.take(mut w.schemas)
+    d.o.recordings = std.mem.take(mut w.recordings)
+    d.o.name_all()
+    d
+}
+
+fn Writer.channel_for(mut w: Writer, s: Schema, mut known: Map<Vec<u8>, u32>) -> u32 fails { Refused } {
+    let b: Vec<u8> = s.bare_bytes(false)
+    if known.lookup(b) is .Some(n) { return n }
+    let n: u32 = w.describe(s)?
+    known.insert(move b, n)
+    n
+}
+
+fn Planned.place(mut d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, move takes: Vec<Take>, to: Vec<u32>, marked: Vec<u32>, mut w: Writer) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    // Leaving out columns changes how long a block is, and only its directory says by how much.
+    let thin: Vec<u64> = []
+    for i in 0..takes.len() { if takes[i].part < parts.len() && lanes[takes[i].lane].fields.len() > 0 && takes[i].home == (takes[i].part, takes[i].block) { thin.push(i) } }
+    let slims: Vec<Slim> = got_all(std.tasks.par_map_dynamic(thin, 4) { i => slim_or(parts, lanes, takes[i]) })?
+    let next: u64 = 0
+    let i: u64 = 0
+    for t in move takes {
+        let o: view Opened = parts[t.part].o
+        let k: Block = o.blocks[t.block]
+        let (big, brief) = (k.big(), Vec.with_capacity<u8>(0))
+        if next < thin.len() && thin[next] == i { k = slims[next].k; big = slims[next].big(); brief = slims[next].brief.clone(); next += 1 } else { brief = o.brief(k) }
+        k.channel = if t.before { marked[t.mark()] } else { to[t.lane] }
+        let b: Block = w.leave(k, big)?
+        b.ranges = d.o.ranges.len()
+        d.o.ranges.push_bytes(brief)
+        d.o.blocks.push(b)
+        d.from.push(move t)
+        i += 1
+    }
+}
+
+/// Which of `marked` it needs.
+fn Take.mark(t: Take) -> u64 { t.lane * 2 + (if t.maybe { 1 } else { 0 }) }
+
+/// The columns to keep of a block. What's been packed again has only those already.
+fn Take.keep(t: Take, lanes: Vec<Lane>) -> Vec<u64> { if t.home == (t.part, t.block) { lanes[t.lane].fields.clone() } else { [] } }
+
+/// The start of block `i`, checked against the index of the new file.
+fn Planned.head(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, i: u64, mut shelf: Shelf) -> Top needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let t: view Take = d.from[i]
+    let k: Block = d.o.blocks[i]
+    let x: Slim = parts[t.part].slim(parts[t.part].o.blocks[t.block], t.keep(lanes), mut shelf)?
+    std.bytes.store_u32_le(mut x.dir.items, 0, k.channel)
+    x.dir.push_u32_le(std.hash.crc32c(x.dir))
+    let b: Vec<u8> = Vec.with_capacity<u8>(k.head())
+    b.push_u32_le(BLOCK_MAGIC)
+    b.push(DATA)
+    b.push(0)
+    b.push_u16_le(0)
+    b.push_u64_le(d.o.id)
+    b.push_u64_le(k.at)
+    b.push_u32_le(k.seq.to_u32())
+    b.push_u32_le(k.dir)
+    b.push_u32_le(k.body)
+    b.push_u32_le(std.hash.crc32c(b))
+    b.push_bytes(x.dir)
+    b.push_bytes(x.small)
+    if b.len() != k.head() || !d.o.index_is_right(b, k) { fail Damaged { at: parts[t.part].o.blocks[t.block].at } }
+    let Slim { runs, sums, .. } = move x
+    Top { bytes: move b, runs: move runs, sums: move sums }
+}
+
+fn heads_or(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, which: Vec<u64>) -> Tried<Vec<(u64, Top)>> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = Shelf.new()
+    try {
+        let out: Vec<(u64, Top)> = []
+        for i in which { out.push((i, d.head(parts, lanes, i, mut shelf)?)) }
+        .Yes(move out)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+/// The starts of some blocks, a few to a thread.
+fn Planned.heads(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, which: Vec<u64>) -> Vec<(u64, Top)> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let some: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < which.len() { some.push(which.slice(i, std.num.min(i + 8, which.len()))); i += 8 }
+    let out: Vec<(u64, Top)> = []
+    for x in move got_all(std.tasks.par_map_dynamic(some, 1) { w => heads_or(d, parts, lanes, w) })? { for y in move x { out.push(move y) } }
+    out
+}
+
+/// Which block byte `at` of the new file is in, or comes before.
+fn Planned.locate(d: Planned, at: u64) -> u64 {
+    let (lo, hi) = (0u64, d.o.blocks.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if d.o.blocks[mid].end() <= at { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Adds bytes `a..b` of the new file to `to`. They're from the start of a block, up to where its long runs begin or to
+/// its end.
+fn Planned.give(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, ready: Vec<Option<Top>>, mut to: Vec<u8>, a: u64, b: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if a >= b { return }
+    let i: u64 = d.locate(a)
+    if i == d.o.blocks.len() { fail Damaged { at: a } }
+    let k: Block = d.o.blocks[i]
+    if a != k.at || (b != k.at + k.head() && b != k.end()) { fail Damaged { at: a } }
+    let shelf: Shelf = Shelf.new()
+    if ready[i] is .Some(h) { d.give_block(parts, i, h, mut to, b, mut shelf)? } else { d.give_block(parts, i, d.head(parts, lanes, i, mut shelf)?, mut to, b, mut shelf)? }
+}
+
+/// Block `i` up to byte `b` of the new file.
+fn Planned.give_block(d: Planned, parts: Vec<Part>, i: u64, h: Top, mut to: Vec<u8>, b: u64, mut shelf: Shelf) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let k: Block = d.o.blocks[i]
+    let a: u64 = k.at
+    let from: u64 = to.len()
+    to.push_bytes(h.bytes)
+    if b == k.at + k.head() { return }
+    for r in h.runs {
+        // Runs start on a multiple of 64 in the file, not in `to`.
+        to.resize_u8(from + round_up(a + to.len() - from, LINE) - a, 0)
+        let at: u64 = to.len()
+        to.resize_u8(at + r.size, 0)
+        parts[d.from[i].part].read_into(mut shelf, mut to.slice_mut(at, at + r.size), r.from)?
+        if !checked_run(to[at..at + r.size], h.sums[r.sums..r.sums + pieces(r.size) * 8], r.size, 0, r.size) { fail Damaged { at: r.from } }
+    }
+    if to.len() - from != b - a { fail Damaged { at: a } }
+}
+
+/// Writes the new file, then opens it and makes sure it says what it should. It's called `name`, or what Linux
+/// calls it if it doesn't have a name yet. What goes to standard output can't be opened after, so there that's done
+/// before, on a file with a hole for the long runs.
+fn Planned.write(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, fd: std.os.Fd, name: str, safe: bool) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    // The shortest blocks go at the front, and are asked for a few times while that's put together.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..d.o.blocks.len() { order.push((d.o.blocks[i].head(), i)) }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let which: Vec<u64> = []
+    let room: u64 = SPARE_HEADS
+    for x in order { if x.0 > room { break }; room -= x.0; which.push(x.1) }
+    let ready: Vec<Option<Top>> = []
+    for _ in d.o.blocks { ready.push(.None) }
+    for x in move d.heads(parts, lanes, which)? { let (i, h) = move x; ready[i] = .Some(move h) }
+
+    let s: Sealed = seal_plan(d.o) { mut to, a, b => try { d.give(parts, lanes, ready, mut to, a, b)?; true } catch { _ => false } }?
+    let size: u64 = s.size()
+    let out: bool = is_out(name)
+    if out { d.came_out(s.with_hole(name, size)?, ready, s.bulk, size)? }
+    std.os.write_all(fd, s.front)?
+    d.bring(parts, lanes, s.bulk, fd)?
+    std.os.write_all(fd, s.spare)?
+    if out { return size }
+    if safe { std.os.sync(fd)? }
+    d.came_out(Part.load(if is_nameless(fd)? { open_name(fd) } else { name })?, ready, [], size)?
+    size
+}
+
+/// Makes sure `p` says what it should. What's in `yet` isn't in it yet.
+fn Planned.came_out(d: Planned, move p: Part, ready: Vec<Option<Top>>, yet: Vec<Extent>, size: u64) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    defer Part.close(move p)
+    if !p.o.clean || p.size()? != size || !p.o.says(d.o) { fail Damaged { at: 0 } }
+    // The long runs were checked on the way. What's at the front was packed since, so look at that again.
+    let front: Vec<u64> = []
+    for i in 0..ready.len() { if ready[i].is_some() { front.push(i) } }
+    let some: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < front.len() { some.push(front.slice(i, std.num.min(i + 32, front.len()))); i += 32 }
+    for ok in got_all(std.tasks.par_map_dynamic(some, 1) { x => came_out(p, x, ready, yet) })? { if !ok { fail Damaged { at: 0 } } }
+}
+
+/// Whether two files have the same index.
+pub fn Opened.says(a: Opened, b: Opened) -> bool {
+    if a.id != b.id || a.blocks.len() != b.blocks.len() || a.schemas != b.schemas || a.recordings != b.recordings { return false }
+    for i in 0..a.blocks.len() {
+        let (x, y) = (a.blocks[i], b.blocks[i])
+        if x.at != y.at || x.seq != y.seq || x.first_time != y.first_time || x.last_time != y.last_time || x.still != y.still || x.channel != y.channel || x.rows != y.rows || x.dir != y.dir || x.body != y.body || x.small != y.small || a.brief(x) != b.brief(y) { return false }
+    }
+    true
+}
+
+/// Whether some blocks at the front of a file are what they were meant to be, long runs included.
+fn came_out(p: Part, which: Vec<u64>, ready: Vec<Option<Top>>, yet: Vec<Extent>) -> Tried<bool> needs { std.os.Libc, Mem } {
+    let shelf: Shelf = Shelf.new()
+    try {
+        for i in which {
+            let .Some(h) = ready[i] else { continue }
+            let k: Block = p.o.blocks[i]
+            if holds(yet, k.at) { continue }
+            let b: Vec<u8> = Vec.zeroed_u8(h.bytes.len())
+            let n: u64 = b.len()
+            p.read_into(mut shelf, mut b.slice_mut(0, n), k.at)?
+            if b != h.bytes { return .Yes(false) }
+            let at: u64 = k.at + n
+            for r in h.runs {
+                at = round_up(at, LINE)
+                if !holds(yet, at) && (p.front.place(at) == at || p.front.together(at, at + r.size).is_none()) {
+                    let x: Vec<u8> = Vec.zeroed_u8(r.size)
+                    p.read_into(mut shelf, mut x.slice_mut(0, r.size), at)?
+                    if !checked_run(x, h.sums[r.sums..r.sums + pieces(r.size) * 8], r.size, 0, r.size) { return .Yes(false) }
+                }
+                at += r.size
+            }
+        }
+        .Yes(true)
+    } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at) }
+}
+
+fn holds(all: Vec<Extent>, at: u64) -> bool { for e in all { if e.lo <= at && at < e.hi { return true } }; false }
+
+// Copying long runs.
+
+/// Part of a window: `n` bytes for `to`, from `from` in one of the files, or in `Window.own` if `own`. Those
+/// from a file are whole pieces, whose check values are at `sums`.
+@derive(Copy)
+struct Bite { to: u64, n: u64, own: bool, part: u64, from: u64, sums: u64 }
+
+struct Window { mem: Vec<u8>, n: u64, bites: Vec<Bite>, own: Vec<u8>, sums: Vec<u8> }
+
+/// How far the copying has got: `done` bytes into extent `next`. `heads` are the starts of the blocks from extent `base`
+/// on.
+struct Feed { next: u64, done: u64, base: u64, heads: Vec<Top> }
+
+/// Writes the long runs, in the order `bulk` has them.
+fn Planned.bring(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, bulk: Vec<Extent>, fd: std.os.Fd) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let f: Feed = Feed { next: 0, done: 0, base: 0, heads: [] }
+    let total: u64 = 0
+    for x in bulk { total += x.hi - x.lo }
+    let now: Window = Window { mem: roomy(std.num.min(total, WINDOW + PIECE * 64)), n: 0, bites: [], own: [], sums: [] }
+    let next: Window = Window { mem: [], n: 0, bites: [], own: [], sums: [] }
+    d.fill(parts, lanes, bulk, mut f, mut now)?
+    if f.next < bulk.len() { next.mem = roomy(now.mem.len()) }
+    let wrote: u64 = 0
+    while now.n > 0 {
+        next.n = 0
+        let (put, more): (i32, Tried<bool>) = scope {
+            let a = fork { write_or(fd, now) }
+            let b: Tried<bool> = d.fill_or(parts, lanes, bulk, mut f, mut next)
+            (std.tasks.Task.join_ok(move a), move b)
+        }
+        if put != 0 { fail std.os.Errno { code: put } }
+        let more: Vec<Tried<bool>> = [move more]
+        let _ = got_all(move more)?
+        wrote += now.n
+        std.mem.swap(mut now, mut next)
+    }
+    if wrote != total { fail Damaged { at: 0 } }
+}
+
+fn write_or(fd: std.os.Fd, w: Window) -> i32 needs { std.os.Libc } { try { std.os.write_all(fd, w.mem[0..w.n])?; 0 } catch { std.os.Errno { code } => code } }
+
+fn Planned.fill_or(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, bulk: Vec<Extent>, mut f: Feed, mut w: Window) -> Tried<bool> needs { std.os.Libc, std.tasks.Tasks, Mem } {
+    try { d.fill(parts, lanes, bulk, mut f, mut w)?; .Yes(true) } catch { std.os.Errno { code } => .Failed(code), Damaged { at } => .Bad(at), Refused { why } => .No(why) }
+}
+
+fn Window.push_own(mut w: Window, b: [u8]) {
+    if b.len == 0 { return }
+    w.bites.push(Bite { to: w.n, n: b.len, own: true, part: 0, from: w.own.len(), sums: 0 })
+    w.own.push_bytes(b)
+    w.n += b.len
+}
+
+/// Reads the next window and checks it.
+fn Planned.fill(d: Planned, parts: Vec<Part>, lanes: Vec<Lane>, bulk: Vec<Extent>, mut f: Feed, mut w: Window) needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Refused } {
+    w.n = 0
+    w.bites.clear()
+    w.own.clear()
+    w.sums.clear()
+    let zeros: [u8; 64] = [0; 64]
+    while f.next < bulk.len() && w.n < WINDOW {
+        if f.next >= f.base + f.heads.len() {
+            // The next few blocks, or however many have about a window's worth of data.
+            let which: Vec<u64> = []
+            let size: u64 = 0
+            let j: u64 = f.next
+            while j < bulk.len() && size < WINDOW * 2 && which.len() < 1024 { which.push(d.locate(bulk[j].lo)); size += bulk[j].hi - bulk[j].lo; j += 1 }
+            f.base = f.next
+            f.heads = []
+            for x in move d.heads(parts, lanes, which)? { let (_, h) = move x; f.heads.push(move h) }
+        }
+        let x: Extent = bulk[f.next]
+        let i: u64 = d.locate(x.lo)
+        let k: Block = d.o.blocks[i]
+        let h: view Top = f.heads[f.next - f.base]
+        // The start of the block, if that's in here, then its long runs with the zeros before each.
+        let at: u64 = x.lo + f.done
+        let big: u64 = k.at + k.head()
+        if at < big { if at != k.at || x.hi < big { fail Damaged { at } }; w.push_own(h.bytes); at = big }
+        for r in h.runs {
+            let from: u64 = round_up(big, LINE)
+            big = from + r.size
+            if big <= at || from >= x.hi { continue }
+            if at < from { w.push_own(zeros[0..from - at]); at = from }
+            if big > x.hi || (at - from) % PIECE != 0 { fail Damaged { at } }
+            while at < big && w.n < WINDOW {
+                let n: u64 = std.num.min(big - at, PIECE * 64)
+                w.bites.push(Bite { to: w.n, n, own: false, part: d.from[i].part, from: r.from + at - from, sums: w.sums.len() })
+                let s: u64 = r.sums + (at - from) / PIECE * 8
+                w.sums.push_bytes(h.sums[s..s + pieces(n) * 8])
+                w.n += n
+                at += n
+            }
+            if at < big { break }
+        }
+        f.done = at - x.lo
+        if at == x.hi { f.next += 1; f.done = 0 } else if w.n < WINDOW { fail Damaged { at } }
+    }
+    if w.n == 0 { return }
+    if w.mem.len() < w.n { w.mem = roomy(w.n) }
+    let n: u64 = w.n
+    let (bad, code): (std.sync.Atomic<u64>, std.sync.Atomic<i32>) = (std.sync.Atomic.new(std.u64.MAX), std.sync.Atomic.new(0i32))
+    let (bites, own) = (std.mem.take(mut w.bites), std.mem.take(mut w.own))
+    std.tasks.par_for_chunks_mut(mut w.mem.slice_mut(0, n), TILE) { j, mut to => read_tile(parts, bites, own, j * TILE, mut to, bad, code) }
+    if code.load(.Relaxed) != 0 { fail std.os.Errno { code: code.load(.Relaxed) } }
+    if bad.load(.Relaxed) != std.u64.MAX { fail Damaged { at: bad.load(.Relaxed) } }
+    let whole: view Vec<u8> = w.mem
+    let sums: view Vec<u8> = w.sums
+    let good: Vec<bool> = std.tasks.par_map_dynamic(bites, 1) { b => b.own || checked_run(whole[b.to..b.to + b.n], sums[b.sums..b.sums + pieces(b.n) * 8], b.n, 0, b.n) }
+    for i in 0..good.len() { if !good[i] { fail Damaged { at: bites[i].from } } }
+    w.bites = move bites
+    w.own = move own
+}
+
+/// Reads bytes `from` on of a window.
+fn read_tile(parts: Vec<Part>, bites: Vec<Bite>, own: Vec<u8>, from: u64, mut to: [u8], bad: std.sync.Atomic<u64>, code: std.sync.Atomic<i32>) needs { std.os.Libc, Mem } {
+    let end: u64 = from + to.len
+    let (lo, hi) = (0u64, bites.len())
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if bites[mid].to + bites[mid].n <= from { lo = mid + 1 } else { hi = mid } }
+    let shelf: Shelf = Shelf.new()
+    while lo < bites.len() && bites[lo].to < end {
+        let b: Bite = bites[lo]
+        let (x, y) = (std.num.max(b.to, from), std.num.min(b.to + b.n, end))
+        let at: u64 = b.from + x - b.to
+        if b.own { let _ = std.slice.copy_bytes(mut to[x - from..y - from], own[at..at + y - x]) }
+        else {
+            try { parts[b.part].read_into(mut shelf, mut to[x - from..y - from], at)? } catch { std.os.Errno { code: c } => { code.store(c, .Relaxed) }, Damaged { at: a } => { bad.store(a, .Relaxed) } }
+        }
+        lo += 1
+    }
+}
+
+/// How big a recording's file is.
+fn Part.size(p: Part) -> u64 needs { std.os.Libc } fails { std.os.Errno } { if p.long > 0 { p.long } else { p.fd.size()? } }

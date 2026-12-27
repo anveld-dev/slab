@@ -1,0 +1,291 @@
+/// What one `Kit` remembers of a file is only ever used for that file, as it was opened then. Its ID isn't enough
+/// to go by: a copy keeps it, and whoever writes a file picks it.
+namespace slab
+
+const ROWS: u64 = 3_000
+const BLOCKS: u64 = 4
+/// All times are later than this, and take as many bytes to write down.
+const START: i64 = 1_000_000
+
+@overflow(wrap)
+fn scrambled(seed: u64, i: u64) -> u64 { let s: u64 = (seed * 1_000_003 + i + 1) * 0x9E37_79B9_7F4A_7C15; s ^= s >> 29; s *= 0xBF58_476D_1CE4_E5B9; s ^ (s >> 32) }
+
+/// Recordings with the same ID and the same things in the same places, but other values. On `/a`, `x` counts from
+/// `seed` million and `raw` is random. On `/b`, `odd` has a value on every other row. The first row is row `past` of
+/// the recording.
+fn twin(seed: u64, past: u64) -> Vec<u8> fails { Refused } {
+    let (s, z): (Schema, Schema) = (on_t("/a"), on_t("/b"))
+    s.field("x", "", .U64); s.field("raw", "", .U64); z.field("odd", "", .U64)
+    let w: Writer = Writer.new(77, 64)
+    let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    let (c, other): (u32, u32) = (w.describe(s)?, w.describe(z)?)
+    for part in 0u64..2 {
+        for b in 0..BLOCKS {
+            let (t, x, raw, odd): (Vec<u64>, Vec<u64>, Vec<u64>, Column) = ([], [], [], Column.new(.U64))
+            for r in 0..ROWS {
+                let i: u64 = b * ROWS + r
+                t.push((START + (past + i).to_i64()).to_u64()); x.push(seed * 1_000_000 + i); raw.push(scrambled(seed, i))
+                if i % 2 == seed % 2 { odd.push_bits(scrambled(seed + 50, i)) } else { odd.push_null() }
+            }
+            let _ = if part == 0 { w.add(c, [col(.I64, t), col(.U64, x), col(.U64, raw)])? } else { w.add(other, [col(.I64, t), move odd])? }
+        }
+    }
+    w.close()?
+    w.take()
+}
+
+/// The ways to have a file: in memory, on a disk, or far away, sealed or not.
+const WAYS: [str; 5] = ["memory", "disk", "sealed", "far", "far and sealed"]
+fn had(way: str, f: Vec<u8>, path: str) -> Part needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Random, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    match way {
+        "memory" => Part.new(f.clone())?,
+        "far" => in_hand(f, PREVIEW)?,
+        "far and sealed" => in_hand(seal_front(f)?, PREVIEW)?,
+        _ => { std.os.save_atomic(path, if way == "disk" { f.clone() } else { seal_front(f)? })?; Part.load(path)? },
+    }
+}
+
+fn a_name(field: str) -> Name { Name { app: "app", recording: "run", path: if field == "odd" { "/b" } else { "/a" }, field: field.clone(), is_layout: false } }
+
+/// Asks one kind of question of files whose rows are one after another, and holds the answers against what was
+/// written with each of `seeds`: looking up single values (0), copying a stretch (1), or leaving it in place (2).
+/// Says what was wrong, if anything.
+fn wrong(how: u64, parts: Vec<Part>, seeds: Vec<u64>, mut kit: Kit) -> str needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let out: str = ""
+    for f in ["x", "raw", "odd"] {
+        try { let n: u64 = wrong_values(how, f, parts, seeds, mut kit)?; if n > 0 { out.push(" $n wrong in $f.") } } catch { Damaged { at } => { out.push(" $f damaged at $at.") }, _ => ? }
+    }
+    out
+}
+
+fn put_there(f: str, seed: u64, i: u64) -> Option<u64> { if f == "x" { .Some(seed * 1_000_000 + i) } else if f == "raw" { .Some(scrambled(seed, i)) } else if i % 2 == seed % 2 { .Some(scrambled(seed + 50, i)) } else { .None } }
+
+fn wrong_values(how: u64, f: str, parts: Vec<Part>, seeds: Vec<u64>, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let each: u64 = ROWS * BLOCKS
+    let all: u64 = each * parts.len()
+    let bad: u64 = 0
+    if how == 0 {
+        for t in [5u64, ROWS + 7, all - 1] {
+            let want: u64 = put_there(f, seeds[t / each], t % each) ?? put_there(f, seeds[t / each], t % each - 1) ?? 0
+            let got: Option<Found> = latest_in(parts, mut kit, a_name(f), "t", START + t.to_i64(), false)?
+            if got is .Some(v) { if v.value.bits(0) != want { bad += 1 } } else { bad += 1 }
+        }
+        return bad
+    }
+    let rows: Option<Rows> = if how == 1 { between_in(parts, mut kit, a_name(f), "t", START, START + all.to_i64())? } else if series(parts, a_name(f), "t", START, START + all.to_i64(), mut kit)? is .Some(s) { let r: Rows = s.rows(kit); Series.done(move s, mut kit); .Some(move r) } else { .None }
+    let .Some(r) = move rows else { return all }
+    let k: u64 = 0
+    for t in 0..all {
+        let .Some(want) = put_there(f, seeds[t / each], t % each) else { continue }
+        if k >= r.n { return bad + 1 }
+        if r.cols[0].bits(k) != START.to_u64() + t || r.cols[1].bits(k) != want { bad += 1 }
+        k += 1
+    }
+    bad + r.n - k
+}
+
+fn same_places(a: Part, b: Part) -> bool {
+    if a.o.id != b.o.id || a.o.blocks.len() != b.o.blocks.len() { return false }
+    for i in 0..BLOCKS { if a.o.blocks[i].at != b.o.blocks[i].at { return false } }
+    true
+}
+
+test "two recordings with one ID, one after the other in the same kit" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let out: Vec<str> = []
+        for way in WAYS {
+            let (a, b): (Vec<Part>, Vec<Part>) = ([], [])
+            defer close_all(move a)
+            defer close_all(move b)
+            a.push(had(way, twin(1, 0)?, d.join("a.slab")?)?)
+            b.push(had(way, twin(2, 0)?, d.join("b.slab")?)?)
+            assert same_places(a[0], b[0])
+            for how in 0u64..3 {
+                for then in 0u64..3 {
+                    let kit: Kit = Kit.new()
+                    let said: str = "${wrong(how, a, [1], mut kit)?}${wrong(then, b, [2], mut kit)?}${wrong(how, a, [1], mut kit)?}"
+                    if said != "" { out.push("$way, $how then $then:$said") }
+                }
+            }
+        }
+        for x in out { std.sys.Stdio.eprintln(x) }
+        assert out.len() == 0
+    }
+}
+
+test "one recording in two files with the same ID" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let out: Vec<str> = []
+        for way in WAYS {
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            parts.push(had(way, twin(1, 0)?, d.join("a.slab")?)?)
+            parts.push(had(way, twin(2, ROWS * BLOCKS)?, d.join("b.slab")?)?)
+            assert same_places(parts[0], parts[1])
+            for how in 0u64..3 { let said: str = wrong(how, parts, [1, 2], mut Kit.new())?; if said != "" { out.push("$way, $how:$said") } }
+            for threads in [1u64, 3] {
+                let pool: ParPool = ParPool.new()
+                for _ in 0..2 {
+                    let laid: LaidPar = lay_par(parts, ask_for([("/a", "x"), ("/a", "raw")], false, .All), threads, mut pool)?
+                    let got: Table = laid.copied()
+                    laid.release(mut pool)
+                    let bad: u64 = 0
+                    for t in 0..ROWS * BLOCKS * 2 {
+                        let (seed, i) = (1 + t / (ROWS * BLOCKS), t % (ROWS * BLOCKS))
+                        if got.fields[0].values.bits(got.fields[0].rows[t].to_u64()) != seed * 1_000_000 + i || got.fields[1].values.bits(got.fields[1].rows[t].to_u64()) != scrambled(seed, i) { bad += 1 }
+                    }
+                    if bad > 0 { out.push("$way table $threads: $bad") }
+                }
+            }
+        }
+        for x in out { std.sys.Stdio.eprintln(x) }
+        assert out.len() == 0
+    }
+}
+
+test "a file that took the place of another" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let out: Vec<str> = []
+        for way in WAYS {
+            let kit: Kit = Kit.new()
+            for seed in 1u64..5 {
+                let p: Vec<Part> = []
+                defer close_all(move p)
+                p.push(had(way, twin(seed, 0)?, d.join("one.slab")?)?)
+                let said: str = "${wrong(seed % 3, p, [seed], mut kit)?}${wrong(0, p, [seed], mut kit)?}"
+                if said != "" { out.push("$way, $seed:$said") }
+            }
+        }
+        for x in out { std.sys.Stdio.eprintln(x) }
+        assert out.len() == 0
+    }
+}
+
+/// How many blocks can't be read.
+fn unread(p: Part, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let n: u64 = 0
+    for k in p.o.blocks { try { let (g, l) = p.whole(k, mut kit)?; kit.done(move g, move l) } catch { Damaged { .. } => { n += 1 }, _ => ? } }
+    n
+}
+
+test "a damaged copy doesn't pass for the good one, or the good one for damaged" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let good: Vec<u8> = seal_front(sample(3, 200, true)?.0)?
+        let x: Front = front_of(good)?
+        let i: u64 = 0
+        while !x.packs[i].packed { i += 1 }
+        let bad: Vec<u8> = good.clone()
+        for j in 0u64..40 { bad[x.packs[i].at + x.packs[i].len / 2 + j] ^= 0x5A }
+        let parts: Vec<Part> = []
+        defer close_all(move parts)
+        for f in [good.clone(), good, bad] { parts.push(in_hand(f, 0)?) }
+        let lost: u64 = unread(parts[2], mut Kit.new())?
+        assert lost > 0 && unread(parts[0], mut Kit.new())? == 0
+        for order in [[0u64, 2, 1, 0], [2, 0, 2, 1]] {
+            let kit: Kit = Kit.new()
+            for p in order { assert unread(parts[p], mut kit)? == (if p == 2 { lost } else { 0 }) }
+        }
+    }
+}
+
+test "a kit that held a recording in memory can read others" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let m: Memory = Memory.load([Part.new(twin(1, 0)?)?])?
+        defer { let _ = Memory.close(move m) }
+        // Not handed back to `m`, so all of the recording is still in it.
+        let laid: Laid = m.lay(ask_for([("/a", "x")], false, .All))?
+        let kit: Kit = Laid.done(move laid)
+        let p: Vec<Part> = []
+        defer close_all(move p)
+        p.push(Part.new(twin(2, 0)?)?)
+        for how in 0u64..3 { let said: str = wrong(how, p, [2], mut kit)?; assert said == "" }
+    }
+}
+
+test "bytes changed in memory are read again" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let p: Vec<Part> = []
+        defer close_all(move p)
+        p.push(Part.new(twin(1, 0)?)?)
+        let kit: Kit = Kit.new()
+        let said: str = wrong(0, p, [1], mut kit)?
+        assert said == ""
+        // In the directory of the first block, which has a check value of its own.
+        let at: u64 = p[0].o.blocks[0].at + HEADER + 20
+        p[0].poke(at, p[0].peep(at, 1)[0] ^ 1)
+        let got: Option<Option<Found>> = try latest_in(p, mut kit, a_name("x"), "t", START + 5, false)
+        assert got.is_none()
+    }
+}
+
+test "what a kit keeps is used again, and there is an end to it" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        // The packed directories and small runs of this one are in packs.
+        let f: Vec<u8> = seal_front(sample(3, 200, true)?.0)?
+        let packed: Vec<Part> = []
+        defer close_all(move packed)
+        packed.push(in_hand(f, 0)?)
+        let kit: Kit = Kit.new()
+        assert unread(packed[0], mut kit)? == 0
+        let (once, shelved): (u64, u64) = (kit.shelf.held, kit.shelf.files.len())
+        assert once > 0 && shelved == 1 && unread(packed[0], mut kit)? == 0 && kit.shelf.held == once
+        // A block that's still open isn't read again.
+        let same: Vec<Part> = []
+        defer close_all(move same)
+        same.push(Part.new(twin(1, 0)?)?)
+        assert latest_in(same, mut kit, a_name("x"), "t", START + 5, false)?.is_some()
+        let reads: u64 = kit.reads
+        assert latest_in(same, mut kit, a_name("x"), "t", START + 9, false)?.is_some() && kit.reads == reads
+        // One file after another, all looking the same.
+        for _ in 0u64..40 {
+            let q: Vec<Part> = []
+            defer close_all(move q)
+            q.push(in_hand(f, PREVIEW)?)
+            q.push(in_hand(twin(1, 0)?, PREVIEW)?)
+            assert unread(q[0], mut kit)? == 0
+            assert latest_in(q, mut kit, a_name("x"), "t", START + 5, false)?.is_some()
+            assert kit.open.len() <= OPENS && kit.near.len() <= NEARS && kit.shelf.held <= SHELF_KEEPS
+        }
+        // Room is made for as much as is needed, and what's in use stays.
+        let s: Shelf = Shelf.new()
+        for i in 0..SHELVES + 10 { let k: u64 = s.find(i, 2); let _ = s.put(k, 0, [1, 2, 3]) }
+        assert s.files.len() == SHELVES && s.held == SHELVES * 3 && s.files[0].opened == 10
+        let k: u64 = s.find(10, 2)
+        let big: Vec<u8> = Vec.zeroed_u8(SHELF_KEEPS - 5)
+        k = s.put(k, 1, move big)
+        assert k == 0 && s.files[0].opened == 10 && s.files.len() == 1 && s.held == SHELF_KEEPS - 2
+    }
+}
+
+test "a page can only be read with its own part and scratch storage" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let a = Part.new(twin(1, 0)?)?
+        defer Part.close(move a)
+        let b = Part.new(twin(2, 0)?)?
+        defer Part.close(move b)
+        let (kit, other) = (Kit.new(), Kit.new())
+        let page = a.page(a.o.blocks[0], false, mut kit)?
+        defer kit.shut_page(page)
+        let mismatched: Option<Loaded> = try b.pull(mut page, [0, 1], [], false, mut kit)
+        assert mismatched.is_none()
+        let wrong_kit: Option<Loaded> = try a.pull(mut page, [0, 1], [], false, mut other)
+        assert wrong_kit.is_none()
+        let valid = a.pull(mut page, [0, 1], [], false, mut kit)?
+        assert kit.bit_u64(valid, 1, 0) == 1_000_000
+        kit.free(valid)
+    }
+}
+
+test "the cache budget includes decompressed packs" {
+    let kit = Kit.new()
+    let before = kit.held()
+    let slot = kit.shelf.find(1, 1)
+    let _ = kit.shelf.put(slot, 0, [1, 2, 3])
+    assert kit.held() == before + 3
+}

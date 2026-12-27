@@ -1,0 +1,841 @@
+namespace slab
+
+fn mcap_part(f: [u8], mut r: Option<slab.mcap.Imported>) -> Part needs { std.tasks.Tasks, Mem } fails { Damaged, Unsupported, Refused } {
+    let w: Writer = Writer.new(5, 8)
+    r = .Some(slab.mcap.import(f, "x", mut w)?)
+    w.close()?
+    let out: Vec<u8> = w.take()
+    assert check(out)?.perfect()
+    Part.new(move out)?
+}
+
+/// These recordings as an MCAP.
+fn exported(p: Vec<Part>) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let d = std.r#test.TempDir.with_prefix("slab")?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let to: str = d.join("m")?
+    let r: slab.mcap.Saved = slab.mcap.save(p, to)?
+    let b: Vec<u8> = whole_file(to)?
+    assert r.bytes == b.len() && std.sys.Fs.list(d.path())?.len() == 1
+    b
+}
+
+test "an MCAP comes back the same, and damage in one is left out and said" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        // One with messages, an attachment, metadata and a channel without a definition.
+        let w: Writer = Writer.new(3, 4)
+        let d: Definition = Definition { name: "test/All", encoding: "ros1msg", data: ros_text(false) }
+        let _ = w.define(d)?
+        let seed: u64 = 2
+        let a: Messages = Messages.new("/a", 0, "ros1", .Some(d), [("k", "v")])
+        let b: Messages = Messages.new("/b", 0, "raw", .None, [])
+        for i in 0..50 { a.push(i.to_i64(), 1, i.to_u32(), good_ros(false, mut seed)); b.push(i.to_i64(), 2, 0, [i.to_u8(), 0]) }
+        a.flush(mut w)?; b.flush(mut w)?
+        w.close()?
+        let first: Vec<Part> = []
+        defer close_all(move first)
+        first.push(Part.new(w.take())?)
+        let flat: Vec<u8> = exported(first)?
+        let at: u64 = flat.len() - 13 - 29 - 8
+        assert flat[at] == 15
+        // An attachment and metadata, before the end.
+        let more: Vec<u8> = []
+        let x: Vec<u8> = glued([[9, 0, 0, 0, 0, 0, 0, 0], [8, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 110], [0, 0, 0, 0], [3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]])
+        x.push_u32_le(std.hash.crc32(x))
+        more.push(9); more.push_u64_le(x.len()); more.push_bytes(x)
+        more.push_bytes(glued([[12, 19, 0, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 109], [10, 0, 0, 0], [1, 0, 0, 0, 107], [1, 0, 0, 0, 118]]))
+        let whole: Vec<u8> = flat[0..at].to_vec()
+        whole.push_bytes(more)
+        let crc: u32 = std.hash.crc32(whole)
+        whole.push_bytes(flat[at..flat.len()])
+        std.bytes.store_u32_le(mut whole.items, whole.len() - 50 + 9, crc)
+        let r: Option<slab.mcap.Imported> = .None
+        let p: Vec<Part> = []
+        defer close_all(move p)
+        p.push(mcap_part(whole, mut r)?)
+        assert r is .Some(t) && t.messages == 100 && t.kept == 50 && t.bad == 0 && t.cut == 0 && t.ended && !t.doubtful
+        assert exported(p)? == whole
+
+        // The same with everything but the attachment in a chunk.
+        let head: u64 = slab.mcap.opening().len()
+        assert flat[0..8] == whole[0..8] && whole[8] == 1
+        let chunk: Vec<u8> = Vec.zeroed_u8(16)
+        let inner: [u8] = whole[head..at]
+        chunk.push_u64_le(inner.len); chunk.push_u32_le(std.hash.crc32(inner)); chunk.push_u32_le(0); chunk.push_u64_le(inner.len); chunk.push_bytes(inner)
+        let packed: Vec<u8> = whole[0..head].to_vec()
+        packed.push(6); packed.push_u64_le(chunk.len())
+        let from: u64 = packed.len()
+        packed.push_bytes(chunk); packed.push_bytes(more)
+        let to: u64 = packed.len()
+        packed.push_bytes([15, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        p.push(mcap_part(packed, mut r)?)
+        assert r is .Some(t) && t.messages == 100 && t.bad == 0 && t.ended
+        for _ in 0..200 {
+            let c: Vec<u8> = packed.clone()
+            let k: u64 = from + 40 + next_rand(mut seed) % (chunk.len() - 40)
+            c[k] = c[k] ^ 4
+            let q: Part = mcap_part(c, mut r)?
+            defer Part.close(move q)
+            assert r is .Some(t) && t.messages == 0 && t.bad == 1 && t.ended && q.o.blocks.len() == 2
+            // Not in a chunk, only the whole file's check value can tell.
+            let e: Vec<u8> = whole.clone()
+            let j: u64 = head + next_rand(mut seed) % (at - head)
+            e[j] = e[j] ^ 4
+            let z: Part = mcap_part(e, mut r)?
+            defer Part.close(move z)
+            assert r is .Some(t) && (t.doubtful || !t.ended)
+            let cut: Part = mcap_part(whole[0..j], mut r)?
+            defer Part.close(move cut)
+            assert r is .Some(t) && !t.ended && t.messages <= 100 && t.bad == 0
+        }
+    }
+}
+
+/// An MCAP with `n` messages on each of three channels, in chunks of random sizes, some of them plain.
+fn chunky(n: u64, mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let w: Writer = Writer.new(3, 4)
+    let d: Definition = Definition { name: "test/All", encoding: "ros1msg", data: ros_text(false) }
+    let _ = w.define(d)?
+    let all: Vec<Messages> = [Messages.new("/a", 0, "ros1", .Some(d), []), Messages.new("/b", 0, "raw", .None, []), Messages.new("/c", 0, "raw", .None, [])]
+    let picture: Vec<u8> = Vec.filled(30_000, 7u8)
+    for i in 0..n {
+        all[0].push(i.to_i64(), 1, i.to_u32(), good_ros(false, mut seed))
+        all[1].push(i.to_i64(), 2, 0, [i.to_u8(), 0])
+        picture[i % 30_000] = next_rand(mut seed).to_u8()
+        all[2].push(i.to_i64(), 3, 9, picture)
+    }
+    for m in mut all { m.flush(mut w)? }
+    w.close()?
+    let p: Vec<Part> = []
+    defer close_all(move p)
+    p.push(Part.new(w.take())?)
+    let flat: Vec<u8> = exported(p)?
+    // The same records, now in chunks.
+    let head: u64 = slab.mcap.opening().len()
+    let end: u64 = flat.len() - 13 - 29 - 8
+    let out: Vec<u8> = flat[0..head].to_vec()
+    let at: u64 = head
+    while at < end {
+        let from: u64 = at
+        let size: u64 = next_rand(mut seed) % 60_000
+        while at < end && at - from <= size { at += 9 + std.bytes.load_u64_le(flat, at + 1) }
+        let inner: [u8] = flat[from..at]
+        if next_rand(mut seed) % 5 == 0 { out.push_bytes(inner); continue }
+        let packed: bool = next_rand(mut seed) % 3 > 0
+        let body: Vec<u8> = if packed { std.compress.zstd.compress(inner) } else { inner.to_vec() }
+        let c: Vec<u8> = Vec.zeroed_u8(16)
+        c.push_u64_le(inner.len); c.push_u32_le(std.hash.crc32(inner))
+        c.push_u32_le(if packed { 4 } else { 0 }); if packed { c.push_str("zstd") }
+        c.push_u64_le(body.len()); c.push_bytes(body)
+        out.push(6); out.push_u64_le(c.len()); out.push_bytes(c)
+    }
+    out.push_bytes([15, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out
+}
+
+fn imported(f: [u8], round: u64) -> Vec<u8> needs { std.tasks.Tasks, Mem } fails { Damaged, Refused } {
+    let w: Writer = Writer.new(5, 8)
+    let r: slab.mcap.Imported = slab.mcap.import_by(f, "x", round, mut w)?
+    assert r.ended && r.bad == 0 && r.cut == 0
+    w.close()?
+    w.take()
+}
+
+test "importing in rounds of any size, on any number of threads, gives the same messages" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 11
+        let f: Vec<u8> = provide { std.tasks.PoolTasks } { chunky(80, mut seed)? }
+        let whole: Vec<u8> = provide { std.tasks.PoolTasks } { imported(f, 1 << 30)? }
+        // One thread or many, it's the same file.
+        assert provide { std.tasks.Tasks.Deterministic } { imported(f, 1 << 30)? } == whole
+        let first: Vec<u8> = []
+        for round in [1u64 << 30, 1, 5_000, 70_000, 1_000_000] {
+            let g: Vec<u8> = provide { std.tasks.PoolTasks } { imported(f, round)? }
+            assert provide { std.tasks.PoolTasks } { check(g)?.perfect() }
+            let p: Vec<Part> = []
+            defer close_all(move p)
+            p.push(Part.new(move g)?)
+            let back: Vec<u8> = provide { std.tasks.PoolTasks } { exported(p)? }
+            if first.len() == 0 { first = move back; continue }
+            assert back == first
+        }
+    }
+}
+
+test "chunks packed together are the same ones, in the same order, and a bad one is refused" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let seed: u64 = 5
+        let (w, q): (Writer, Queue) = (Writer.new(3, 8), Queue.new())
+        let want: Vec<(u32, u64, u64)> = []
+        for c in 0..4 { let s: Schema = Schema.new("/$c"); s.field("v", "", .U64); let _ = w.describe(s)? }
+        for i in 0..300 {
+            let c: u32 = (next_rand(mut seed) % 4).to_u32()
+            let v: Column = Column.new(.U64)
+            for _ in 0..next_rand(mut seed) % 50 + 1 { v.push_bits(next_rand(mut seed) >> (c * 9)) }
+            want.push((c, v.len(), v.bits(0)))
+            q.add(mut w, c, [move v])?
+            if i % 90 == 89 { q.finish(mut w)? }
+        }
+        q.finish(mut w)?
+        w.close()?
+        let f: Vec<u8> = w.take()
+        assert check(f)?.perfect()
+        let o: Opened = open(f)?
+        assert o.blocks.len() == want.len()
+        for i in 0..want.len() {
+            let v: Column = read_column(f, o.columns(f, o.blocks[i])?[0])?
+            assert (o.blocks[i].channel, v.len(), v.bits(0)) == want[i]
+        }
+        // Text that isn't text.
+        let (x, z): (Writer, Queue) = (Writer.new(3, 8), Queue.new())
+        let s: Schema = Schema.new("/t")
+        s.field("v", "", .Text)
+        let _ = x.describe(s)?
+        for i in 0..9 { let t: Column = Column.new(.Text); t.push_blob(if i == 5 { [255u8, 1] } else { [65u8, 66] }); z.add(mut x, 0, [move t])? }
+        let refused: bool = try { z.finish(mut x)?; false } catch { Refused { .. } => true }
+        assert refused
+    }
+}
+
+test "a file is read whole, and sealing one straight to disk gives the same bytes and leaves nothing behind" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 9
+        for size in [0u64, 1, 4_194_303, 4_194_304, 9_000_001] {
+            let b: Vec<u8> = Vec.zeroed_u8(size)
+            for i in 0..size / 8 { std.bytes.store_u64_le(mut b.items, i * 8, next_rand(mut seed)) }
+            let at: str = d.join("f")?
+            std.os.save_atomic(at, b)?
+            assert whole_file(at)? == b
+        }
+        let f: Vec<u8> = imported(chunky(12, mut seed)?, 1 << 30)?
+        let to: str = d.join("g")?
+        let want: Vec<u8> = seal_front(f)?
+        for safe in [true, false] {
+            let n: u64 = save_sealed(to, f, safe)?
+            assert n == want.len() && whole_file(to)? == want
+        }
+        let gone: str = d.join("no/such/folder")?
+        let failed: bool = try { let _ = save_sealed(gone, f, true)?; false } catch { std.os.Errno { .. } => true, _ => false }
+        assert failed
+        // It can't replace a folder, and cleans up after trying.
+        let folder: str = d.join("h")?
+        std.sys.Fs.make_dir_all(folder)?
+        let stuck: bool = try { let _ = save_sealed(folder, f, false)?; false } catch { std.os.Errno { .. } => true, _ => false }
+        assert stuck
+        assert std.sys.Fs.list(d.path())?.len() == 3
+    }
+}
+
+/// 400 chunks of one channel. What packs best changes on the way.
+fn shifting(mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { Refused } {
+    let (w, q): (Writer, Queue) = (Writer.new(3, 8), Queue.new())
+    let s: Schema = Schema.new("/s")
+    s.field("v", "", .F64)
+    let c: u32 = w.describe(s)?
+    for i in 0u64..400 {
+        let v: Column = Column.new(.F64)
+        for k in 0u64..200 {
+            let r: u64 = next_rand(mut seed)
+            v.push_bits(match i / 50 % 4 { 0 => r, 1 => (r % 1000).to_f64().to_bits(), 2 => ((r % 100_000).to_f64() / 100.0).to_bits(), _ => (k / 50).to_f64().to_bits() })
+        }
+        q.add(mut w, c, [move v])?
+    }
+    q.finish(mut w)?
+    w.close()?
+    w.take()
+}
+
+test "a file comes out the same however many threads packed it, also when the data changes on the way" {
+    let (a, b, c): (u64, u64, u64) = (3, 3, 3)
+    let want: Vec<u8> = provide { std.tasks.Tasks.Deterministic } { shifting(mut a)? }
+    assert provide { std.tasks.PoolTasks } { check(want)?.perfect() }
+    assert provide { std.tasks.PoolTasks } { shifting(mut b)? } == want
+    assert provide { std.tasks.PoolTasks } { shifting(mut c)? } == want
+}
+
+fn story(t: slab.mcap.Imported) -> str { "${t.messages} ${t.bytes} ${t.fixes} ${t.fix_bytes} ${t.kept} ${t.bad} ${t.cut} ${t.ended} ${t.doubtful} ${t.lines}" }
+
+/// The messages in a recording, as an MCAP.
+fn told_by(move f: Vec<u8>) -> Vec<u8> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    assert check(f)?.perfect()
+    let p: Vec<Part> = []
+    defer close_all(move p)
+    p.push(Part.new(move f)?)
+    exported(p)?
+}
+
+/// Imports `f` in memory, and from disk in rounds of these sizes, and has them agree. Says how it went.
+fn both_ways(d: std.r#test.TempDir, f: Vec<u8>, rounds: [u64]) -> str needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Random, Mem } fails { std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
+    let (from, to): (str, str) = (d.join("in")?, d.join("out")?)
+    std.os.save_atomic(from, f)?
+    let w: Writer = Writer.new(5, 8)
+    let want: str = try { story(slab.mcap.import_by(f, "x", 1 << 30, mut w)?) } catch { Damaged { .. } => "no", Refused { why } => { fail Refused { why } } }
+    if want == "no" {
+        for n in rounds {
+            let no: bool = try { let _ = slab.mcap.import_file_by(from, to, 5, n, 0)?; false } catch { Damaged { .. } => true, _ => false }
+            assert no
+        }
+        return want
+    }
+    w.close()?
+    let messages: Vec<u8> = told_by(w.take())?
+    for n in rounds {
+        let (t, size) = slab.mcap.import_file_by(from, to, 5, n, 0)?
+        assert story(t) == want
+        let g: Vec<u8> = whole_file(to)?
+        assert g.len() == size
+        assert told_by(unseal(g)?)? == messages
+    }
+    want
+}
+
+test "a file imported from disk in rounds has the same messages, and tells the same story, as one in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 21
+        let f: Vec<u8> = chunky(80, mut seed)?
+        assert both_ways(d, f, [1, 5_000, 70_000, 1_000_000, 1 << 30])?.starts_with("240 ")
+        // Small enough to do in memory, it's the same to look at.
+        let (t, _) = slab.mcap.import_file_by(d.join("in")?, d.join("out")?, 5, 5_000, 1 << 30)?
+        assert t.messages == 240 && t.ended
+        // Nothing in it, or next to nothing, or something else.
+        for n in [0u64, 1, 7] { assert both_ways(d, f[0..n].to_vec(), [1, 5_000])? == "no" }
+        for n in [8u64, 9, 16, 17, 31, 32] { assert both_ways(d, f[0..n].to_vec(), [1, 5_000])?.starts_with("0 ") }
+        assert both_ways(d, Vec.filled(5_000, 65u8), [1, 5_000])? == "no"
+        // Nothing else is left behind.
+        assert std.sys.Fs.list(d.path())?.len() == 2
+    }
+}
+
+test "a cut or damaged file imported from disk in rounds loses the same as one in memory" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 22
+        let f: Vec<u8> = chunky(24, mut seed)?
+        let end: u64 = f.len() - 13
+        // With a check value for the whole of it.
+        std.bytes.store_u32_le(mut f.items, end + 9, std.hash.crc32(f[0..end]))
+        assert both_ways(d, f, [1, 5_000, 70_000])?.contains(" true false ")
+        // Where each record starts.
+        let starts: Vec<u64> = []
+        let at: u64 = 8
+        while at < f.len() { starts.push(at); at += 9 + std.bytes.load_u64_le(f, at + 1) }
+        let lost: u64 = 0
+        for i in 0u64..60 {
+            let n: u64 = [1u64, 3_000, 70_000][i % 3]
+            let _ = both_ways(d, f[0..next_rand(mut seed) % f.len()].to_vec(), [n])?
+            let c: Vec<u8> = f.clone()
+            let k: u64 = 8 + next_rand(mut seed) % (f.len() - 8)
+            c[k] = c[k] ^ (1u8 << (next_rand(mut seed) % 8).to_u8())
+            let how: str = both_ways(d, c, [n])?
+            if !how.contains(" true false ") || !how.starts_with("72 ") { lost += 1 }
+            // One that lies about how long it is.
+            let b: Vec<u8> = f.clone()
+            let s: u64 = starts[next_rand(mut seed) % starts.len()]
+            let big: u64 = [std.u64.MAX, std.u64.MAX - 8, 1 << 62, 1 << 32, f.len(), 0][i % 6]
+            std.bytes.store_u64_le(mut b.items, s + 1, big)
+            let _ = both_ways(d, b, [n])?
+        }
+        // The check value covers every byte before it.
+        assert lost >= 58
+        assert std.sys.Fs.list(d.path())?.len() == 2
+    }
+}
+
+/// A recording in parts, the way an import writes one.
+fn in_parts(mut seed: u64) -> Vec<Vec<u8>> fails { Refused } {
+    let w: Writer = Writer.new(77, 4)
+    let s: Schema = Schema.new("/p")
+    s.field("v", "", .F64)
+    s.field("name", "", .Text)
+    let c: u32 = w.describe(s)?
+    let out: Vec<Vec<u8>> = []
+    for i in 0u64..12 {
+        let (v, t): (Column, Column) = (Column.new(.F64), Column.new(.Text))
+        for k in 0u64..40 { v.push_bits((next_rand(mut seed) % 1000).to_f64().to_bits()); t.push_blob(std.bytes.of_str("n${k % (i + 1)}")) }
+        let _ = w.add(c, [move v, move t])?
+        if i % 4 == 3 { out.push(w.swap([])) }
+    }
+    w.close()?
+    out.push(w.take())
+    out
+}
+
+fn drafted(to: str, parts: Vec<Vec<u8>>) -> u64 needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let d: Draft = Draft.new(to)?
+    defer Draft.close(move d)
+    for p in parts { d.put(p, 77)?; d.size += p.len() }
+    d.save(to, true)?
+}
+
+test "a recording put together on disk is the same as in memory, and one wrong bit in it is always noticed" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("f")?
+        let seed: u64 = 31
+        let parts: Vec<Vec<u8>> = in_parts(mut seed)?
+        assert parts.len() == 4
+        let whole: Vec<u8> = []
+        for p in parts { whole.push_bytes(p) }
+        let want: Vec<u8> = seal_front(whole)?
+        assert drafted(to, parts)? == want.len() && whole_file(to)? == want
+        std.os.unlink(to)?
+        let harmless: u64 = 0
+        for i in 0u64..400 {
+            let bad: Vec<Vec<u8>> = parts.clone()
+            let k: u64 = i % 4
+            let at: u64 = next_rand(mut seed) % bad[k].len()
+            bad[k][at] = bad[k][at] ^ (1u8 << (next_rand(mut seed) % 8).to_u8())
+            let noticed: bool = try { let _ = drafted(to, bad)?; false } catch { Damaged { .. } => true, Unsupported { .. } => true, _ => false }
+            // Or it was in something only a live recording needs, which isn't copied.
+            if !noticed { harmless += 1; assert whole_file(to)? == want; std.os.unlink(to)? }
+        }
+        assert harmless < 40
+        // Nor is one left out, or put in twice.
+        let picks: Vec<Vec<u64>> = [[0, 2, 3], [0, 1, 1, 2, 3], [0, 1, 2], [0, 2, 1, 3], [1, 2, 3]]
+        for l in picks {
+            let bad: Vec<Vec<u8>> = l.map { i => parts[i].clone() }
+            let noticed: bool = try { let _ = drafted(to, bad)?; false } catch { Damaged { .. } => true, Unsupported { .. } => true, _ => false }
+            assert noticed
+        }
+        assert std.sys.Fs.list(d.path())?.len() == 0
+    }
+}
+
+test "a recording put together on disk isn't saved when its index is wrong about a block" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let to: str = d.join("f")?
+        let seed: u64 = 51
+        let noticed: u64 = 0
+        for i in 0u64..300 {
+            let w: Writer = Writer.new(77, 8)
+            let s: Schema = Schema.new("/p")
+            s.field("v", "", .F64); s.field("n", "", .I16)
+            let c: u32 = w.describe(s)?
+            for k in 0u64..3 { let _ = w.add(c, [col(.F64, [k.to_f64().to_bits(), 9.5f64.to_bits()]), col(.I16, [k, 65_000])])? }
+            // What the index is going to say, with one bit wrong. Its own check value will be right.
+            let right: bool = i % 10 == 0
+            let at: u64 = next_rand(mut seed) % w.pending.len()
+            if !right { w.pending[at] = w.pending[at] ^ (1u8 << (next_rand(mut seed) % 8).to_u8()) }
+            w.close()?
+            let whole: Vec<u8> = w.take()
+            let perfect: bool = try { check(whole)?.perfect() } catch { _ => false }
+            let saved: bool = try { let _ = drafted(to, [whole.clone()])?; true } catch { Damaged { .. } => false, Unsupported { .. } => false, Refused { .. } => false, std.os.Errno { .. } => false }
+            // A full check of a file in memory has to be just as strict.
+            assert perfect == saved
+            if !saved { noticed += 1; assert !right; continue }
+            // A recording that doesn't exist counts as the first one, so getting that wrong changes nothing.
+            let f: Vec<u8> = unseal(whole_file(to)?)?
+            assert check(f)?.perfect()
+            let o: Opened = open(f)?
+            assert o.blocks.len() == 3 && o.schemas.len() == 1 && o.schemas[0] == s && o.recordings.len() == 1
+        }
+        assert noticed >= 265
+    }
+}
+
+/// Whether two values are the same, leaving out what's stored where there's a null.
+fn same_value(a: Column, i: u64, b: Column, j: u64) -> bool {
+    if a.is_null(i) || b.is_null(j) { return a.is_null(i) && b.is_null(j) }
+    match a.kind {
+        .Text | .Bytes => a.blob(i) == b.blob(j),
+        .List | .Fixed => {
+            let n: u64 = a.size.to_u64()
+            let (x, y) = if a.kind is .List { (a.range_at(i), b.range_at(j)) } else { ((i * n, i * n + n), (j * n, j * n + n)) }
+            if x.1 - x.0 != y.1 - y.0 { return false }
+            for k in 0..x.1 - x.0 { if !same_value(a.kids[0], x.0 + k, b.kids[0], y.0 + k) { return false } }
+            true
+        },
+        .Struct => { for k in 0..a.kids.len() { if !same_value(a.kids[k], i, b.kids[k], j) { return false } }; true },
+        .Union => a.data[i] == b.data[j] && same_value(a.kids[a.data[i].to_u64()], u32_at(a.ends, i).to_u64(), b.kids[a.data[i].to_u64()], u32_at(b.ends, j).to_u64()),
+        _ => a.bits(i) == b.bits(j),
+    }
+}
+fn same_values(a: Vec<Column>, b: Vec<Column>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() { if a[k].len() != b[k].len() { return false }; for i in 0..a[k].len() { if !same_value(a[k], i, b[k], i) { return false } } }
+    true
+}
+
+fn as_json(k: Keys, cols: Vec<Column>, i: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    k.put(cols, i, mut b)
+    std.text.from_utf8_slice(b.view_of()) catch { std.Malformed { .. } => "not text" }
+}
+
+test "rows of any shape come back from JSON exactly, and nothing sticks when they're damaged" {
+    let seed: u64 = 77
+    let refused: u64 = 0
+    for round in 0u64..300 {
+        let fields: Vec<Field> = []
+        for _ in 0..1 + next_rand(mut seed) % 4 { fields.push(any_field(3, mut seed)) }
+        let n: u64 = 1 + next_rand(mut seed) % 12
+        let (was, now): (Vec<Column>, Vec<Column>) = ([], [])
+        for f in fields { was.push(any_column(f, n, mut seed)); now.push(Column.blank(f)) }
+        let k: Keys = Keys.of(fields)
+        let spare: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0..n {
+            let s: str = as_json(k, was, i)
+            // Damaged ones in between. Some are still fine, or say something else.
+            for _ in 0..3 {
+                let b: Vec<u8> = std.bytes.of_str(s)
+                b[next_rand(mut seed) % b.len()] ^= (1u8 << (next_rand(mut seed) % 8).to_u8())
+                let held: Vec<Column> = now.clone()
+                if !k.take(b, 0, mut now, mut spare) { refused += 1; assert same_values(now, held) } else { now = move held }
+            }
+            assert !k.take(std.bytes.of_str(s[0..s.len() - 1]), 0, mut now, mut spare) && !k.take(std.bytes.of_str("$s 1"), 0, mut now, mut spare)
+            assert k.take(std.bytes.of_str(s), 0, mut now, mut spare)
+        }
+        assert same_values(was, now)
+        for i in 0..now.len() { now[i].vet(fields[i], n)? }
+    }
+    assert refused > 1000
+}
+
+test "JSON is what anyone would expect, down to the odd numbers" {
+    let s: Schema = Schema.new("/v")
+    for k in [Kind.F64, .F32, .F16, .I64, .I8, .U64, .Bool, .Text, .Bytes] { s.field("v", "m", k) }
+    let l: Field = Field.new("l", "", .List)
+    l.kids.push(Field.new("item", "", .I16))
+    s.fields.push(move l)
+    let t: Field = Field.new("t", "", .Struct)
+    t.kids.push(Field.new("a b", "", .Bool)); t.kids.push(Field.new("a b", "", .Bytes))
+    let u: Field = Field.new("u", "", .Union)
+    u.kids.push(Field.new("x", "", .U8)); u.kids.push(move t)
+    s.fields.push(move u)
+    let k: Keys = Keys.of(s.fields)
+    let c: Vec<Column> = [
+        col(.F64, [0.1f64.to_bits(), 0x7FF8_0000_0000_0000, 0xFFF8_0000_0000_0000]), col(.F32, [0.1f32.to_bits().to_u64(), 0x7F80_0000, 0xFF80_0000]), col(.F16, [0x3C00, 0x7E00, 0x7E01]),
+        col(.I64, [std.i64.MIN.to_u64(), 0, 1]), col(.I8, [0xFF, 1, 2]), col(.U64, [std.u64.MAX, 0, 1]), col(.Bool, [1, 0, 1]), Column.new(.Text), Column.new(.Bytes), Column.blank(s.fields[9]), Column.blank(s.fields[10])]
+    for x in ["a\"\n", "é", ""] { c[7].push_text(x) }
+    c[8].push_blob([1u8, 2, 255]); c[8].push_blob([0u8]); c[8].push_blob([])
+    c[9].kids[0] = col(.I16, [0xFFFF, 0])
+    c[9].kids[0].valid = [1, 0]
+    for x in [2u32, 2, 2] { c[9].ends.push_u32_le(x) }
+    c[10].data = [0, 1, 1]
+    for x in [0u32, 0, 1] { c[10].ends.push_u32_le(x) }
+    c[10].kids[0] = col(.U8, [9])
+    c[10].kids[1].kids[0] = col(.Bool, [1, 0])
+    c[10].kids[1].kids[0].valid = [1, 0]
+    c[10].kids[1].kids[1].push_blob([7u8]); c[10].kids[1].kids[1].push_blob([])
+    c[10].kids[1].valid = [0, 1]
+    assert as_json(k, c, 0) == "{\"v\":0.1,\"v (2)\":0.1,\"v (3)\":1.0,\"v (4)\":-9223372036854775808,\"v (5)\":-1,\"v (6)\":18446744073709551615,\"v (7)\":true,\"v (8)\":\"a\\\"\\n\",\"v (9)\":\"AQL/\",\"l\":[-1,null],\"u\":{\"x\":9}}"
+    assert as_json(k, c, 1) == "{\"v\":\"NaN\",\"v (2)\":\"Infinity\",\"v (3)\":\"NaN\",\"v (4)\":0,\"v (5)\":1,\"v (6)\":0,\"v (7)\":false,\"v (8)\":\"é\",\"v (9)\":\"AA==\",\"l\":[],\"u\":{\"t\":null}}"
+    assert as_json(k, c, 2) == "{\"v\":\"NaN:fff8000000000000\",\"v (2)\":\"-Infinity\",\"v (3)\":\"NaN:7e01\",\"v (4)\":1,\"v (5)\":2,\"v (6)\":1,\"v (7)\":true,\"v (8)\":\"\",\"v (9)\":\"\",\"l\":[],\"u\":{\"t\":{\"a b (2)\":\"\"}}}"
+    // The names tell what goes where, so their order doesn't matter, but there has to be a place for all of it.
+    let two: Vec<Field> = [Field.new("a", "", .I8), Field.new("b", "", .U16), Field.new("c", "", .F16), Field.new("d", "", .Bytes)]
+    let q: Keys = Keys.of(two)
+    let spare: std.bytes.Bytes = std.bytes.Bytes.new()
+    let now: Vec<Column> = []
+    for f in two { now.push(Column.blank(f)) }
+    for good in ["{\"b\":65535,\"a\":-128}", " { \"a\" : 127 , \"c\" : -0.0 } ", "{\"d\":null,\"a\":1,\"c\":2.5}", "{\"a\":0}"] { assert q.take(std.bytes.of_str(good), 1, mut now, mut spare) }
+    assert now[0].data == [128, 127, 1, 0] && now[1].bits(0) == 65535 && now[1].is_null(1) && now[2].bits(1) == 0x8000 && now[2].bits(2) == 0x4100 && now[3].is_null(2)
+    for bad in ["{}", "[]", "", "null", "{\"b\":1}", "{\"a\":128}", "{\"a\":-129}", "{\"a\":1.0}", "{\"a\":\"1\"}", "{\"a\":null}", "{\"a\":1,\"a\":1}", "{\"a\":1,\"b\":65536}", "{\"a\":1,\"b\":-1}", "{\"a\":1,\"e\":1}", "{\"a\":1,\"c\":0.1}", "{\"a\":1,\"c\":65520}", "{\"a\":1,\"c\":true}", "{\"a\":1,\"c\":\"nan\"}", "{\"a\":1,\"c\":\"NaN:7c00\"}", "{\"a\":1,\"c\":\"NaN:7e001\"}", "{\"a\":1,\"d\":\"AA\"}", "{\"a\":1,\"d\":1}", "{\"a\":1} {}"] { assert !q.take(std.bytes.of_str(bad), 1, mut now, mut spare) }
+    for x in now { assert x.len() == 4 }
+    // One type each, and bytes are said to be base64.
+    let o: Schema = Schema.new("")
+    o.field("n", "m/s", .F32); o.field("d", "", .Bytes); o.field("n", "", .U8)
+    let many: Field = Field.new("l", "", .Fixed)
+    many.size = 2; many.kids.push(Field.new("", "", .Bytes))
+    o.fields.push(move many)
+    assert Keys.of(o.fields).schema("T", "D", o.fields) == std.bytes.of_str("{\"title\":\"T\",\"description\":\"D\",\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"number\",\"description\":\"m/s\"},\"d\":{\"type\":\"string\",\"contentEncoding\":\"base64\"},\"n (2)\":{\"type\":\"integer\",\"minimum\":0},\"l\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"description\":\"base64\"},\"minItems\":2,\"maxItems\":2}}}")
+}
+
+/// Recordings with some of everything: messages, attachments, readings that never were messages, a layout
+/// and a channel only a newer version knows.
+fn of_all_kinds(mut seed: u64) -> Vec<Vec<u8>> needs { std.tasks.Tasks, Mem } fails { Damaged, Unsupported, Refused } {
+    let out: Vec<Vec<u8>> = []
+    let run: Recording = Recording { app: "app", name: "run", is_layout: false, notes: [("where", "lab"), ("slab:app", "odd")] }
+    let w: Writer = Writer.new(next_rand(mut seed), 4)
+    let _ = w.record(run, .None)?
+    let look: u32 = w.record(Recording { app: "app", name: "run", is_layout: true, notes: [] }, .None)?
+    let d: Definition = Definition { name: "test/All", encoding: "ros1msg", data: ros_text(false) }
+    let _ = w.define(d)?
+    let _ = w.define(Definition { name: "test/None", encoding: "ros1msg", data: [32u8] })?
+    let a: Messages = Messages.new("/a", 0, "ros1", .Some(d), [("k", "v")])
+    let b: Messages = Messages.new("/b", 0, "json", .None, [])
+    for i in 0..30 { a.push(i.to_i64() + 50, 1, i.to_u32(), good_ros(false, mut seed)); b.push(i.to_i64() + 40, 2, 0, std.bytes.of_str("{\"x\":$i}")) }
+    a.flush(mut w)?; b.flush(mut w)?
+    for path in ["/arm", "/arm", ATTACHED_TOO, "/still", "/view", "/new"] {
+        let s: Schema = Schema.new(path)
+        if path == "/view" { s.recording = look }
+        if path == "/new" { s.role = 77; s.more.push((9u8, [1u8, 2])); s.notes.push(("about", "it")) }
+        if path != "/still" { s.clock("frame"); s.fields[0].unit = COUNT; s.clock("t"); s.ids = path == "/arm"; if s.ids { s.field("hi", "", .U64); s.field("lo", "", .U64) } }
+        for _ in 0..1 + next_rand(mut seed) % 3 { s.fields.push(any_field(3, mut seed)) }
+        let c: u32 = w.describe(s)?
+        for _ in 0..next_rand(mut seed) % 3 {
+            let n: u64 = 1 + next_rand(mut seed) % 50
+            let cols: Vec<Column> = []
+            for k in 0..s.fields.len() { let x: Column = any_column(s.fields[k], n, mut seed); if k < s.first_value() { x = Column.of_linear(s.fields[k].kind, n, 60, 3); x.materialize() }; cols.push(move x) }
+            let _ = w.add(c, cols)?
+        }
+    }
+    w.close()?
+    // An attachment and metadata, the way they come in.
+    let flat: Vec<u8> = Vec.filled(0, 0u8)
+    flat.push_bytes(slab.mcap.opening())
+    flat.push_bytes(slab.mcap.attachments([col(.I64, [5, 6]), col(.I64, [7, 8]), words(["n", ""]), words(["text", "é"]), words(["data", ""])]))
+    let list: Column = Column.blank(slab.mcap.metadata_schema().fields[1])
+    list.kids[0] = words(["k", "k2"]); list.ends.push_u32_le(2)
+    flat.push_bytes(slab.mcap.metadata([words(["m"]), list.clone(), list]))
+    out.push(w.take())
+    let extra: Writer = Writer.new(next_rand(mut seed), 4)
+    let _ = extra.record(run, .None)?
+    let r: slab.mcap.Reading = slab.mcap.Reading.new("x", mut extra)?
+    r.recording = 0
+    let x: slab.mcap.Round = slab.mcap.scan(flat[8..flat.len()], true, 1 << 20, 0)
+    r.round(flat[8..flat.len()], x, mut extra)?
+    assert r.bad == 0
+    extra.close()?
+    out.push(extra.take())
+    out
+}
+const ATTACHED_TOO: str = "mcap:attachments"
+
+fn words(xs: [str]) -> Column { let c: Column = Column.new(if xs.len == 2 && xs[0] == "data" { .Bytes } else { .Text }); for x in xs { c.push_blob(std.bytes.of_str(x)) }; c }
+
+/// Every row of a channel.
+fn all_rows(p: Part, c: u64) -> Vec<Column> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<Column> = []
+    for f in p.o.schemas[c].fields { out.push(Column.blank(f)) }
+    for b in p.by_channel[c] { let x: Vec<Column> = p.everything(p.o.blocks[b])?; for k in 0..x.len() { out[k].append(x[k], 0, x[k].len()) } }
+    out
+}
+
+test "everything that never was a message comes back from an MCAP as it was" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 404
+        for round in 0u64..12 {
+            let was: Vec<Part> = []
+            defer close_all(move was)
+            for x in move of_all_kinds(mut seed)? { was.push(Part.new(move x)?) }
+            let to: str = d.join("m")?
+            let r: slab.mcap.Saved = slab.mcap.save(was, to)?
+            assert r.messages == 60 && r.unused == 1 && r.mixed == 1 && r.told == 6
+            let f: Vec<u8> = whole_file(to)?
+            let w: Writer = Writer.new(next_rand(mut seed), 8)
+            let t: slab.mcap.Imported = slab.mcap.import(f, "x", mut w)?
+            assert t.messages == 60 && t.rows == r.rows && t.bad == 0 && t.ended && !t.doubtful
+            w.close()?
+            let now: Vec<Part> = []
+            defer close_all(move now)
+            now.push(Part.new(w.take())?)
+            assert check(now[0].data)?.perfect() && exported(now)? == f
+            // Everything of a recording is in one, and anyone can see what each thing is.
+            for a in 0..now[0].o.recordings.len() { for b in 0..a { assert now[0].o.recordings[a] != now[0].o.recordings[b] } }
+            for x in ["/a", "/arm", "/still", "/layout/view", "/new"] {
+                let topic: Vec<u8> = []
+                slab.mcap.put_text(mut topic, x)
+                assert std.bytes.rfind(f, topic).is_some()
+            }
+            // Channel by channel.
+            let next: u64 = 0
+            let find: view Opened = now[0].o
+            for p in was {
+                for s in p.o.schemas {
+                    if s.role == DEFINITIONS || s.message.is_some() || slab.mcap.is_extra(s) { continue }
+                    while find.schemas[next].role == DEFINITIONS || find.schemas[next].message.is_some() || slab.mcap.is_extra(find.schemas[next]) { next += 1 }
+                    let got: Schema = find.schemas[next].clone()
+                    assert find.recordings[got.recording.to_u64()] == p.o.recordings[s.recording.to_u64()]
+                    got.channel = s.channel; got.recording = s.recording
+                    assert got == s && same_values(all_rows(p, s.channel.to_u64())?, all_rows(now[0], next)?)
+                    next += 1
+                }
+            }
+            // From disk it's the same, however much is read at a time.
+            assert both_ways(d, f, [1, 3_000, 40_000])?.starts_with("60 ")
+        }
+    }
+}
+
+fn encoded(b: [u8]) -> str { std.enc.base64_str(b, .Standard) }
+
+/// An MCAP with one channel, whose definition is called `name`, and these messages.
+fn one_channel(name: str, encoding: str, notes: Vec<(str, str)>, messages: [str]) -> Vec<u8> {
+    let f: Vec<u8> = slab.mcap.opening()
+    slab.mcap.definition_record(1, name, "jsonschema", std.bytes.of_str("{}"), mut f)
+    slab.mcap.channel_record(0, 1, "/x", encoding, notes, mut f)
+    for m in messages {
+        let from: u64 = slab.mcap.start(mut f, 0, 1, 2, 3)
+        f.push_str(m)
+        slab.mcap.sized(mut f, from)
+    }
+    f.push_bytes(slab.mcap.ending(std.hash.crc32(f)))
+    f
+}
+
+test "JSON that isn't ours stays a message, and rows that don't fit are counted as damaged" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let s: Schema = Schema.new("/was")
+        s.clock("t")
+        s.field("v", "", .I8)
+        let right: str = encoded(s.packed())
+        let who: str = encoded(Recording { app: "a", name: "b", is_layout: false, notes: [] }.packed(0))
+        let rows: Vec<str> = ["{\"t\":5,\"v\":-1}", "{\"t\":6}", "{\"v\":1}", "{\"t\":7,\"v\":300}", "nonsense", "{\"t\":7,\"w\":1}", "{\"t\":8,\"v\":2}"]
+        let r: Option<slab.mcap.Imported> = .None
+        let p: Part = mcap_part(one_channel("slab.Row", "json", [("slab:schema", right.clone()), ("slab:about", who)], rows), mut r)?
+        defer Part.close(move p)
+        assert r is .Some(t) && t.messages == 0 && t.rows == 3 && t.bad == 4 && t.ended
+        // Only the channel and its recording, and nothing of how it was packed.
+        assert p.o.schemas.len() == 1 && p.o.schemas[0] == s && p.o.recordings.len() == 1 && p.o.recordings[0].name == "b"
+        assert same_values(all_rows(p, 0)?, [col(.I64, [5, 6, 8]), { let c: Column = Column.new(.I8); c.push_bits(255); c.push_null(); c.push_bits(2); c }])
+        // Not one of them is any good, so there's nothing but the channel.
+        let none: Part = mcap_part(one_channel("slab.Row", "json", [("slab:schema", right.clone())], ["{}", "[]"]), mut r)?
+        defer Part.close(move none)
+        assert r is .Some(t) && t.rows == 0 && t.bad == 2 && none.o.schemas == [s.clone()] && none.o.blocks.len() == 0
+        // A few bytes can't stand for more nulls than fit in memory.
+        let wide: Schema = Schema.new("/wide")
+        for _ in 0..4 { let f: Field = Field.new("v", "", .Fixed); f.size = 60_000; f.kids.push(if wide.fields.len() == 0 { Field.new("", "", .U64) } else { wide.fields[wide.fields.len() - 1].clone() }); wide.fields.push(move f) }
+        for n in [1u64, 2] {
+            let bomb: Part = mcap_part(one_channel("slab.Row", "json", [("slab:schema", encoded(wide.packed()))], ["{}", "{}"][0..n]), mut r)?
+            defer Part.close(move bomb)
+            assert r is .Some(t) && t.rows == 0 && t.bad == n
+        }
+
+        // These say something else, or nothing that makes sense, so they're messages like any others.
+        let define: Schema = Schema.of_definitions()
+        let told: Schema = s.clone()
+        told.message = .Some(Message { definition: 0, encoding: "json", rules: 0 })
+        for note in ["", "?", "AAAA", right[0..right.len() - 4].clone(), encoded(define.packed()), encoded(told.packed())] {
+            let f: Vec<u8> = one_channel("slab.Row", "json", [("slab:schema", note.clone()), ("slab:about", "?")], rows)
+            let q: Part = mcap_part(f, mut r)?
+            defer Part.close(move q)
+            assert r is .Some(t) && t.messages == 7 && t.rows == 0 && t.bad == 0
+            let l: Vec<Part> = []
+            defer close_all(move l)
+            l.push(Part.new(q.data.clone())?)
+            assert exported(l)? == f
+        }
+        for (name, encoding) in [("slab.Row", "cbor"), ("other", "cbor")] {
+            let f: Vec<u8> = one_channel(name, encoding, [("slab:schema", right.clone())], rows)
+            assert told_by({ let w: Writer = Writer.new(5, 8); let _ = slab.mcap.import(f, "x", mut w)?; w.close()?; w.take() })? == f
+        }
+    }
+}
+
+test "an export only takes the place of what was there once it's whole" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 8
+        let f: Vec<u8> = of_all_kinds(mut seed)?[0].clone()
+        let (to, link, folder): (str, str, str) = (d.join("m")?, d.join("link")?, d.join("folder")?)
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink(to, link)?
+        let good: Vec<Part> = []
+        defer close_all(move good)
+        good.push(Part.new(f.clone())?)
+        let want: Vec<u8> = exported(good)?
+        // With the seal gone and every row intact the export must also
+        // identify the recovered recording. Compare every byte, including
+        // that warning, to a separate copy missing just its last byte.
+        let prefix = f.clone()
+        prefix.truncate(prefix.len() - 1)
+        let unsealed: Vec<Part> = [Part.new(move prefix)?]
+        defer close_all(move unsealed)
+        let recovered = exported(unsealed)?
+        assert recovered != want
+        // Nothing there, then something, by its own name or through a link. Who may use it stays the same.
+        for (at, mode) in [(to.clone(), 0o777u16), (to.clone(), 0o600u16), (link.clone(), 0o640u16)] {
+            if mode != 0o777 {
+                std.os.unlink(to)?
+                let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, mode.to_u32())?
+                std.os.close_quiet(move fd)
+            }
+            // Creation applies the caller's umask. Preserve the actual
+            // permissions of the old file, including through a symlink.
+            let before: u16 = if mode == 0o777 { 0 } else { std.sys.Fs.stat(to)?.mode & 0o777 }
+            let r: slab.mcap.Saved = slab.mcap.save(good, at)?
+            assert r.bytes == want.len() && whole_file(to)? == want
+            assert mode == 0o777 || std.sys.Fs.stat(to)?.mode & 0o777 == before
+        }
+        std.os.save_atomic(to, std.bytes.of_str("before"))?
+        assert std.sys.Fs.stat(link)?.kind == .Symlink
+        // It says so if that's a folder, or somewhere that doesn't exist, or if the file is damaged anywhere.
+        for at in [folder.clone(), d.join("no/such")?] {
+            let no: bool = try { let _ = slab.mcap.save(good, at)?; false } catch { std.sys.IoError { .. } => true, std.os.Errno { .. } => true, _ => false }
+            assert no
+        }
+        let noticed: u64 = 0
+        for i in 0u64..60 {
+            let g: Vec<u8> = f.clone()
+            let at: u64 = FILE_HEADER + next_rand(mut seed) % (f.len() - FILE_HEADER)
+            g[at] ^= (1u8 << (next_rand(mut seed) % 8).to_u8())
+            let bad: Vec<Part> = []
+            defer close_all(move bad)
+            let opens: bool = try { bad.push(Part.new(move g)?); true } catch { _ => false }
+            if !opens { continue }
+            let saved: bool = try { let _ = slab.mcap.save(bad, to)?; true } catch { _ => false }
+            if saved {
+                if bad[0].o.incomplete() { assert whole_file(to)? == recovered }
+                else { assert whole_file(to)? == want }
+                std.os.save_atomic(to, std.bytes.of_str("before"))?
+            } else {
+                noticed += 1
+                assert whole_file(to)? == std.bytes.of_str("before")
+            }
+        }
+        // The rest hit bytes that nothing reads, or only the index.
+        assert noticed > 30
+        // And nothing is left behind.
+        assert std.sys.Fs.list(d.path())?.len() == 3
+    }
+}
+
+/// A recording with one field, of this kind.
+fn just_one(kind: Kind) -> Vec<u8> fails { Refused } {
+    let s: Schema = on_t("/x")
+    s.field("v", "", kind)
+    file_of([(s, [col(.I64, [1, 5, 9]), col(kind, [1 << 62, 3 << 60, 7 << 59])])])?
+}
+
+test "a block whose columns are of another kind stops both exports" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        // The same file twice, but for the kind of one field. A block of the second is put in the first.
+        let (f, g): (Vec<u8>, Vec<u8>) = (just_one(.I64)?, just_one(.F64)?)
+        let (a, b): (Block, Block) = (open(f)?.blocks[0].clone(), open(g)?.blocks[0].clone())
+        assert a.at == b.at && a.end() == b.end() && f != g
+        for x in a.at..a.end() { f[x] = g[x] }
+        let parts: Vec<Part> = []
+        defer close_all(move parts)
+        parts.push(Part.new(f)?)
+        let one: bool = try { let _ = slab.mcap.save(parts, d.join("m")?)?; false } catch { Damaged { .. } => true, _ => false }
+        let two: bool = try { let _ = slab.parquet.save(parts, d.join("p")?)?; false } catch { Damaged { .. } => true, _ => false }
+        assert one && two
+    }
+}
+
+test "damage anywhere in a finished file stops both exports" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 9
+        let f: Vec<u8> = seal_front(of_all_kinds(mut seed)?[0])?
+        let (from, mcap, parquet): (str, str, str) = (d.join("f")?, d.join("m")?, d.join("p")?)
+        // Fine as it is. After that, one bit is wrong, or the end is missing.
+        for i in 0u64..400 {
+            let g: Vec<u8> = f.clone()
+            let at: u64 = i * f.len() / 400 + next_rand(mut seed) % (f.len() / 400)
+            if i > 390 { g.truncate(at) } else if i > 0 { g[at] ^= (1u8 << (next_rand(mut seed) % 8).to_u8()) }
+            std.sys.Fs.write(from, g)?
+            let parts: Vec<Part> = []
+            defer close_all(move parts)
+            let opens: bool = try { parts.push(Part.load(from)?); true } catch { _ => false }
+            if !opens { assert i > 0; continue }
+            let one: bool = try { let _ = slab.mcap.save(parts, mcap)?; true } catch { _ => false }
+            let two: bool = try { let _ = slab.parquet.save(parts, parquet)?; true } catch { _ => false }
+            assert one == (i == 0) && two == (i == 0)
+        }
+    }
+}

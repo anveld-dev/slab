@@ -1,0 +1,225 @@
+/// When a recording really ran, going by the moments that it has rows for.
+///
+/// The first and the last row don't say that. Two runs can have the same name and be days apart, someone can pause a
+/// recorder, and a computer that has just started may think that it's 1970. So this looks at every moment, and works out in
+/// which stretches there was a recorder that would have written something down.
+///
+/// - Rows of any signals that are at most a second apart are one stretch.
+/// - A longer silence is a pause, unless it's a usual one. For that there have to be three others at least half as long, it
+///   can't be longer than five minutes, and nothing right before or after it may have come ten times as often. A recording
+///   of events is silent most of the time. One that had something to say a hundred times a second isn't, unless it stopped.
+/// - Each clock has its own stretches. Two that disagree about the day never become one long run.
+/// - Moments before the year 2000 are from a clock that nobody had set yet, if there are later ones.
+///
+/// It's better to miss a stretch here than to make one up. A check that can't place an import is unsure, and says so.
+namespace slab
+
+/// Rows this close together have no pause between them.
+const NO_PAUSE: u64 = 1_000_000_000
+/// No silence that's longer than this is a usual one.
+const MOST_SILENCE: u64 = 300_000_000_000
+/// How many other silences, at least half as long, make one a usual one.
+const ALIKE: u64 = 3
+/// If something came this many times as often right before or after a silence, it had stopped.
+const OFTEN: u64 = 10
+/// One signal has to have done that for at least this long. Otherwise it was only a burst.
+const STEADY: u64 = 3_000_000_000
+/// This many rows of one signal do it in half a second. Some recorders only keep a short piece around each trigger, and those
+/// are all alike.
+const PLENTY: u64 = 50
+/// The start of the year 2000. A clock that says it's earlier wasn't set.
+const CLOCK_SET: i64 = 946_684_800_000_000_000
+
+/// The stretches in which something was recorded, in order and with both ends included, on a clock that counts from 1970.
+/// `seen` has where rows came without a pause. The silences between those are only taken for part of it, because they're usual
+/// here, and no such silence is longer than `pause`.
+struct Ran { clock: str, all: Vec<(i64, i64)>, seen: Vec<(i64, i64)> = [], pause: u64 = 0 }
+
+/// How many stretches start by then.
+fn started_by(all: Vec<(i64, i64)>, t: i64) -> u64 {
+    let (a, z): (u64, u64) = (0, all.len())
+    while a < z { let m: u64 = (a + z) / 2; if all[m].0 <= t { a = m + 1 } else { z = m } }
+    a
+}
+
+/// The last stretch that starts by then.
+fn Ran.latest(r: Ran, t: i64) -> Option<(i64, i64)> { let n: u64 = started_by(r.all, t); if n == 0 { .None } else { .Some(r.all[n - 1]) } }
+
+/// Whether something was recorded close enough to a moment to show that the recorder was on.
+fn Ran.saw(r: Ran, t: i64) -> bool {
+    let n: u64 = started_by(r.seen, t)
+    (n > 0 && (t <= r.seen[n - 1].1 || since(r.seen[n - 1].1, t) <= NO_PAUSE)) || (n < r.seen.len() && since(t, r.seen[n].0) <= NO_PAUSE)
+}
+
+/// Whether it ran from one moment to the other without a pause.
+fn Ran.has_all(r: Ran, from: i64, to: i64) -> bool { if r.latest(from) is .Some(x) { to <= x.1 } else { false } }
+/// Whether it didn't run at any moment from one to the other.
+fn Ran.has_none(r: Ran, from: i64, to: i64) -> bool { if r.latest(to) is .Some(x) { x.1 < from } else { true } }
+
+/// Its first moment and its last.
+fn Ran.ends(r: Ran) -> (i64, i64) { (r.all[0].0, r.all[r.all.len() - 1].1) }
+
+/// When both ran.
+fn Ran.shared(r: Ran, o: Ran) -> Ran { Ran { clock: "", all: in_both(r.all, o.all), seen: in_both(r.seen, o.seen), pause: std.num.max(r.pause, o.pause) } }
+
+fn in_both(x: Vec<(i64, i64)>, y: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let (all, i, k): (Vec<(i64, i64)>, u64, u64) = ([], 0, 0)
+    while i < x.len() && k < y.len() {
+        let (a, b): ((i64, i64), (i64, i64)) = (x[i], y[k])
+        let (from, to): (i64, i64) = (std.num.max(a.0, b.0), std.num.min(a.1, b.1))
+        if from <= to { all.push((from, to)) }
+        if a.1 < b.1 { i += 1 } else { k += 1 }
+    }
+    all
+}
+
+/// Nothing if it never ran.
+fn Ran.show(r: Ran) -> str {
+    if r.all.is_empty() { return "" }
+    let (from, to) = r.ends()
+    let n: u64 = r.all.len() - 1
+    "${show_time(from, UNIX)} to ${show_time(to, UNIX)}${if n == 0 { "" } else if n == 1 { ", with a pause" } else { ", with $n pauses" }}"
+}
+
+/// Rows without a pause between them. `every` is the time between two rows of the busiest signal that kept on for a while,
+/// or the largest number there is if none did.
+@derive(Copy)
+struct Burst { from: i64, to: i64, every: u64 }
+
+fn Burst.of(from: i64, to: i64, rows: u64) -> Burst {
+    let took: u64 = since(from, to)
+    let kept_on: bool = (rows >= OFTEN && took >= STEADY) || (rows >= PLENTY && took >= NO_PAUSE / 2)
+    Burst { from, to, every: if kept_on { took / (rows - 1) } else { std.u64.MAX } }
+}
+
+/// Puts bursts in order, and those without a pause between them together.
+fn put_together(move all: Vec<Burst>) -> Vec<Burst> {
+    all.sort_by { a, b => if a.from != b.from { a.from.cmp(b.from) } else { a.to.cmp(b.to) } }
+    let out: Vec<Burst> = []
+    for x in all {
+        let n: u64 = out.len()
+        if n > 0 { let y: Burst = out[n - 1]; if x.from <= y.to || since(y.to, x.from) <= NO_PAUSE { out[n - 1] = Burst { from: y.from, to: std.num.max(x.to, y.to), every: std.num.min(x.every, y.every) }; continue } }
+        out.push(x)
+    }
+    out
+}
+
+/// One clock of a channel. `every` is the time between two rows, as far as the index can tell.
+@derive(Copy)
+struct RanStrand { part: u64, channel: u64, at: u64, every: u64 }
+
+fn RanStrand.of(parts: Vec<Part>, part: u64, channel: u64, at: u64) -> RanStrand {
+    let (took, rows): (u64, u64) = (0, 0)
+    for b in parts[part].by_channel[channel] {
+        let k: Block = parts[part].o.blocks[b]
+        rows += k.rows.to_u64()
+        if parts[part].o.range(k, at) is .Some(r) { took = std.u64.saturating_add(took, since(r.1.to_i64(), r.2.to_i64())) }
+    }
+    RanStrand { part, channel, at, every: if rows == 0 { std.u64.MAX } else { took / rows } }
+}
+
+/// The moments of a block's rows on one of its clocks, in order. With `field`, only of those that have something in it.
+fn Part.moments_of(p: Part, k: Block, clock: u64, field: Option<u64>, mut kit: Kit) -> Vec<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let want: Vec<u64> = [clock]
+    if field is .Some(f) { want.push(f) }
+    let r: Rows = p.some(k, want, mut kit)?
+    let (out, sorted): (Vec<i64>, bool) = (Vec.with_capacity<i64>(r.n), true)
+    for i in 0..r.n {
+        if r.cols.any({ c => c.is_null(i) }) { continue }
+        let t: i64 = r.cols[0].bits(i).to_i64()
+        if !out.is_empty() { sorted = sorted && out[out.len() - 1] <= t }
+        out.push(t)
+    }
+    if !sorted { out.sort() }
+    out
+}
+
+/// The bursts of one signal. Blocks aren't read if the index says enough: they're short, or in a stretch that's `known`.
+fn RanStrand.bursts(s: RanStrand, p: Part, known: Vec<Burst>, mut kit: Kit) -> Vec<Burst> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let rows: Vec<(i64, i64, u64)> = []
+    let ran: Ran = Ran { clock: "", all: [(x.from, x.to) for x in known] }
+    for b in p.by_channel[s.channel] {
+        let k: Block = p.o.blocks[b]
+        if k.rows == 0 || p.o.all_null(k, s.at) { continue }
+        if p.o.range(k, s.at) is .Some(r) {
+            let (from, to): (i64, i64) = (r.1.to_i64(), r.2.to_i64())
+            if since(from, to) <= NO_PAUSE || ran.has_all(from, to) { rows.push((from, to, k.rows.to_u64())); continue }
+        }
+        for t in p.moments_of(k, s.at, .None, mut kit)? {
+            let n: u64 = rows.len()
+            if n > 0 { let y: (i64, i64, u64) = rows[n - 1]; if y.0 <= t && (t <= y.1 || since(y.1, t) <= NO_PAUSE) { rows[n - 1] = (y.0, std.num.max(y.1, t), y.2 + 1); continue } }
+            rows.push((t, t, 1))
+        }
+    }
+    rows.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let (out, now): (Vec<Burst>, Option<(i64, i64, u64)>) = ([], .None)
+    for x in rows {
+        let .Some(y) = now else { now = .Some(x); continue }
+        if x.0 <= y.1 || since(y.1, x.0) <= NO_PAUSE { now = .Some((y.0, std.num.max(x.1, y.1), x.2 + y.2)); continue }
+        out.push(Burst.of(y.0, y.1, y.2))
+        now = .Some(x)
+    }
+    if now is .Some(y) { out.push(Burst.of(y.0, y.1, y.2)) }
+    out
+}
+
+/// Whether something had kept on coming before silence `i`, or did so after it, at least ten times as often. That can be one
+/// signal, or that many bursts one after the other. `gaps[i]` is between bursts `i` and `i + 1`.
+fn had_stopped(all: Vec<Burst>, gaps: Vec<u64>, i: u64) -> bool {
+    let short: u64 = gaps[i] / OFTEN
+    if all[i].every <= short || all[i + 1].every <= short { return true }
+    let (a, z): (u64, u64) = (i, i + 1)
+    while a > 0 && i - a + 1 < OFTEN && gaps[a - 1] <= short { a -= 1 }
+    while z < gaps.len() && z - i < OFTEN && gaps[z] <= short { z += 1 }
+    i - a + 1 >= OFTEN || z - i >= OFTEN
+}
+
+/// The stretches that some bursts make, with the usual silences as part of them.
+fn stretches_of(all: Vec<Burst>) -> Vec<(i64, i64)> {
+    if all.is_empty() { return [] }
+    let gaps: Vec<u64> = [since(all[i - 1].to, all[i].from) for i in 1..all.len()]
+    let some: Vec<u64> = [g for g in gaps if g <= MOST_SILENCE]
+    some.sort()
+    let out: Vec<(i64, i64)> = [(all[0].from, all[0].to)]
+    for i in 0..gaps.len() {
+        let n: u64 = out.len() - 1
+        // It's one of those that are at least half as long itself.
+        let usual: bool = gaps[i] <= MOST_SILENCE && some.len() > ALIKE && some[some.len() - 1 - ALIKE] >= gaps[i] - gaps[i] / 2 && !had_stopped(all, gaps, i)
+        if usual { out[n] = (out[n].0, all[i + 1].to) } else { out.push((all[i + 1].from, all[i + 1].to)) }
+    }
+    if out[out.len() - 1].0 >= CLOCK_SET { out.retain { x => x.1 >= CLOCK_SET } }
+    out
+}
+
+/// When some channels ran, on each of their clocks that count from 1970. `at` has their parts and numbers.
+fn ran_in(parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) -> Vec<Ran> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let (names, all): (Vec<str>, Vec<Vec<RanStrand>>) = ([], [])
+    for (p, c) in at {
+        let s: view Schema = parts[p].o.schemas[c]
+        for k in s.unix_clocks() {
+            let i: u64 = names.find_index({ n => n == s.fields[k].name }) ?? names.len()
+            if i == names.len() { names.push(s.fields[k].name.clone()); all.push([]) }
+            all[i].push(RanStrand.of(parts, p, c, k))
+        }
+    }
+    let out: Vec<Ran> = []
+    for i in 0..names.len() {
+        // The busiest comes first. Most others only have rows where that has some, and don't have to be read then.
+        all[i].sort_by { a, b => a.every.cmp(b.every) }
+        let known: Vec<Burst> = []
+        for s in all[i] {
+            let more: Vec<Burst> = s.bursts(parts[s.part], known, mut kit)?
+            if more.is_empty() { continue }
+            known.append_move(move more)
+            known = put_together(move known)
+        }
+        if known.is_empty() { continue }
+        let r: Ran = Ran { clock: names[i].clone(), all: stretches_of(known), seen: [(x.from, x.to) for x in known] }
+        for k in 1..known.len() { if r.has_all(known[k - 1].to, known[k].from) { r.pause = std.num.max(r.pause, since(known[k - 1].to, known[k].from)) } }
+        out.push(move r)
+    }
+    out
+}
+
+/// Which of a channel's fields are clocks that count from 1970.
+fn Schema.unix_clocks(s: Schema) -> Vec<u64> { [c for c in 0..s.clocks.to_u64() if s.fields[c].unit == UNIX] }

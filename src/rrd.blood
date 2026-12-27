@@ -1,0 +1,1030 @@
+/// Turns a Rerun `.rrd` into one of our files, keeping every row, row ID, timeline and name.
+///
+/// Written from Rerun's published description of the format. An `.rrd` is a run of messages: some
+/// name a recording, and the rest each hold one chunk as an Arrow table, usually LZ4-compressed.
+/// Arrow describes its tables with FlatBuffers, and the messages themselves are Protobuf.
+namespace slab.rrd
+
+// ---- Reading bytes that may be damaged ----
+
+fn u16_at(b: [u8], at: u64) -> u64 fails { slab.Damaged } { if at + 2 > b.len { fail slab.Damaged { at } }; std.bytes.load_u16_le(b, at).to_u64() }
+fn u32_at(b: [u8], at: u64) -> u64 fails { slab.Damaged } { if at + 4 > b.len { fail slab.Damaged { at } }; std.bytes.load_u32_le(b, at).to_u64() }
+fn u64_at(b: [u8], at: u64) -> u64 fails { slab.Damaged } { if at + 8 > b.len || at > b.len { fail slab.Damaged { at } }; std.bytes.load_u64_le(b, at) }
+
+fn words(b: [u8], from: u64, n: u64) -> str fails { slab.Damaged } {
+    if n > b.len || from > b.len - n { fail slab.Damaged { at: from } }
+    std.text.from_utf8_slice(b[from..from + n]) catch { std.Malformed { .. } => { fail slab.Damaged { at: from } } }
+}
+
+/// One LZ4 block. `size` is what it should unpack to.
+fn unlz4(b: [u8], size: u64) -> Vec<u8> fails { slab.Damaged } {
+    // LZ4 can't do better than about 255 to 1, so a bigger claim is a lie.
+    if size > b.len * 256 + 64 { fail slab.Damaged { at: 0 } }
+    let out: Vec<u8> = Vec.with_capacity<u8>(size)
+    unlz4_onto(b, size, mut out)?
+    if out.len() != size { fail slab.Damaged { at: b.len } }
+    out
+}
+
+/// Unpacks one block onto the end of `out`, which can hold blocks this one refers back to, up to
+/// `size` bytes in all.
+pub fn unlz4_onto(b: [u8], size: u64, mut out: Vec<u8>) fails { slab.Damaged } {
+    let i: u64 = 0
+    while i < b.len {
+        let token: u64 = b[i].to_u64()
+        i += 1
+        let lit: u64 = token >> 4
+        if lit == 15 { loop { if i >= b.len { fail slab.Damaged { at: i } }; let x: u64 = b[i].to_u64(); i += 1; lit += x; if x != 255 { break } } }
+        if lit > b.len - i || lit > size - out.len() { fail slab.Damaged { at: i } }
+        out.push_bytes(b[i..i + lit])
+        i += lit
+        if i == b.len { break }
+        let back: u64 = u16_at(b, i)?
+        i += 2
+        let len: u64 = token & 15
+        if len == 15 { loop { if i >= b.len { fail slab.Damaged { at: i } }; let x: u64 = b[i].to_u64(); i += 1; len += x; if x != 255 { break } } }
+        len += 4
+        if back == 0 || back > out.len() || len > size - out.len() { fail slab.Damaged { at: i } }
+        let from: u64 = out.len() - back
+        // The copy may overlap what it's writing.
+        for k in 0..len { out.push(out[from + k]) }
+    }
+}
+
+/// One Protobuf field: its number, its value if it's a number, and where its bytes are if it isn't.
+@derive(Copy)
+struct Item { id: u64, value: u64, from: u64, to: u64 }
+
+fn varint(b: [u8], mut at: u64) -> u64 fails { slab.Damaged } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= b.len || shift > 63 { fail slab.Damaged { at } }
+        let x: u64 = b[at].to_u64()
+        at += 1
+        v |= (x & 127) << shift
+        if x < 128 { return v }
+        shift += 7
+    }
+}
+
+fn items(b: [u8], from: u64, to: u64) -> Vec<Item> fails { slab.Damaged } {
+    let out: Vec<Item> = []
+    let at: u64 = from
+    while at < to {
+        let tag: u64 = varint(b[0..to], mut at)?
+        let x: Item = Item { id: tag >> 3, value: 0, from: at, to: at }
+        match tag & 7 {
+            0 => { x.value = varint(b[0..to], mut at)? },
+            1 => { x.value = u64_at(b[0..to], at)?; at += 8; x.to = at },
+            2 => { let n: u64 = varint(b[0..to], mut at)?; if n > to - at { fail slab.Damaged { at } }; x.from = at; at += n; x.to = at },
+            5 => { x.value = u32_at(b[0..to], at)?; at += 4; x.to = at },
+            _ => { fail slab.Damaged { at } },
+        }
+        out.push(x)
+    }
+    out
+}
+
+fn item(all: Vec<Item>, id: u64) -> Option<Item> {
+    let got: Option<Item> = .None
+    for x in all { if x.id == id { got = .Some(x) } }
+    got
+}
+
+// ---- FlatBuffers ----
+
+/// Where field `k` of the table at `t` is, if it's there at all.
+fn slot(b: [u8], t: u64, k: u64) -> Option<u64> fails { slab.Damaged } {
+    let back: i64 = std.bytes.load_u32_le(b, { if t + 4 > b.len { fail slab.Damaged { at: t } }; t }).to_i64()
+    if back >= 0x8000_0000 { back -= 0x1_0000_0000 }
+    let v: i64 = t.to_i64() - back
+    if v < 0 { fail slab.Damaged { at: t } }
+    let vt: u64 = v.to_u64()
+    if 4 + 2 * k + 2 > u16_at(b, vt)? { return .None }
+    let off: u64 = u16_at(b, vt + 4 + 2 * k)?
+    if off == 0 { .None } else { .Some(t + off) }
+}
+
+fn number(b: [u8], t: u64, k: u64, w: u64, other: u64) -> u64 fails { slab.Damaged } {
+    let .Some(p) = slot(b, t, k)? else { return other }
+    if w == 1 { if p >= b.len { fail slab.Damaged { at: p } }; b[p].to_u64() } else if w == 2 { u16_at(b, p)? } else if w == 4 { u32_at(b, p)? } else { u64_at(b, p)? }
+}
+
+/// The table, text or list a field points to.
+fn follow(b: [u8], t: u64, k: u64) -> Option<u64> fails { slab.Damaged } {
+    let .Some(p) = slot(b, t, k)? else { return .None }
+    .Some(p + u32_at(b, p)?)
+}
+
+/// A list of tables or texts.
+fn list(b: [u8], t: u64, k: u64) -> Vec<u64> fails { slab.Damaged } {
+    let out: Vec<u64> = []
+    let .Some(p) = follow(b, t, k)? else { return out }
+    let n: u64 = u32_at(b, p)?
+    if n > b.len / 4 { fail slab.Damaged { at: p } }
+    for i in 0..n { let q: u64 = p + 4 + i * 4; out.push(q + u32_at(b, q)?) }
+    out
+}
+
+fn string(b: [u8], t: u64, k: u64) -> str fails { slab.Damaged } {
+    let .Some(p) = follow(b, t, k)? else { return "" }
+    words(b, p + 4, u32_at(b, p)?)?
+}
+
+fn pairs(b: [u8], t: u64, k: u64) -> Vec<(str, str)> fails { slab.Damaged } {
+    let out: Vec<(str, str)> = []
+    for x in list(b, t, k)? { out.push((string(b, x, 0)?, string(b, x, 1)?)) }
+    out
+}
+
+fn pair(all: Vec<(str, str)>, key: str) -> Option<str> {
+    for x in all { if x.0 == key { return .Some(x.1.clone()) } }
+    .None
+}
+
+// ---- Arrow ----
+
+/// How an Arrow column's bytes are laid out, where our own `Field` doesn't say.
+enum Layout { Nothing, Void, Plain, Bits, Small, Large, View, FixedBytes, Items, LargeItems, ByteItems, Vector, Group, Sparse, Dense, Coded }
+
+/// `codes` are a union's own numbers for its kids. For a dictionary, they're which dictionary, how
+/// wide the numbers into it are, and `Shape.kids[0]` is what's in it.
+struct Shape { field: slab.Field, layout: Layout, kids: Vec<Shape>, codes: Vec<u64> }
+
+/// Notes of our own about how Arrow had it.
+const TYPE: str = "arrow:type"
+const REQUIRED: str = "arrow:required"
+const DICTIONARY: str = "arrow:dictionary"
+/// The unit of a field of ours, which Arrow has no place for.
+const UNIT: str = "slab:unit"
+
+const UNITS: [str; 4] = ["s", "ms", "us", "ns"]
+
+/// Translates one Arrow field. Anything we have no equal for is refused by name.
+fn shape(b: [u8], t: u64, depth: u64) -> Shape fails { slab.Damaged, slab.Refused } {
+    if depth > 15 { fail slab.Refused { why: "nested more than 15 deep" } }
+    let name: str = string(b, t, 0)?
+    let f: slab.Field = slab.Field.new(name, "", .I64)
+    for n in pairs(b, t, 6)? { if n.0 == UNIT { f.unit = n.1.clone() } else { f.notes.push((n.0.clone(), n.1.clone())) } }
+    let kids: Vec<Shape> = []
+    for x in list(b, t, 5)? { kids.push(shape(b, x, depth + 1)?) }
+    let ty: u64 = follow(b, t, 3)? ?? 0
+    let layout: Layout = .Plain
+    let was: str = ""
+    let codes: Vec<u64> = []
+    match number(b, t, 2, 1, 0)? {
+        // A column that can only be null, which is what Arrow makes of a list that's always empty.
+        1 => { f.kind = .Bool; layout = .Nothing; was = "null" },
+        2 => {
+            let signed: bool = number(b, ty, 1, 1, 0)? != 0
+            f.kind = match number(b, ty, 0, 4, 0)? { 8 => if signed { .I8 } else { .U8 }, 16 => if signed { .I16 } else { .U16 }, 32 => if signed { .I32 } else { .U32 }, _ => if signed { .I64 } else { .U64 } }
+        },
+        3 => { f.kind = match number(b, ty, 0, 2, 0)? { 0 => .F16, 1 => .F32, _ => .F64 } },
+        4 => { f.kind = .Bytes; layout = .Small },
+        5 => { f.kind = .Text; layout = .Small },
+        6 => { f.kind = .Bool; layout = .Bits },
+        7 => {
+            let size: u64 = number(b, ty, 2, 4, 128)? / 8
+            f.kind = .Fixed; f.size = size.to_u32(); f.kids.push(slab.Field.new("", "", .U8)); layout = .FixedBytes
+            // The second one can be negative.
+            let after: u64 = number(b, ty, 1, 4, 0)?
+            was = "decimal${size * 8}(${number(b, ty, 0, 4, 0)?}, ${if after >> 31 == 1 { "-${0x1_0000_0000 - after}" } else { "$after" }})"
+        },
+        8 => { if number(b, ty, 0, 2, 1)? == 0 { f.kind = .I32; was = "date32" } else { was = "date64" } },
+        9 => { f.kind = if number(b, ty, 1, 4, 32)? == 32 { .I32 } else { .I64 }; was = "time[${UNITS[number(b, ty, 0, 2, 1)? & 3]}]" },
+        10 => { was = "timestamp[${UNITS[number(b, ty, 0, 2, 0)? & 3]}]${string(b, ty, 1)?}" },
+        11 => {
+            let unit: u64 = number(b, ty, 0, 2, 0)?
+            f.kind = .Fixed; f.size = if unit == 0 { 4 } else if unit == 1 { 8 } else { 16 }; f.kids.push(slab.Field.new("", "", .U8)); layout = .FixedBytes
+            was = if unit == 0 { "interval[months]" } else if unit == 1 { "interval[days, ms]" } else { "interval[months, days, ns]" }
+        },
+        12 | 17 | 21 => {
+            if kids.len() != 1 { fail slab.Damaged { at: t } }
+            let which: u64 = number(b, t, 2, 1, 0)?
+            layout = if which == 21 { .LargeItems } else { .Items }
+            f.kind = .List
+            // A list of plain bytes is how Rerun stores pictures.
+            let k: view slab.Field = kids[0].field
+            let plain: bool = k.kind is .U8 && kids[0].layout is .Plain && k.name == "item" && k.unit == "" && (k.notes.len() == 0 || (k.notes.len() == 1 && k.notes[0].0 == REQUIRED))
+            if which == 12 && plain { was = if k.notes.len() == 1 { "list<uint8>" } else { "list<uint8 or null>" }; f.kind = .Bytes; layout = .ByteItems; kids.clear() }
+            if which != 12 { was = if which == 21 { "large_list" } else { "map" } }
+        },
+        13 => { if kids.len() == 0 { f.kind = .Bool; layout = .Void; was = "struct with nothing in it" } else { f.kind = .Struct; layout = .Group } },
+        14 => {
+            if kids.len() == 0 || kids.len() > 255 { fail slab.Refused { why: "a union with 0 or over 255 kinds" } }
+            f.kind = .Union
+            layout = if number(b, ty, 0, 2, 0)? == 0 { .Sparse } else { .Dense }
+            was = if layout is .Sparse { "sparse_union" } else { "dense_union" }
+            if follow(b, ty, 1)? is .Some(p) { for i in 0..std.num.min(u32_at(b, p)?, 256) { codes.push(u32_at(b, p + 4 + 4 * i)?) } } else { for i in 0..kids.len() { codes.push(i) } }
+            if codes.len() != kids.len() { fail slab.Damaged { at: t } }
+            for i in 0..codes.len() { if codes[i] != i { was = "$was numbered"; for c in codes { was = "$was $c" }; break } }
+        },
+        15 => { if number(b, ty, 0, 4, 0)? == 0 { fail slab.Refused { why: "binary values with no size" } }; f.kind = .Fixed; f.size = number(b, ty, 0, 4, 0)?.to_u32(); f.kids.push(slab.Field.new("", "", .U8)); layout = .FixedBytes; was = "fixed_size_binary" },
+        16 => { if kids.len() != 1 { fail slab.Damaged { at: t } }; f.kind = .Fixed; f.size = number(b, ty, 0, 4, 0)?.to_u32(); layout = .Vector },
+        18 => { was = "duration[${UNITS[number(b, ty, 0, 2, 1)? & 3]}]" },
+        19 => { f.kind = .Bytes; layout = .Large; was = "large_binary" },
+        20 => { f.kind = .Text; layout = .Large; was = "large_string" },
+        23 => { f.kind = .Bytes; layout = .View; was = "binary_view" },
+        24 => { f.kind = .Text; layout = .View; was = "string_view" },
+        x => { fail slab.Refused { why: "Arrow type number $x in column $name" } },
+    }
+    // Our vectors always have something in them.
+    if f.kind is .Fixed && f.size == 0 { f.kind = .Bool; f.kids.clear(); layout = .Void; was = "vector with nothing in it" }
+    else if layout is .Items | .LargeItems | .Vector | .Group | .Sparse | .Dense { for k in kids { f.kids.push(k.field.clone()) } }
+    if was != "" { f.notes.push((TYPE, was)) }
+    if number(b, t, 1, 1, 0)? == 0 { f.notes.push((REQUIRED, "")) }
+    let one: Shape = Shape { field: move f, layout, kids: move kids, codes: move codes }
+    // Its values are listed once, elsewhere, and the column only has their numbers. We store the
+    // values themselves: packing makes repeats small anyway.
+    if follow(b, t, 4)? is .Some(d) {
+        let wide: u64 = if follow(b, d, 1)? is .Some(i) { number(b, i, 0, 4, 32)? } else { 32 }
+        let outer: slab.Field = one.field.clone()
+        outer.notes.push((DICTIONARY, "$wide"))
+        return Shape { field: move outer, layout: .Coded, kids: [move one], codes: [number(b, d, 0, 8, 0)?, wide / 8] }
+    }
+    one
+}
+
+/// Goes through a table's columns and buffers in the order Arrow lists them.
+struct Reader { nodes: u64, node_n: u64, node: u64, bufs: u64, buf_n: u64, buf: u64, body: u64, end: u64, extra: u64, extra_n: u64 }
+
+/// `t` is a record batch, and its data is at `body..end`.
+fn Reader.new(b: [u8], t: u64, body: u64, end: u64) -> Reader fails { slab.Damaged, slab.Refused } {
+    if slot(b, t, 3)?.is_some() { fail slab.Refused { why: "a chunk packed in a way Rerun doesn't use" } }
+    let r: Reader = Reader { nodes: 0, node_n: 0, node: 0, bufs: 0, buf_n: 0, buf: 0, body, end, extra: 0, extra_n: 0 }
+    if follow(b, t, 1)? is .Some(p) { r.nodes = p + 4; r.node_n = u32_at(b, p)? }
+    if follow(b, t, 2)? is .Some(p) { r.bufs = p + 4; r.buf_n = u32_at(b, p)? }
+    if follow(b, t, 4)? is .Some(p) { r.extra = p + 4; r.extra_n = u32_at(b, p)? }
+    r
+}
+
+/// A dictionary's number and what's in it.
+struct Book { id: u64, words: slab.Column }
+
+fn Reader.next(mut r: Reader, b: [u8]) -> [u8] from { b } fails { slab.Damaged } {
+    if r.buf >= r.buf_n { fail slab.Damaged { at: r.bufs } }
+    let at: u64 = u64_at(b, r.bufs + r.buf * 16)?
+    let n: u64 = u64_at(b, r.bufs + r.buf * 16 + 8)?
+    r.buf += 1
+    if at > r.end - r.body || n > r.end - r.body - at { fail slab.Damaged { at: r.bufs } }
+    b[r.body + at..r.body + at + n]
+}
+
+fn need(b: [u8], n: u64) -> [u8] from { b } fails { slab.Damaged } { if b.len < n { fail slab.Damaged { at: b.len } }; b[0..n] }
+
+fn bits(b: [u8], n: u64) -> Vec<u8> fails { slab.Damaged } {
+    let _ = need(b, (n + 7) / 8)?
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    for i in 0..n { out[i] = (b[i / 8] >> (i % 8).to_u8()) & 1 }
+    out
+}
+
+fn take(b: [u8], s: Shape, books: Vec<Book>, mut r: Reader) -> slab.Column fails { slab.Damaged, slab.Refused } {
+    if r.node >= r.node_n { fail slab.Damaged { at: r.nodes } }
+    let n: u64 = u64_at(b, r.nodes + r.node * 16)?
+    let nulls: u64 = u64_at(b, r.nodes + r.node * 16 + 8)?
+    r.node += 1
+    if n > slab.MAX_BLOB_BYTES { fail slab.Refused { why: "over 2 billion values in one column" } }
+    let c: slab.Column = slab.Column.blank(s.field)
+    if !(s.layout is .Sparse | .Dense | .Nothing) {
+        let v: [u8] = r.next(b)?
+        if nulls > 0 { c.valid = bits(v, n)? }
+    }
+    match s.layout {
+        .Nothing => { for _ in 0..n { c.push_null() } },
+        // Nothing but nulls to keep.
+        .Void => { for k in s.kids { let _ = take(b, k, books, mut r)? }; c.data = Vec.zeroed_u8(n) },
+        .Coded => {
+            let w: u64 = s.codes[1]
+            let at: [u8] = need(r.next(b)?, n * w)?
+            let from: Option<u64> = .None
+            for i in 0..books.len() { if books[i].id == s.codes[0] { from = .Some(i) } }
+            let had: Vec<u8> = std.mem.take(mut c.valid)
+            if from is .Some(f) { c = books[f].words.like() }
+            for i in 0..n {
+                if had.len() > 0 && had[i] == 0 { c.push_null(); continue }
+                let k: u64 = if w == 1 { at[i].to_u64() } else if w == 2 { u16_at(at, i * 2)? } else if w == 4 { u32_at(at, i * 4)? } else { u64_at(at, i * 8)? }
+                let .Some(f) = from else { fail slab.Damaged { at: i } }
+                if k >= books[f].words.len() { fail slab.Damaged { at: i } }
+                c.append(books[f].words, k, k + 1)
+            }
+        },
+        .View => {
+            // 16 bytes each: a length, then the text itself if it fits, or else where to find it.
+            let at: [u8] = need(r.next(b)?, n * 16)?
+            if r.extra_n == 0 { fail slab.Damaged { at: r.bufs } }
+            let first: u64 = r.buf
+            let more: u64 = u64_at(b, r.extra)?
+            r.extra += 8
+            r.extra_n -= 1
+            if more > r.buf_n - first { fail slab.Damaged { at: r.bufs } }
+            for i in 0..n {
+                let len: u64 = u32_at(at, i * 16)?
+                if !c.is_null(i) {
+                    if len <= 12 { c.data.push_bytes(at[i * 16 + 4..i * 16 + 4 + len]) }
+                    else {
+                        let k: u64 = u32_at(at, i * 16 + 8)?
+                        let from: u64 = u32_at(at, i * 16 + 12)?
+                        if k >= more { fail slab.Damaged { at: i } }
+                        r.buf = first + k
+                        let d: [u8] = r.next(b)?
+                        if from > d.len || len > d.len - from { fail slab.Damaged { at: i } }
+                        c.data.push_bytes(d[from..from + len])
+                    }
+                }
+                c.ends.push_u32_le(small(c.data.len())?)
+            }
+            r.buf = first + more
+        },
+        .Plain => {
+            let w: u64 = s.field.kind.width()
+            c.data = need(r.next(b)?, n * w)?.to_vec()
+            // Whatever is under a null doesn't count.
+            for i in 0..c.valid.len() { if c.valid[i] == 0 { for k in i * w..(i + 1) * w { c.data[k] = 0 } } }
+        },
+        .Bits => { c.data = bits(r.next(b)?, n)?; for i in 0..c.valid.len() { c.data[i] &= c.valid[i] } },
+        .FixedBytes => { c.kids[0].data = need(r.next(b)?, n * c.size.to_u64())?.to_vec() },
+        .Vector => { c.kids[0] = take(b, s.kids[0], books, mut r)? },
+        .Group => { for k in 0..s.kids.len() { c.kids[k] = take(b, s.kids[k], books, mut r)? } },
+        .Small | .Large => { let ends: Vec<u64> = offsets(r.next(b)?, n, s.layout is .Large)?; let d: [u8] = r.next(b)?; blobs(d, ends, mut c)? },
+        .Items | .LargeItems | .ByteItems => {
+            let ends: Vec<u64> = offsets(r.next(b)?, n, s.layout is .LargeItems)?
+            if s.layout is .ByteItems {
+                if r.node >= r.node_n { fail slab.Damaged { at: r.nodes } }
+                let m: u64 = u64_at(b, r.nodes + r.node * 16)?
+                let holes: bool = u64_at(b, r.nodes + r.node * 16 + 8)? > 0
+                r.node += 1
+                let ok: [u8] = r.next(b)?
+                let d: [u8] = r.next(b)?
+                blobs(d, ends, mut c)?
+                // Some bytes are null after all, so it has to be a list of numbers. See `settle`.
+                if holes {
+                    let mask: Vec<u8> = bits(ok, m)?
+                    let k: slab.Column = slab.Column.of(.U8, std.mem.take(mut c.data))
+                    for i in 0..n { if !c.is_null(i) { if ends[i + 1] > m { fail slab.Damaged { at: i } }; k.valid.push_bytes(mask[ends[i]..ends[i + 1]]) } }
+                    for i in 0..k.valid.len() { k.data[i] *= k.valid[i] }
+                    c.kind = .List
+                    c.kids.push(move k)
+                }
+            } else {
+                let kid: slab.Column = take(b, s.kids[0], books, mut r)?
+                if ends[n] > kid.len() { fail slab.Damaged { at: r.nodes } }
+                c.kids[0] = kid.like()
+                // Usually it can be taken whole. A slice, or a null with something in it, can't.
+                let whole: bool = ends[0] == 0 && ends[n] == kid.len()
+                for i in 0..c.valid.len() { if c.valid[i] == 0 && ends[i + 1] > ends[i] { whole = false } }
+                let at: u64 = 0
+                for i in 0..n {
+                    let size: u64 = if c.is_null(i) { 0 } else { ends[i + 1] - ends[i] }
+                    if !whole { c.kids[0].append(kid, ends[i], ends[i] + size) }
+                    at += size
+                    c.ends.push_u32_le(small(at)?)
+                }
+                if whole { c.kids[0] = move kid }
+            }
+        },
+        .Sparse | .Dense => {
+            let tags: Vec<u8> = need(r.next(b)?, n)?.to_vec()
+            let at: Vec<u8> = if s.layout is .Dense { need(r.next(b)?, n * 4)?.to_vec() } else { [] }
+            let kids: Vec<slab.Column> = []
+            for k in s.kids { kids.push(take(b, k, books, mut r)?) }
+            for k in 0..kids.len() { c.kids[k] = kids[k].like() }
+            for i in 0..n {
+                let k: u64 = 0
+                while k < s.codes.len() && s.codes[k] != tags[i].to_u64() { k += 1 }
+                if k == s.codes.len() { fail slab.Damaged { at: i } }
+                let from: u64 = if s.layout is .Dense { u32_at(at, i * 4)? } else { i }
+                if from >= kids[k].len() { fail slab.Damaged { at: i } }
+                c.ends.push_u32_le(c.kids[k].len().to_u32())
+                c.data.push(k.to_u8())
+                c.kids[k].append(kids[k], from, from + 1)
+            }
+        },
+    }
+    if c.len() != n { fail slab.Damaged { at: r.nodes } }
+    c
+}
+
+/// Where things end in a column has to fit in 32 bits.
+fn small(n: u64) -> u32 fails { slab.Refused } { if n > std.u32.MAX.to_u64() { fail slab.Refused { why: "over 4 GB in one column of one chunk" } }; n.to_u32() }
+
+/// `n + 1` rising offsets.
+fn offsets(b: [u8], n: u64, large: bool) -> Vec<u64> fails { slab.Damaged } {
+    let out: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    // An empty column may leave its offsets out altogether.
+    if n == 0 && b.len == 0 { out.push(0); return out }
+    for i in 0..n + 1 {
+        let x: u64 = if large { u64_at(b, i * 8)? } else { u32_at(b, i * 4)? }
+        if i > 0 && x < out[i - 1] { fail slab.Damaged { at: i } }
+        out.push(x)
+    }
+    out
+}
+
+fn blobs(d: [u8], ends: Vec<u64>, mut c: slab.Column) fails { slab.Damaged, slab.Refused } {
+    let n: u64 = ends.len() - 1
+    if ends[n] > d.len { fail slab.Damaged { at: n } }
+    c.data.reserve(ends[n] - ends[0])
+    for i in 0..n {
+        if !c.is_null(i) { c.data.push_bytes(d[ends[i]..ends[i + 1]]) }
+        c.ends.push_u32_le(small(c.data.len())?)
+    }
+}
+
+/// The next Arrow message: where its table is, where its data starts, and what follows.
+fn message(b: [u8], mut at: u64) -> Option<(u64, u64, u64, u64)> fails { slab.Damaged } {
+    if at + 8 > b.len || u32_at(b, at)? != 0xFFFF_FFFF { return .None }
+    let size: u64 = u32_at(b, at + 4)?
+    if size == 0 { return .None }
+    let root: u64 = at + 8 + u32_at(b, at + 8)?
+    let body: u64 = at + 8 + size
+    let len: u64 = number(b, root, 3, 8, 0)?
+    if body > b.len || len > b.len - body { fail slab.Damaged { at } }
+    at = body + len
+    let .Some(t) = follow(b, root, 2)? else { fail slab.Damaged { at: root } }
+    .Some((number(b, root, 1, 1, 0)?, t, body, body + len))
+}
+
+/// What to do with a table's column.
+@derive(Copy, Eq)
+enum Role { Clock, Id, Value }
+
+/// Makes a field say what its column turned out to be.
+fn settle(mut f: slab.Field, c: slab.Column) {
+    if f.kind is .Bytes && c.kind is .List { f.kind = .List; f.kids.push(slab.Field.new("item", "", .U8)); return }
+    for k in 0..f.kids.len() { settle(mut f.kids[k], c.kids[k]) }
+}
+
+/// Finds what a dictionary holds, wherever in the table it's used.
+fn worded(all: Vec<Shape>, id: u64) -> Option<Shape> {
+    for s in all {
+        if s.layout is .Coded && s.codes[0] == id { return .Some(s.kids[0].clone()) }
+        if worded(s.kids, id) is .Some(x) { return .Some(move x) }
+    }
+    .None
+}
+
+/// Turns one chunk's Arrow table into a schema and its columns, and finds the chunk's own ID. Which
+/// recording it's from is for the caller to fill in.
+fn chunk(b: [u8]) -> (slab.Schema, Vec<slab.Column>, str) fails { slab.Damaged, slab.Refused } {
+    let at: u64 = 0
+    let .Some(head) = message(b, mut at)? else { fail slab.Damaged { at: 0 } }
+    if head.0 != 1 { fail slab.Damaged { at: 0 } }
+    let about: Vec<(str, str)> = pairs(b, head.1, 2)?
+    let .Some(path) = pair(about, "rerun:entity_path") else { fail slab.Refused { why: "from Rerun 0.23 or older. Run `rerun rrd migrate` on it first" } }
+    let s: slab.Schema = slab.Schema.new(path)
+    // How long a chunk took to arrive differs for every one, and would make each a channel of its own.
+    for x in about { if x.0 != "rerun:entity_path" && x.0 != "rerun:id" && !x.0.starts_with("rerun:latency") { s.notes.push((x.0.clone(), x.1.clone())) } }
+    let shapes: Vec<Shape> = []
+    let roles: Vec<Role> = []
+    for t in list(b, head.1, 1)? {
+        let one: Shape = shape(b, t, 1)?
+        let role: Role = match pair(one.field.notes, "rerun:kind") ?? "" { "index" | "time" => .Clock, "control" | "row_id" => .Id, _ => .Value }
+        if role == .Clock {
+            if !(one.field.kind is .I64) { fail slab.Refused { why: "a timeline that isn't 64-bit" } }
+            let was: str = one.field.note(TYPE) ?? ""
+            // It may name a time zone to show the times in.
+            one.field.unit = if was == "" { slab.COUNT } else if was == "duration[ns]" { slab.ELAPSED } else if was.starts_with("timestamp[ns]") { slab.UNIX } else { fail slab.Refused { why: "a timeline in $was" } }
+            one.field.name = pair(one.field.notes, "rerun:index_name") ?? one.field.name
+            let kept: Vec<(str, str)> = []
+            for x in one.field.notes { if x.0 != "rerun:kind" && x.0 != "rerun:is_sorted" && x.0 != "rerun:index_name" && x.0 != REQUIRED && !(x.0 == TYPE && x.1.len() <= 13) { kept.push((x.0.clone(), x.1.clone())) } }
+            one.field.notes = move kept
+        } else if role == .Value {
+            let kept: Vec<(str, str)> = []
+            // A field is named after its component, whatever Arrow called the column. Whether it's
+            // sorted is for us to work out.
+            for x in one.field.notes { if x.0 != "rerun:kind" && x.0 != "rerun:is_sorted" && x.0 != "rerun:component" { kept.push((x.0.clone(), x.1.clone())) } }
+            let name: str = pair(one.field.notes, "rerun:component") ?? ""
+            if name != "" && name != one.field.name { kept.push(("arrow:column", one.field.name.clone())); one.field.name = name }
+            one.field.notes = move kept
+        }
+        shapes.push(move one)
+        roles.push(role)
+    }
+    let books: Vec<Book> = []
+    let got: Vec<slab.Column> = []
+    loop {
+        let .Some(m) = message(b, mut at)? else { fail slab.Refused { why: "a chunk with no table" } }
+        if m.0 == 3 {
+            let r: Reader = Reader.new(b, m.1, m.2, m.3)?
+            for x in shapes { got.push(take(b, x, books, mut r)?) }
+            break
+        }
+        let .Some(inner) = follow(b, m.1, 1)? else { fail slab.Damaged { at } }
+        if m.0 != 2 { fail slab.Damaged { at } }
+        let id: u64 = number(b, m.1, 0, 8, 0)?
+        let .Some(x) = worded(shapes, id) else { fail slab.Damaged { at } }
+        let r: Reader = Reader.new(b, inner, m.2, m.3)?
+        let words: slab.Column = take(b, x, books, mut r)?
+        // One can be sent in parts, each adding to the last.
+        let more: bool = number(b, m.1, 2, 1, 0)? != 0
+        let known: bool = false
+        for k in 0..books.len() { if books[k].id == id { if more { books[k].words.append(words, 0, words.len()) } else { books[k].words = words.clone() }; known = true } }
+        if !known { books.push(Book { id, words: move words }) }
+    }
+    if message(b, mut at)?.is_some() { fail slab.Refused { why: "a chunk with two tables" } }
+
+    // Clocks first, then the row ID, then the values.
+    let cols: Vec<slab.Column> = []
+    for want in [Role.Clock, Role.Id, Role.Value] {
+        for i in 0..shapes.len() {
+            if roles[i] != want { continue }
+            if want == .Id {
+                if !(shapes[i].field.kind is .Fixed) || shapes[i].field.size != 16 || s.ids { fail slab.Refused { why: "row IDs that aren't 16 bytes" } }
+                let (hi, lo) = halves(got[i].kids[0].data)
+                s.ids = true
+                s.fields.push(slab.Field.new("row time", "", .U64))
+                s.fields.push(slab.Field.new("row count", "", .U64))
+                cols.push(move hi)
+                cols.push(move lo)
+            } else {
+                if want == .Clock { s.clocks += 1 }
+                let one: slab.Field = shapes[i].field.clone()
+                settle(mut one, got[i])
+                s.fields.push(move one)
+                cols.push(got[i].clone())
+            }
+        }
+    }
+    (move s, move cols, pair(about, "rerun:id") ?? "")
+}
+
+/// Whether one of our chunks can't hold all of it.
+fn too_much(cols: Vec<slab.Column>) -> bool {
+    let bytes: u64 = 0
+    for c in cols { if crowded(c) { return true }; bytes += c.bytes() }
+    cols[0].len() > slab.MAX_ROWS || bytes > 1_000_000_000
+}
+
+fn crowded(c: slab.Column) -> bool {
+    if c.kind.is_blob() && c.len() > 4_000_000 { return true }
+    for k in c.kids { if crowded(k) { return true } }
+    false
+}
+
+/// Adds a chunk, in halves of halves if it's too big for one. Returns how many it took.
+fn add(w: slab.Writer, mut l: Load, channel: u32, move cols: Vec<slab.Column>) -> u64 {
+    let n: u64 = cols[0].len()
+    if n < 2 || !too_much(cols) { l.add(w, channel, move cols); return 1 }
+    let count: u64 = 0
+    for h in [(0u64, n / 2), (n / 2, n)] {
+        let half: Vec<slab.Column> = []
+        for c in cols { let x: slab.Column = c.like(); x.append(c, h.0, h.1); half.push(move x) }
+        count += add(w, mut l, channel, move half)
+    }
+    count
+}
+
+/// Rerun's IDs are big-endian, so that sorting their bytes sorts them.
+fn halves(b: Vec<u8>) -> (slab.Column, slab.Column) {
+    let hi: slab.Column = slab.Column.new(.U64)
+    let lo: slab.Column = slab.Column.new(.U64)
+    for i in 0..b.len() / 8 {
+        let v: u64 = 0
+        for k in 0..8 { v = (v << 8) | b[i * 8 + k].to_u64() }
+        if i % 2 == 0 { hi.push_bits(v) } else { lo.push_bits(v) }
+    }
+    (move hi, move lo)
+}
+
+// ---- The file itself ----
+
+struct Id { layout: bool, app: str, name: str }
+
+fn store_id(b: [u8], x: Item) -> Id fails { slab.Damaged } {
+    let all: Vec<Item> = items(b, x.from, x.to)?
+    let id: Id = Id { layout: false, app: "", name: "" }
+    if item(all, 1) is .Some(k) { id.layout = k.value == 2 }
+    if item(all, 2) is .Some(k) { id.name = words(b, k.from, k.to - k.from)? }
+    if item(all, 3) is .Some(k) { if item(items(b, k.from, k.to)?, 1) is .Some(a) { id.app = words(b, a.from, a.to - a.from)? } }
+    id
+}
+
+fn hex(b: [u8]) -> str {
+    let digits: [u8] = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len * 2)
+    for x in b { out.push(digits[(x >> 4).to_u64()]); out.push(digits[(x & 15).to_u64()]) }
+    std.text.from_utf8_slice(out) catch { std.Malformed { .. } => "" }
+}
+
+/// The number of a recording, which gets one the first time it's seen. Old files only say which app
+/// it's from once, so without one, any recording by that name will do.
+fn number_of(mut w: slab.Writer, id: Id, note: Option<(str, str)>) -> u32 fails { slab.Refused } {
+    for i in 0..w.recordings.len() {
+        let r: slab.Recording = w.recordings[i].clone()
+        if r.is_layout != id.layout || (r.app != id.app && id.app != "") || r.name != id.name { continue }
+        if note is .Some(n) {
+            let kept: Vec<(str, str)> = []
+            for x in r.notes { if x.0 != n.0 { kept.push((x.0.clone(), x.1.clone())) } }
+            kept.push((n.0.clone(), n.1.clone()))
+            r.notes = move kept
+            return w.record(r, .Some(i.to_u32()))?
+        }
+        return i.to_u32()
+    }
+    let notes: Vec<(str, str)> = if note is .Some(n) { [(n.0.clone(), n.1.clone())] } else { [] }
+    w.record(slab.Recording { app: id.app.clone(), name: id.name.clone(), is_layout: id.layout, notes: move notes }, .None)?
+}
+
+pub struct Imported {
+    pub chunks: u64
+    pub rows: u64
+    /// Chunks with no rows. Their paths and fields are kept.
+    pub empty: u64
+    /// Chunks that were there twice, going by their IDs. Kept once, as Rerun does.
+    pub repeats: u64
+    /// More than one when `.rrd` files were simply joined end to end.
+    pub streams: u64
+    /// Number of streams that reached an end message. A cut at a message
+    /// boundary leaves no unread bytes but is still an incomplete recording.
+    pub ends: u64 = 0
+    /// Bytes at the end that couldn't be used, usually because writing stopped halfway. Everything
+    /// before them is here.
+    pub cut: u64
+    pub channels: u64
+    /// The size of the `.rrd`, and of what it became.
+    pub read: u64
+    pub wrote: u64
+}
+
+const RRF2: str = "RRF2"
+
+/// Checks the start of a stream: what wrote it, and how.
+fn stream_head(b: [u8]) fails { slab.Refused } {
+    if b.len < 12 || b[0..4] != std.bytes.of_str(RRF2).view_of() || (b[4] == 0 && b[5] < 23) { fail slab.Refused { why: "not an .rrd from Rerun 0.23 or later" } }
+    if b[8] > 1 || b[9] != 2 || b[10] != 0 || b[11] != 0 { fail slab.Refused { why: "an .rrd stored in a way this version doesn't know" } }
+}
+
+/// Whether another stream starts here.
+fn starts_stream(f: [u8], at: u64) -> bool { at + 12 <= f.len && f[at..at + 4] == std.bytes.of_str(RRF2).view_of() }
+
+/// The file is read in rounds of about this many bytes, unpacked. In each, chunks are unpacked on every
+/// core, and then packed our way on every core. The result doesn't depend on how many there are.
+priv const ROUND: u64 = 10_000_000
+/// How far `scan` looks ahead: past the end of an index, and then at the start of another stream.
+priv const AHEAD: u64 = 44
+/// An index bigger than this isn't read. We make our own.
+priv const BIG_INDEX: u64 = 1_000_000
+
+/// What kind of message it is, and where in a round's bytes.
+@derive(Copy)
+struct Spot { kind: u64, from: u64, to: u64 }
+
+/// Why the rest of a file is no use.
+enum Wrong { Nothing, Bad(u64), No(str) }
+fn Wrong.raise(w: Wrong) fails { slab.Damaged, slab.Refused } { match w { .Nothing => {}, .Bad(at) => { fail slab.Damaged { at } }, .No(why) => { fail slab.Refused { why: why.clone() } } } }
+
+/// Some whole messages. `used` is how far they go. After the last ones it's `over`. If it's `short`, there
+/// weren't enough bytes to go on, and it takes at least that many.
+struct Round { base: u64, all: Vec<Spot>, used: u64, short: u64, streams: u64, ends: u64 = 0, cut: u64, over: bool, indexed: bool, wrong: Wrong }
+
+/// Finds about `round` bytes' worth of messages. `f` starts at `base` in the file, and `left` is how many
+/// bytes there are from there to its end. `indexed` is whether an index came right before.
+fn scan(f: [u8], base: u64, left: u64, indexed: bool, round: u64) -> Round {
+    let x: Round = Round { base, all: [], used: 0, short: 0, streams: 0, cut: 0, over: false, indexed, wrong: .Nothing }
+    let at: u64 = 0
+    let size: u64 = 0
+    while size < round {
+        if at + AHEAD > f.len && f.len < left { x.short = at + AHEAD; return x }
+        if x.indexed {
+            // 32 bytes that say where the index is.
+            if left - at >= 32 && f[at + 20..at + 28] == std.bytes.of_str("RRF2FOOT").view_of() { at += 32 }
+            if at < left && !starts_stream(f, at) { x.cut = left - at; x.over = true; break }
+            x.indexed = false
+        }
+        if at == left { x.over = true; break }
+        // Files joined end to end. The first may never have been finished.
+        if starts_stream(f, at) {
+            let good: Wrong = try { stream_head(f[at..f.len])?; .Nothing } catch { slab.Refused { why } => .No(why) }
+            if !(good is .Nothing) { x.wrong = move good; x.over = true; break }
+            at += 12
+            x.streams += 1
+            continue
+        }
+        if left - at < 16 { x.cut = left - at; x.over = true; break }
+        let kind: u64 = std.bytes.load_u64_le(f, at)
+        let n: u64 = std.bytes.load_u64_le(f, at + 8)
+        if kind > 3 { x.wrong = .Bad(base + at); x.over = true; break }
+        if n > left - at - 16 { x.cut = left - at; x.over = true; break }
+        let to: u64 = at + 16 + n
+        if kind == 0 && n > BIG_INDEX { at = to; x.indexed = true; x.ends += 1; break }
+        if to > f.len { x.short = to; return x }
+        if kind == 0 { x.indexed = true; x.ends += 1 } else { x.all.push(Spot { kind, from: at + 16, to }) }
+        size += if kind == 2 { std.num.max(n, unpacked_size(f, at + 16, to)) } else { 16 + n }
+        at = to
+    }
+    x.used = at
+    x
+}
+
+/// How big a chunk says it is once it's unpacked.
+fn unpacked_size(f: [u8], from: u64, to: u64) -> u64 {
+    let .Ok(all) = try items(f, from, to) else { return 0 }
+    // See `unlz4`: more than this is a lie.
+    if item(all, 3) is .Some(n) { std.num.min(n.value, (to - from) * 256) } else { 0 }
+}
+
+/// What was in a message: the recording it's about, and a note about that or a chunk.
+enum Got { Note(Id, str, str), Claims(Id, Vec<Claim>), Units(Id, Vec<Measures>), Chunk(Id, Vec<u8>, slab.Schema, Vec<slab.Column>, str, Timed), Bad(u64), No(str) }
+
+/// `f` starts at `base` in the file.
+fn open_up(f: [u8], x: Spot, base: u64) -> Got { try { open_up_or(f, x)? } catch { slab.Damaged { at } => .Bad(base + at), slab.Refused { why } => .No(why) } }
+
+fn open_up_or(f: [u8], x: Spot) -> Got fails { slab.Damaged, slab.Refused } {
+    let all: Vec<Item> = items(f, x.from, x.to)?
+    if x.kind == 1 {
+        let .Some(info) = item(all, 2) else { fail slab.Damaged { at: x.from } }
+        let inside: Vec<Item> = items(f, info.from, info.to)?
+        let .Some(who) = item(inside, 2) else { fail slab.Refused { why: "a recording with no ID" } }
+        let id: Id = store_id(f, who)?
+        // Where old files name the app.
+        if id.app == "" { if item(inside, 1) is .Some(y) { if item(items(f, y.from, y.to)?, 1) is .Some(a) { id.app = words(f, a.from, a.to - a.from)? } } }
+        return .Note(move id, "rerun store info", hex(f[info.from..info.to]))
+    }
+    let .Some(who) = item(all, 1) else { fail slab.Damaged { at: x.from } }
+    if x.kind == 3 { return .Note(store_id(f, who)?, "rerun show", "active=${says(all, 2)} default=${says(all, 3)}") }
+    let .Some(load) = item(all, 5) else { fail slab.Damaged { at: x.from } }
+    let packing: u64 = if item(all, 2) is .Some(c) { c.value } else { 0 }
+    if packing > 2 || !(if item(all, 4) is .Some(e) { e.value == 1 } else { false }) { fail slab.Refused { why: "a chunk stored in a way this version doesn't know" } }
+    let id: Id = store_id(f, who)?
+    try {
+        let raw: Vec<u8> = if packing == 2 { let .Some(n) = item(all, 3) else { fail slab.Damaged { at: 0 } }; unlz4(f[load.from..load.to], n.value)? } else { [] }
+        let (s, cols, name) = chunk(if packing == 2 { raw[0..raw.len()] } else { f[load.from..load.to] })?
+        if claims_in(s, cols) is .Some(all) { return .Claims(move id, move all) }
+        if units_in(s, cols) is .Some(all) { return .Units(move id, move all) }
+        let key: Vec<u8> = s.packed()
+        // Going over every time takes a while, so it's done here, on all cores.
+        let timed: Timed = Timed.of(s.path, s, cols)
+        .Chunk(move id, move key, move s, move cols, move name, timed)
+    } catch { slab.Damaged { .. } => { fail slab.Damaged { at: x.from } }, slab.Refused { why } => { fail slab.Refused { why } } }
+}
+
+/// How many rounds are packed at once. A single column can take longer than all the others in its round, and
+/// this way the cores have something else to do.
+priv const PACKERS: u64 = 5
+
+/// Chunks that have to be packed. `w` only has the channels that are in them, under numbers of their own:
+/// `channels` says which ones they are.
+struct Load { w: slab.Writer, n: u64, numbers: std.Map<u32, u32>, channels: Vec<u32>, which: Vec<u32>, chunks: Vec<Vec<slab.Column>> }
+
+/// And once they are.
+struct Parcel { n: u64, channels: Vec<u32>, p: slab.Turns, made: Vec<Vec<slab.Made<bool>>> }
+
+/// `before` is how many chunks there have been.
+fn Load.new(w: slab.Writer, before: u64) -> Load {
+    let own: slab.Writer = slab.Writer.new(w.id, 64)
+    own.depth = w.depth
+    own.seq = before
+    Load { w: move own, n: 0, numbers: std.Map.new(), channels: [], which: [], chunks: [] }
+}
+
+fn Load.add(mut l: Load, w: slab.Writer, channel: u32, move cols: Vec<slab.Column>) {
+    l.chunks.push(move cols)
+    if l.numbers.lookup(channel) is .Some(k) { l.which.push(k); return }
+    let k: u64 = l.channels.len()
+    l.numbers.insert(channel, k.to_u32())
+    l.channels.push(channel)
+    l.which.push(k.to_u32())
+    l.w.schemas.push(w.schemas[channel.to_u64()].clone())
+    // What worked for it so far.
+    let i: u64 = 0
+    loop {
+        let .Some(h) = w.hints.lookup((channel.to_u64() << 32) + i) else { return }
+        l.w.hints.insert((k << 32) + i, h)
+        i += 1
+    }
+}
+
+fn pack(move l: Load) -> Parcel needs { std.tasks.Tasks } {
+    let p: slab.Turns = l.w.turns(l.which)
+    let made: Vec<Vec<slab.Made<bool>>> = slab.pack_lines(l.w, l.which, l.chunks, p)
+    let Load { n, channels, .. } = move l
+    Parcel { n, channels: move channels, p: move p, made: move made }
+}
+
+/// Packs whatever comes in, until there's no more.
+fn packer(loads: std.sync.Channel<Load>, packed: std.sync.Channel<Parcel>) needs { std.tasks.Tasks } {
+    loop { let l: Load = try { loads.recv()? } catch { std.sync.ChannelClosed { .. } => { return } }; let _ = packed.send(pack(move l)) }
+}
+
+/// Round `n`, once it's packed. Others that are done sooner wait in `early`.
+fn take_back(n: u64, packed: std.sync.Channel<Parcel>, mut early: Vec<Parcel>) -> Parcel fails { slab.Refused } {
+    loop {
+        for i in 0..early.len() { if early[i].n == n { return early.swap_remove(i) catch { std.NotFound { .. } => { break } } } }
+        early.push(try { packed.recv()? } catch { std.sync.ChannelClosed { .. } => { fail slab.Refused { why: "nobody is packing" } } })
+    }
+}
+
+/// Puts what's packed in the file, in the order it came.
+fn place(mut w: slab.Writer, move x: Parcel) fails { slab.Refused } {
+    let Parcel { channels, p, made, .. } = move x
+    let all: Vec<Vec<slab.Made<bool>>> = []
+    for l in move made {
+        let out: Vec<slab.Made<bool>> = []
+        for m in move l { out.push(match move m { .Yes(one, y) => { one.renumber(channels[one.channel.to_u64()]); .Yes(move one, y) }, .No(why) => .No(why) }) }
+        all.push(move out)
+    }
+    let _ = w.place_all(p, move all)?
+}
+
+/// An import that's under way. `claims` are what's said about whether recordings are complete, and `timed` is about
+/// the rows with a time in each. `units` are what the rows of each path are in, and `measured` finds them.
+struct Reading { claims: Vec<(u32, Claim)>, timed: Vec<Timed>, units: Vec<Measures>, measured: std.Map<str, u64>, channels: std.Map<Vec<u8>, u32>, seen: std.Set<(u32, u64, u64)>, seen_odd: std.Set<str>, done: Imported }
+
+fn Reading.new(size: u64) -> Reading {
+    Reading { claims: [], timed: [], units: [], measured: std.Map.new(), channels: std.Map.new(), seen: std.Set.new(), seen_odd: std.Set.new(), done: Imported { chunks: 0, rows: 0, empty: 0, repeats: 0, streams: 0, cut: 0, channels: 0, read: size, wrote: 0 } }
+}
+
+/// Goes over what was in a round's messages, and gives back the chunks that have to be packed for `w`.
+fn Reading.sort(mut r: Reading, move got: Vec<Got>, x: Round, mut w: slab.Writer) -> Load fails { slab.Damaged, slab.Refused } {
+    let l: Load = Load.new(w, r.done.chunks)
+    let i: u64 = 0
+    for g in move got {
+        let at: u64 = x.base + x.all[i].from
+        i += 1
+        match move g {
+            .Bad(at) => { fail slab.Damaged { at } },
+            .No(why) => { fail slab.Refused { why } },
+            .Note(id, key, text) => { let _ = number_of(mut w, id, .Some((key, text)))? },
+            .Chunk(id, key, s, cols, name, timed) => {
+                let recording: u32 = number_of(mut w, id, .None)?
+                if !r.is_new(recording, name) { r.done.repeats += 1; continue }
+                if cols.len() == 0 { r.done.empty += 1; continue }
+                r.count(recording, timed)
+                for p in move r.with_units(recording, Piece { s: move s, key: move key, cols: move cols }) {
+                    let Piece { s: t, key: k, cols: part } = move p
+                    let channel: u32 = r.channel(mut w, move t, move k, recording)?
+                    if part[0].len() == 0 { r.done.empty += 1; continue }
+                    r.done.rows += part[0].len()
+                    r.done.chunks += add(w, mut l, channel, move part)
+                }
+            },
+            .Claims(id, all) => {
+                let recording: u32 = number_of(mut w, id, .None)?
+                r.hear(recording, move all)
+            },
+            .Units(id, all) => {
+                let recording: u32 = number_of(mut w, id, .None)?
+                r.learn(recording, move all)
+            },
+        }
+    }
+    x.wrong.raise()?
+    r.done.streams += x.streams
+    r.done.ends += x.ends
+    r.done.cut = x.cut
+    l
+}
+
+/// The channel for chunks like this. `key` is what `s` packs to.
+fn Reading.channel(mut r: Reading, mut w: slab.Writer, move s: slab.Schema, move key: Vec<u8>, recording: u32) -> u32 fails { slab.Refused } {
+    key.push_u32_le(recording)
+    if r.channels.lookup(key) is .Some(c) { return c }
+    s.recording = recording
+    let c: u32 = w.describe(s)?
+    r.channels.insert(move key, c)
+    c
+}
+
+/// Whether a chunk with this ID hasn't been seen yet in a recording. There can be a million of them, so
+/// the usual kind is kept as two numbers.
+fn Reading.is_new(mut r: Reading, recording: u32, name: str) -> bool {
+    if name == "" { return true }
+    if name.len() == 38 && name.starts_with("chunk_") {
+        let v: (u64, u64) = (0, 0)
+        let usual: bool = true
+        for i in 6..38 {
+            let c: u8 = name.byte(i)
+            let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { usual = false; 0 }
+            if i < 22 { v.0 = (v.0 << 4) | d.to_u64() } else { v.1 = (v.1 << 4) | d.to_u64() }
+        }
+        if usual { return r.seen.insert((recording, v.0, v.1)) }
+    }
+    r.seen_odd.insert("$recording $name")
+}
+
+/// Copies a whole `.rrd` that's in memory into `w`.
+pub fn import(f: [u8], mut w: slab.Writer) -> Imported needs { std.tasks.Tasks, slab.Mem } fails { slab.Damaged, slab.Refused } { import_by(f, ROUND, mut w)? }
+
+fn import_by(f: [u8], round: u64, mut w: slab.Writer) -> Imported needs { std.tasks.Tasks, slab.Mem } fails { slab.Damaged, slab.Refused } {
+    stream_head(f)?
+    w.expect(f.len + f.len / 8)
+    let r: Reading = Reading.new(f.len)
+    let at: u64 = 0
+    let (over, indexed) = (false, false)
+    while !over {
+        // Past the index there can be nothing left.
+        let x: Round = scan(f[at..f.len], at, f.len - at, indexed, round)
+        let got: Vec<Got> = std.tasks.par_map_dynamic(x.all, 1) { m => open_up(f[at..f.len], m, at) }
+        place(mut w, pack(r.sort(move got, x, mut w)?))?
+        at += x.used
+        over = x.over
+        indexed = x.indexed
+    }
+    r.settle(mut w)?
+    w.close()?
+    r.told(w)
+}
+
+fn Reading.told(move r: Reading, w: slab.Writer) -> Imported { r.done.channels = w.schemas.len(); r.done.wrote = w.written; let Reading { done, .. } = move r; move done }
+
+/// The same for a file of any size on disk, which goes into a recording at `to`. Only the part that's being
+/// worked on is in memory, and the rest waits on disk.
+pub fn import_file(path: str, to: str, id: u64) -> Imported needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused, slab.Unsupported } { import_file_by(path, to, id, ROUND)? }
+
+fn import_file_by(path: str, to: str, id: u64, round: u64) -> Imported needs { std.tasks.Tasks, std.os.Libc, std.sys.Random, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused, slab.Unsupported } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let size: u64 = std.os.regular_file_size(fd)
+    stream_head(slab.read_span(fd, 0, std.num.min(size, 12))?)?
+    let d: slab.Draft = slab.Draft.new(to)?
+    defer slab.Draft.close(move d)
+    let w: slab.Writer = slab.Writer.new(id, 64)
+    let r: Reading = Reading.new(size)
+    r.read_all(fd, mut d, mut w, round)?
+    r.settle(mut w)?
+    w.close()?
+    let made: Vec<u8> = w.take()
+    d.put(made, id)?
+    d.size += made.len()
+    let _ = d.proven()?
+    d.place(to, true)?
+    r.told(w)
+}
+
+/// Reads everything in the file, and has it packed and written. What's left in `w` comes after that.
+fn Reading.read_all(mut r: Reading, fd: std.os.Fd, mut d: slab.Draft, mut w: slab.Writer, round: u64) needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let loads: std.sync.Channel<Load> = std.sync.Channel.new(PACKERS)
+    defer std.sync.Channel.release(move loads)
+    let packed: std.sync.Channel<Parcel> = std.sync.Channel.new(PACKERS)
+    defer std.sync.Channel.release(move packed)
+    let done: slab.Got<bool> = scope {
+        let all: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..PACKERS { let t = fork { packer(loads, packed) }; all.push_linear(move t) }
+        let x: slab.Got<bool> = try { r.rounds(fd, mut d, mut w, loads, packed, round)?; .Yes(true) } catch { slab.Damaged { at } => .Bad(at), slab.Refused { why } => .No(why), std.os.Errno { code } => .Failed(code) }
+        loads.close()
+        all.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        move x
+    }
+    let _ = slab.Got.out(move done)?
+}
+
+/// Everything in the file, a round at a time. The packers have a few of them at once, and always the same
+/// few, so the result doesn't depend on how quick they are.
+fn Reading.rounds(mut r: Reading, fd: std.os.Fd, mut d: slab.Draft, mut w: slab.Writer, loads: std.sync.Channel<Load>, packed: std.sync.Channel<Parcel>, round: u64) needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let (size, id): (u64, u64) = (r.done.read, w.id)
+    let now: Ready = ready(fd, 0, size, false, round, round)?
+    let at: u64 = 0
+    // What's been placed, and not written yet.
+    let made: Vec<u8> = []
+    // How many rounds the packers got, and how many came back.
+    let (sent, back): (u64, u64) = (0, 0)
+    let early: Vec<Parcel> = []
+    let over: bool = false
+    while !over || back < sent {
+        let last: bool = over || now.x.over
+        let indexed: bool = now.x.indexed
+        at += now.x.used
+        // Packed data makes for a big round from little file, so the next one probably doesn't need as much.
+        let ask: u64 = std.num.max(now.x.used, 1024)
+        let (next, put, done) = scope {
+            let a = fork { if last { nothing() } else { ready(fd, at, size, indexed, ask, round)? } }
+            let b = fork { put_or(d, made, id) }
+            let Ready { got, x } = move now
+            let c: Wrong = try {
+                if !over { let l: Load = r.sort(move got, x, mut w)?; l.n = sent; let _ = loads.send(move l); sent += 1 }
+                if last || sent - back == PACKERS { place(mut w, take_back(back, packed, mut early)?)?; back += 1 }
+                .Nothing
+            } catch { slab.Damaged { at } => .Bad(at), slab.Refused { why } => .No(why) }
+            (std.tasks.Task.join(move a), std.tasks.Task.join_ok(move b), move c)
+        }
+        done.raise()?
+        let _ = slab.Got.out(move put)?
+        now = next?
+        over = last
+        d.size += made.len()
+        made = w.swap(move made)
+    }
+    d.put(made, id)?
+    d.size += made.len()
+}
+
+fn put_or(d: slab.Draft, b: Vec<u8>, id: u64) -> slab.Got<bool> needs { std.tasks.Tasks, std.os.Libc } { try { d.put(b, id)?; .Yes(true) } catch { std.os.Errno { code } => .Failed(code), slab.Damaged { at } => .Bad(at) } }
+
+/// Some of a file's messages, and what was in them.
+struct Ready { got: Vec<Got>, x: Round }
+fn nothing() -> Ready { Ready { got: [], x: scan([], 0, 0, false, 0) } }
+
+/// Reads and unpacks the next round, which starts at `at`. `ask` is a guess at how many bytes it takes.
+fn ready(fd: std.os.Fd, at: u64, size: u64, indexed: bool, ask: u64, round: u64) -> Ready needs { std.tasks.Tasks, std.os.Libc, slab.Mem } fails { std.os.Errno } {
+    let n: u64 = std.num.min(ask, size - at)
+    loop {
+        let f: Vec<u8> = slab.read_span(fd, at, n)?
+        let x: Round = scan(f, at, size - at, indexed, round)
+        if x.short == 0 { return Ready { got: std.tasks.par_map_dynamic(x.all, 1) { m => open_up(f, m, at) }, x: move x } }
+        n = std.num.min(std.num.max(x.short, n + n / 2), size - at)
+    }
+}
+
+fn says(all: Vec<Item>, id: u64) -> bool { if item(all, id) is .Some(x) { x.value != 0 } else { false } }

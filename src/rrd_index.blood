@@ -1,0 +1,299 @@
+/// The index at the end of an `.rrd`: which chunks there are, where they start, and from when to
+/// when each has what. Rerun calls it the footer, with a manifest for every recording.
+namespace slab.rrd
+
+const COMPONENT: str = "rerun:component"
+const ARCHETYPE: str = "rerun:archetype"
+const COMPONENT_TYPE: str = "rerun:component_type"
+const KIND: str = "rerun:kind"
+
+/// What the index says about one column of a chunk: which of its `Look.fields` it is, how many rows have
+/// something, whether that's never more than an empty list, and from when to when on each timeline.
+/// Without `spans`, it's there for as long as the chunk is.
+struct Part { f: u64, rows: u64, empty: bool, spans: Vec<Option<(i64, i64)>> }
+
+/// What the index says about a chunk. `at` and `size` are where it is in the file, and `look` is which
+/// `Look` it has.
+struct Told { m: Marks, look: u64, rows: u64, at: u64, size: u64, raw: u64, spans: Vec<Option<(i64, i64)>>, parts: Vec<Part> }
+
+/// What the chunks of a channel have in common. There can be a lot of them, so it's only kept once.
+struct Look { path: str, still: bool, clocks: Vec<slab.Field>, fields: Vec<slab.Field> }
+
+/// The first and last time in a chunk where a column has something.
+fn span(c: slab.Column, valid: Vec<u8>) -> Option<(i64, i64)> {
+    let got: Option<(i64, i64)> = .None
+    for i in 0..c.len() {
+        if valid.len() > 0 && valid[i] == 0 { continue }
+        // Rerun keeps the very lowest number for itself.
+        let v: i64 = std.num.max(c.bits(i).to_i64(), std.i64.MIN + 1)
+        got = if got is .Some(x) { .Some((std.num.min(x.0, v), std.num.max(x.1, v))) } else { .Some((v, v)) }
+    }
+    got
+}
+
+/// The column of row IDs that every chunk has.
+fn row_id() -> slab.Field {
+    let f: slab.Field = slab.Field.new("rerun.controls.RowId", "", .Fixed)
+    f.size = 16
+    f.kids.push(slab.Field.new("", "", .U8))
+    f.notes = [(TYPE, "fixed_size_binary"), (REQUIRED, ""), ("ARROW:extension:name", "rerun.datatypes.TUID"), ("ARROW:extension:metadata", "{\"namespace\":\"row\"}"), (KIND, "control")]
+    f
+}
+
+/// What Rerun calls a column when a recording's paths are all in one table.
+fn full_name(path: str, component: str) -> str {
+    if path == "/__properties" { return "property:$component" }
+    if path.starts_with("/__properties/") { return "property:${path[14..path.len()]}:$component" }
+    "$path:$component"
+}
+
+/// The part of an archetype's name that people see.
+fn short(archetype: str) -> str {
+    for p in ["rerun.archetypes.", "rerun.blueprint.archetypes.", "rerun."] { if archetype.starts_with(p) { return archetype[p.len()..archetype.len()].clone() } }
+    archetype.clone()
+}
+
+/// The name of one of the index's own columns, without what Rerun won't have in one.
+fn index_name(clock: str, f: Option<slab.Field>, what: str) -> str {
+    let parts: Vec<str> = [clock.clone()]
+    if f is .Some(x) {
+        let own: str = x.note(COMPONENT) ?? x.name
+        let from: str = short(x.note(ARCHETYPE) ?? "")
+        if from != "" && own.starts_with("$from:") { own = own[from.len() + 1..own.len()].clone() }
+        parts.push(move from); parts.push(move own)
+    }
+    parts.push(what.clone())
+    let out: Vec<u8> = []
+    for p in parts {
+        if p == "" { continue }
+        if out.len() > 0 { out.push(':') }
+        for i in 0..p.len() { let c: u8 = p.byte(i); out.push(if c == ',' || c == ' ' || c == '-' || c == '.' || c == '\\' { '_' } else { c }) }
+    }
+    let from: u64 = 0
+    while from < out.len() && out[from] == '_' { from += 1 }
+    std.text.from_utf8_slice(out[from..out.len()]) catch { std.Malformed { .. } => "" }
+}
+
+/// Which component a column of the index is about, and on which timeline.
+fn index_notes(clock: str, f: Option<slab.Field>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("rerun:index", clock.clone())]
+    if f is .Some(x) { for k in [COMPONENT, ARCHETYPE, COMPONENT_TYPE] { if x.note(k) is .Some(v) { out.push((k.clone(), v.clone())) } } }
+    out
+}
+
+/// A column of whole numbers with a value for some of the chunks.
+struct Cells { data: Vec<u8>, valid: Vec<u8> }
+
+fn Cells.new(n: u64) -> Cells { Cells { data: Vec.zeroed_u8(n * 8), valid: Vec.zeroed_u8(n) } }
+fn Cells.set(mut o: Cells, i: u64, v: u64) { std.bytes.store_u64_le(mut o.data.items, i * 8, v); o.valid[i] = 1 }
+
+/// A table being put together, column by column.
+struct Table { fields: Vec<slab.Field>, body: Body }
+
+fn Table.add(mut t: Table, move f: slab.Field, c: slab.Column) fails { slab.Refused } { t.body.add(f, c)?; t.fields.push(move f) }
+
+fn named(name: str, kind: slab.Kind, must: bool) -> slab.Field { let f: slab.Field = slab.Field.new(name, "", kind); if must { f.notes.push((REQUIRED, "")) }; f }
+
+/// Adds the two columns that say from when to when.
+fn Table.spans(mut t: Table, clock: slab.Field, f: Option<slab.Field>, move from: Cells, move to: Cells) fails { slab.Refused } {
+    let (Cells { data: a, valid: b }, Cells { data: c, valid: d }) = (move from, move to)
+    let one: slab.Column = slab.Column.of(.I64, move a)
+    one.valid = move b
+    let two: slab.Column = slab.Column.of(.I64, move c)
+    two.valid = move d
+    for k in 0..2 {
+        let x: slab.Field = slab.Field.new(index_name(clock.name, f, ["start", "end"][k]), "", .I64)
+        x.notes = index_notes(clock.name, f)
+        if clock.note(TYPE) is .Some(was) { x.notes.push((TYPE, was.clone())) }
+        t.add(move x, if k == 0 { one } else { two })?
+    }
+}
+
+/// Every column of a recording, as one wide table would have them.
+struct Wide { f: slab.Field, still: bool, empty: bool }
+
+fn columns(looks: Vec<Look>, told: Vec<Told>) -> Vec<slab.Field> {
+    let all: Vec<Wide> = [Wide { f: row_id(), still: false, empty: false }]
+    let at: std.Map<str, u64> = std.Map.new()
+    // Where each look's clocks and fields are in `all`, once they're there. 0 is the row IDs.
+    let known: Vec<Vec<u64>> = []
+    for _ in looks { known.push([]) }
+    for t in told {
+        let l: view Look = looks[t.look]
+        if known[t.look].len() == 0 {
+            known[t.look] = Vec.filled(l.fields.len() + 1, 0u64)
+            for c in l.clocks {
+                if at.contains(c.name) { continue }
+                let f: slab.Field = slab.Field.new(c.name, "", .I64)
+                f.notes = [("rerun:index_name", c.name.clone()), (KIND, "index")]
+                if c.note(TYPE) is .Some(was) { f.notes.push((TYPE, was.clone())) }
+                at.insert(c.name.clone(), all.len())
+                all.push(Wide { f: move f, still: false, empty: false })
+            }
+        }
+        for p in t.parts {
+            let i: u64 = known[t.look][p.f]
+            let from: view slab.Field = l.fields[p.f]
+            if i == 0 {
+                let name: str = full_name(l.path, from.note(COMPONENT) ?? from.name)
+                i = at.lookup(name) ?? all.len()
+                known[t.look][p.f] = i
+                if i == all.len() {
+                    let f: slab.Field = l.fields[p.f].clone()
+                    f.name = name.clone()
+                    f.notes = [("rerun:entity_path", l.path.clone()), (KIND, "data")]
+                    for k in [TYPE, COMPONENT, ARCHETYPE, COMPONENT_TYPE] { if from.note(k) is .Some(v) { f.notes.push((k.clone(), v.clone())) } }
+                    at.insert(move name, i)
+                    all.push(Wide { f: move f, still: l.still, empty: p.empty })
+                }
+            }
+            all[i].still = all[i].still || l.still
+            all[i].empty = all[i].empty && p.empty
+        }
+    }
+    let out: Vec<slab.Field> = []
+    for w in all {
+        let f: slab.Field = w.f.clone()
+        if w.still { f.notes.push(("rerun:is_static", "true")) }
+        if w.empty { f.notes.push(("rerun:is_semantically_empty", "true")) }
+        if (f.note(COMPONENT) ?? "") == "Clear:is_recursive" && (f.note(ARCHETYPE) ?? "") == "rerun.archetypes.Clear" && (f.note(COMPONENT_TYPE) ?? "") == "rerun.components.ClearIsRecursive" { f.notes.push(("rerun:is_tombstone", "true")) }
+        out.push(move f)
+    }
+    out
+}
+
+/// A component as the index tells them apart, and whether each chunk has it for all of time.
+struct Known { f: slab.Field, still: Vec<u8> }
+
+/// Where something is on a timeline: which chunk, which of its parts, and which of its clocks.
+@derive(Copy)
+struct Has { chunk: u32, part: u32, clock: u32 }
+
+/// A component on a timeline, and every chunk that has it. A column of the index has a place for every
+/// chunk, so one is only filled in when it's needed.
+struct Pair { clock: u64, known: u64, at: Vec<Has> }
+
+/// Where a look's clocks, components and pairs are in the lists for the index, or `NONE` before they are.
+struct Numbers { clocks: Vec<u64>, known: Vec<u64>, pairs: Vec<u64> }
+priv const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The index of one recording.
+fn index(store: Vec<u8>, looks: Vec<Look>, told: Vec<Told>) -> Vec<u8> fails { slab.Refused } {
+    let n: u64 = told.len()
+    let paths: slab.Column = slab.Column.new(.Text)
+    let ids: slab.Column = slab.Column.blank(row_id())
+    let still: Vec<u8> = []
+    let numbers: [Vec<u8>; 4] = [[], [], [], []]
+    let clocks: Vec<slab.Field> = []
+    let ranges: Vec<Vec<Has>> = []
+    let knowns: Vec<Known> = []
+    let pairs: Vec<Pair> = []
+    let at: std.Map<str, u64> = std.Map.new()
+    let mine: Vec<Numbers> = []
+    for l in looks { mine.push(Numbers { clocks: [], known: Vec.filled(l.fields.len(), NONE), pairs: Vec.filled(l.fields.len() * l.clocks.len(), NONE) }) }
+    for i in 0..n {
+        let t: view Told = told[i]
+        let l: view Look = looks[t.look]
+        paths.data.push_str(l.path); paths.ends.push_u32_le(paths.data.len().to_u32())
+        big_endian(mut ids.kids[0].data, t.m.hi); big_endian(mut ids.kids[0].data, t.m.lo)
+        still.push(if l.still { 1 } else { 0 })
+        numbers[0].push_u64_le(t.rows); numbers[1].push_u64_le(t.at); numbers[2].push_u64_le(t.size); numbers[3].push_u64_le(t.raw)
+        let many: u64 = l.clocks.len()
+        for c in 0..many {
+            if mine[t.look].clocks.len() == c {
+                let key: str = "clock ${l.clocks[c].name}"
+                let k: u64 = at.lookup(key) ?? clocks.len()
+                if k == clocks.len() { at.insert(move key, k); clocks.push(l.clocks[c].clone()); ranges.push([]) }
+                mine[t.look].clocks.push(k)
+            }
+            ranges[mine[t.look].clocks[c]].push(Has { chunk: i.to_u32(), part: 0, clock: c.to_u32() })
+        }
+        for j in 0..t.parts.len() {
+            let p: view Part = t.parts[j]
+            let k: u64 = mine[t.look].known[p.f]
+            if k == NONE {
+                let f: view slab.Field = l.fields[p.f]
+                let key: str = "part ${f.note(ARCHETYPE) ?? ""} ${f.note(COMPONENT) ?? ""} ${f.note(COMPONENT_TYPE) ?? ""}"
+                k = at.lookup(key) ?? knowns.len()
+                if k == knowns.len() { at.insert(move key, k); knowns.push(Known { f: l.fields[p.f].clone(), still: Vec.zeroed_u8(n) }) }
+                mine[t.look].known[p.f] = k
+            }
+            // Nothing but nulls doesn't count as having it, or it would hide what another chunk has.
+            if l.still { knowns[k].still[i] = if p.rows > 0 { 1 } else { 0 }; continue }
+            for c in 0..many {
+                let q: u64 = mine[t.look].pairs[p.f * many + c]
+                if q == NONE {
+                    let both: str = "pair ${mine[t.look].clocks[c]} $k"
+                    q = at.lookup(both) ?? pairs.len()
+                    if q == pairs.len() { at.insert(move both, q); pairs.push(Pair { clock: mine[t.look].clocks[c], known: k, at: [] }) }
+                    mine[t.look].pairs[p.f * many + c] = q
+                }
+                pairs[q].at.push(Has { chunk: i.to_u32(), part: j.to_u32(), clock: c.to_u32() })
+            }
+        }
+    }
+
+    let t: Table = Table { fields: [], body: Body.new() }
+    t.add(named("chunk_entity_path", .Text, true), paths)?
+    let id: slab.Field = row_id()
+    id.name = "chunk_id"
+    id.notes = [(TYPE, "fixed_size_binary"), (REQUIRED, "")]
+    t.add(move id, ids)?
+    t.add(named("chunk_is_static", .Bool, true), slab.Column.of(.Bool, move still))?
+    let names: [str; 4] = ["chunk_num_rows", "chunk_byte_offset", "chunk_byte_size", "chunk_byte_size_uncompressed"]
+    for k in 0..4 { t.add(named(names[k], .U64, true), slab.Column.of(.U64, numbers[k].clone()))? }
+    for k in knowns {
+        let f: slab.Field = named(index_name("", .Some(k.f.clone()), "has_static_data"), .Bool, true)
+        for x in index_notes("rerun:static", .Some(k.f.clone())) { f.notes.push((x.0.clone(), x.1.clone())) }
+        t.add(move f, slab.Column.of(.Bool, k.still.clone()))?
+    }
+    for k in 0..clocks.len() {
+        let (from, to): (Cells, Cells) = (Cells.new(n), Cells.new(n))
+        for x in ranges[k] { if told[x.chunk.to_u64()].spans[x.clock.to_u64()] is .Some(v) { from.set(x.chunk.to_u64(), v.0.to_u64()); to.set(x.chunk.to_u64(), v.1.to_u64()) } }
+        t.spans(clocks[k], .None, move from, move to)?
+    }
+    for p in pairs {
+        let who: slab.Field = knowns[p.known].f.clone()
+        let (from, to): (Cells, Cells) = (Cells.new(n), Cells.new(n))
+        let rows: Vec<u8> = Vec.zeroed_u8(n * 8)
+        for x in p.at {
+            let c: view Told = told[x.chunk.to_u64()]
+            let own: view Part = c.parts[x.part.to_u64()]
+            let v: Option<(i64, i64)> = if own.spans.len() == 0 { c.spans[x.clock.to_u64()] } else { own.spans[x.clock.to_u64()] }
+            if v is .Some(y) { from.set(x.chunk.to_u64(), y.0.to_u64()); to.set(x.chunk.to_u64(), y.1.to_u64()) }
+            std.bytes.store_u64_le(mut rows.items, x.chunk.to_u64() * 8, own.rows)
+        }
+        t.spans(clocks[p.clock], .Some(who.clone()), move from, move to)?
+        let f: slab.Field = named(index_name(clocks[p.clock].name, .Some(who.clone()), "num_rows"), .U64, false)
+        f.notes = index_notes(clocks[p.clock].name, .Some(move who))
+        t.add(move f, slab.Column.of(.U64, move rows))?
+    }
+    let Table { fields, body } = move t
+    let raw: Vec<u8> = []
+    put_schema(mut raw, fields, [])?
+    put_values(mut raw, n, move body)
+
+    let wide: Vec<slab.Field> = columns(looks, told)
+    let schema: Vec<u8> = []
+    put_schema(mut schema, wide, [])?
+    schema.push_u64_le(DONE)
+    // The fingerprint is of the same, with the columns sorted by name.
+    wide.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let sorted: Vec<u8> = []
+    put_schema(mut sorted, wide, [])?
+
+    let out: Vec<u8> = []
+    put_inside(mut out, 1, store)
+    let inner: Vec<u8> = []
+    put_inside(mut inner, 1, schema)
+    put_inside(mut out, 2, inner)
+    put_inside(mut out, 3, std.crypto.sha256(sorted))
+    inner.clear()
+    let (packed, small) = squeezed(raw)
+    put_number(mut inner, 1, 1)
+    put_inside(mut inner, 2, if packed { small[0..small.len()] } else { raw[0..raw.len()] })
+    put_number(mut inner, 3, if packed { 2 } else { 1 })
+    put_number(mut inner, 4, raw.len())
+    put_inside(mut out, 4, inner)
+    out
+}

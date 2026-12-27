@@ -1,0 +1,576 @@
+/// Reading a recording straight from a web server or cloud storage, without downloading all of it.
+///
+/// A question says which bytes it needs, and they're asked for together, over up to eight connections. The
+/// reader starts on the first ones while the rest are still on their way. There's no thread for this: bytes
+/// are taken off the connections whenever the reader wants some.
+///
+/// Over HTTPS too, and through redirects. A link that only works for a while is asked for again when it runs out.
+namespace slab
+
+priv const LINES: u64 = 8
+/// Long ranges are asked for in parts, but none of them shorter than this.
+priv const SHARE: u64 = 2_000_000
+/// Reading this much for nothing takes about as long as asking again: 50 ms at 100 MB a second.
+priv const WASTE: u64 = 5_000_000
+/// How long to wait for the next byte, in milliseconds, and how often to try.
+pub const PATIENCE: i32 = 15_000
+priv const TRIES: u32 = 5
+/// How long to wait for a connection if the server has another place on the network to try.
+priv const HURRY: i32 = 3_000
+/// Linux's ESTALE. The file was replaced while it was open.
+priv const CHANGED: i32 = 116
+priv const LIMIT_REPLY: u64 = 32_768
+/// How many times a server can send us on before it's going round in circles.
+priv const HOPS: u64 = 10
+
+/// Where a recording's bytes come from: a file on a disk, a web server, or neither if they're all in memory
+/// already. A thread that wants something from the web takes `web` out and puts it back when it's done, so the
+/// others wait their turn.
+///
+/// `near` is how much of the start came with opening it and stays here. `opened` is a number no other opening in
+/// this program has. Whatever is kept of a file to use again goes by that, never by the file's own ID: two files
+/// can have the same one.
+pub struct Source { disk: Option<std.os.Fd>, web: Option<std.sync.Channel<Web>>, far: bool, near: u64, opened: u64 }
+
+/// A range that was asked for: bytes `a..b`, of which everything before `at` is here. `line` is the
+/// connection it's coming in on, plus 1. It has been tried `tries` times since it had got to `mark`.
+struct Piece { a: u64, b: u64, at: u64, mem: Berth, line: u64, tries: u32, mark: u64 }
+
+/// `size` and `tag` say which version of the file this is. The first `stay` pieces came with opening it
+/// and are kept. `have` is everything asked for, in order.
+///
+/// The file is at `at`, and `to` is where that is on the network. We were given `first`, which may only have sent
+/// us there. `turn` counts how often that changed. `known` is where every server on the way was found, and
+/// `moved` where the last one sent us while opening. `others` is whether there's another place to try.
+pub struct Web { at: Address, to: std.sys.SocketAddr, first: Address, turn: u64, known: Vec<(str, u16, std.sys.SocketAddr)>, moved: str, others: bool, trust: Vec<Trust>, size: u64, tag: str, lines: Vec<Line>, pieces: Vec<Piece>, have: Vec<(u64, u64)>, stay: u64, mem: Space, looked: u64, patience: i32 }
+
+/// Joins ranges that touch, in order.
+fn joined(move v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    v.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let out: Vec<(u64, u64)> = []
+    for r in v {
+        if r.0 >= r.1 { continue }
+        let n: u64 = out.len()
+        if n > 0 { if r.0 <= out[n - 1].1 { out[n - 1].1 = std.num.max(out[n - 1].1, r.1); continue } }
+        out.push(r)
+    }
+    out
+}
+
+/// Closes the smallest gaps until every range can be asked for at once, unless that wastes too much.
+/// Then they still end up in full rounds.
+fn bridged(move v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    while v.len() > LINES {
+        let extra: u64 = v.len() - (v.len() - 1) / LINES * LINES
+        let gaps: Vec<(u64, u64)> = []
+        for i in 0..v.len() - 1 { gaps.push((v[i + 1].0 - v[i].1, i)) }
+        gaps.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+        let cost: u64 = 0
+        let close: Vec<bool> = []
+        for _ in 0..v.len() { close.push(false) }
+        for i in 0..extra { cost += gaps[i].0; close[gaps[i].1] = true }
+        if cost > WASTE { break }
+        let out: Vec<(u64, u64)> = []
+        for i in 0..v.len() {
+            let n: u64 = out.len()
+            if i > 0 { if close[i - 1] { out[n - 1].1 = v[i].1; continue } }
+            out.push(v[i])
+        }
+        v = move out
+    }
+    v
+}
+
+/// Splits long ranges while there are connections to spare. The parts all arrive together, so the first
+/// ones are a bit shorter: the reader can work on those while the rest come in.
+fn shared_out(v: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let parts: Vec<u64> = []
+    for _ in v { parts.push(1) }
+    let n: u64 = v.len()
+    while v.len() > 0 && n < LINES {
+        let best: u64 = 0
+        for i in 1..v.len() { if (v[i].1 - v[i].0) / parts[i] > (v[best].1 - v[best].0) / parts[best] { best = i } }
+        if (v[best].1 - v[best].0) / (parts[best] + 1) < SHARE { break }
+        parts[best] += 1
+        n += 1
+    }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..v.len() {
+        let (a, b) = v[i]
+        let k: u64 = parts[i]
+        let all: u64 = 4 * k * k + k * (k + 1) / 2
+        let from: u64 = a
+        for j in 1..=k {
+            let to: u64 = if j == k { b } else { from + (b - a) * (4 * k + j) / all }
+            out.push((from, to))
+            from = to
+        }
+    }
+    out
+}
+
+/// A reply's headers, as far as they matter here.
+struct Reply { status: u64, a: u64, b: u64, size: u64, length: u64, tag: str, to: str, last: bool, plain: bool }
+
+fn read_reply(text: str) -> Option<Reply> {
+    let r: Reply = Reply { status: 0, a: 0, b: 0, size: 0, length: std.u64.MAX, tag: "", to: "", last: false, plain: true }
+    let lines: Vec<str> = text.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.") || lines[0].len() < 12 { return .None }
+    r.last = lines[0].byte(7) == '0'
+    r.status = std.num.parse_u64(lines[0][9..12]) ?? 0
+    for i in 1..lines.len() {
+        let l: str = lines[i].clone()
+        let .Ok(c) = try l.find(":") else { continue }
+        let name: str = std.text.ascii_lower_str(l[0..c].clone())
+        let value: str = l[c + 1..l.len()].trim()
+        if name == "content-length" { r.length = std.num.parse_u64(value) ?? return .None }
+        else if name == "etag" { r.tag = value.clone() }
+        else if name == "location" { r.to = value.clone() }
+        else if name == "connection" { r.last = std.text.ascii_lower_str(value) == "close" }
+        else if name == "transfer-encoding" || name == "content-encoding" { r.plain = false }
+        else if name == "content-range" {
+            // bytes 0-99/1234
+            if !value.starts_with("bytes ") { return .None }
+            let dash: u64 = value.find("-") ?? return .None
+            let slash: u64 = value.find("/") ?? return .None
+            if dash < 6 || slash < dash { continue }
+            r.a = std.num.parse_u64(value[6..dash]) ?? return .None
+            r.b = (std.num.parse_u64(value[dash + 1..slash]) ?? return .None) + 1
+            r.size = std.num.parse_u64(value[slash + 1..value.len()]) ?? return .None
+        }
+    }
+    .Some(r)
+}
+
+fn Web.new(at: Address, move trust: Vec<Trust>, patience: i32) -> Web {
+    let w: Web = Web { at: at.clone(), to: std.sys.SocketAddr.localhost(0), first: at.clone(), turn: 0, known: [], moved: "", others: false, trust, size: 0, tag: "", lines: [], pieces: [], have: [], stay: 0, mem: Space { all: [] }, looked: 0, patience }
+    for _ in 0..LINES { w.lines.push(Line.new()) }
+    w
+}
+
+/// Gets the file's first `PREVIEW` bytes in one go. Stops if it turns out to be somewhere else.
+fn Web.open(mut w: Web, to: std.sys.SocketAddr) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    w.to = to
+    w.moved = ""
+    if w.pieces.len() == 0 { w.add(0, PREVIEW) }
+    w.start()?
+    while w.pieces[0].at < w.pieces[0].b && w.moved == "" { w.work(if w.others { std.num.min(HURRY, w.patience) } else { w.patience })? }
+    if w.moved != "" { return }
+    w.remember()
+    w.others = false
+    w.have = [(0, std.num.min(w.size, PREVIEW))]
+    w.stay = w.pieces.len()
+}
+
+/// The file is at another address now, and connections to the last one are no use.
+fn Web.turn_to(mut w: Web, at: Address, to: std.sys.SocketAddr) { w.at = at.clone(); w.to = to; w.turn += 1 }
+
+/// Follows the server to where it says the file is now. There's no looking up names by now, but it's nearly always
+/// one we were sent to before.
+fn Web.follow(mut w: Web, to: str) fails { std.os.Errno } {
+    let at: Address = w.at.next(to)?
+    let i: u64 = w.known_at(at) ?? fail std.os.Errno { code: std.os.EHOSTUNREACH }
+    let there: std.sys.SocketAddr = w.known[i].2
+    w.turn_to(at, there)
+}
+
+fn Web.remember(mut w: Web) { if w.known_at(w.at).is_none() { w.known.push((w.at.name.clone(), w.at.port, w.to)) } }
+
+fn Web.known_at(w: Web, at: Address) -> Option<u64> {
+    for i in 0..w.known.len() { if w.known[i].0 == at.name && w.known[i].1 == at.port { return .Some(i) } }
+    .None
+}
+
+fn Web.close(move w: Web) needs { std.os.Libc } {
+    for i in 0..w.lines.len() { w.lines[i].hang_up() }
+    let Web { lines, trust, .. } = move w
+    for l in move lines { l.done() }
+    for t in move trust { t.close() }
+}
+
+fn Web.add(mut w: Web, a: u64, b: u64) needs { Mem } { w.pieces.push(Piece { a, b, at: a, mem: w.mem.take(b - a, PAGE), line: 0, tries: 0, mark: a }) }
+
+/// Asks for whatever isn't here or on its way yet, without waiting for it.
+fn Web.ask(mut w: Web, want: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let new: Vec<(u64, u64)> = []
+    for r in want {
+        let a: u64 = r.0
+        for h in w.have {
+            if h.1 <= a { continue }
+            if h.0 >= r.1 { break }
+            if h.0 > a { new.push((a, h.0)) }
+            a = h.1
+        }
+        if a < r.1 { new.push((a, r.1)) }
+    }
+    if new.len() == 0 { return }
+    new = shared_out(bridged(joined(move new)))
+    for r in new { w.add(r.0, r.1); w.have.push(r) }
+    w.have = joined(std.mem.take(mut w.have))
+    w.start()?
+}
+
+/// Gives every connection with nothing to do the next piece.
+fn Web.start(mut w: Web) needs { std.os.Libc } fails { std.os.Errno } {
+    let next: u64 = 0
+    for i in 0..LINES {
+        if w.lines[i].doing != .Nothing { continue }
+        while next < w.pieces.len() && (w.pieces[next].line > 0 || w.pieces[next].at == w.pieces[next].b) { next += 1 }
+        if next == w.pieces.len() { return }
+        w.pieces[next].line = i + 1
+        w.lines[i].piece = next
+        w.dial(i)?
+    }
+}
+
+/// Sends a line's request, connecting and agreeing on keys first if it has to.
+fn Web.dial(mut w: Web, i: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if w.lines[i].turn != w.turn { w.lines[i].hang_up() }
+    w.lines[i].turn = w.turn
+    if w.lines[i].fd.is_none() {
+        let (fd, up) = match std.os.tcp_connect_start(w.to)? { .Connected { fd } => (move fd, true), .InProgress { fd } => (move fd, false) }
+        if std.mem.replace(mut w.lines[i].fd, .Some(move fd)) is .Some(old) { std.os.close_quiet(move old) }
+        if !up { w.lines[i].doing = .Connecting; return }
+    }
+    if w.at.safe && w.lines[i].keys.len() == 0 {
+        if w.trust.len() == 0 { fail std.os.Errno { code: NO_ROOTS } }
+        w.lines[i].greet(w.trust[0].greet(w.at.name)?)?
+        return
+    }
+    let p: view Piece = w.pieces[w.lines[i].piece]
+    // If it was closed while there was nothing to do, `work` finds out and tries again.
+    w.lines[i].send("GET ${w.at.path} HTTP/1.1\r\nHost: ${w.at.host}\r\nRange: bytes=${p.at}-${p.b - 1}\r\nAccept-Encoding: identity\r\nUser-Agent: slab\r\n\r\n")
+    w.lines[i].doing = .Waiting
+    w.lines[i].reply.clear()
+}
+
+/// Starts a piece again where it stopped, on a new connection.
+fn Web.again(mut w: Web, i: u64, why: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let p: u64 = w.lines[i].piece
+    if w.others && w.lines[i].doing == .Connecting { fail std.os.Errno { code: why } }
+    // A connection that sat idle for a while is often closed by the other end. That isn't a failure.
+    w.lines[i].hang_up()
+    if w.pieces[p].at > w.pieces[p].mark + 65_536 { w.pieces[p].mark = w.pieces[p].at; w.pieces[p].tries = 0 }
+    w.pieces[p].tries += 1
+    if w.pieces[p].tries == TRIES { fail std.os.Errno { code: why } }
+    w.lines[i].piece = p
+    w.dial(i)?
+}
+
+/// Takes in what has arrived. Waits up to `wait` milliseconds for something to.
+fn Web.work(mut w: Web, wait: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let set: std.os.PollBatch = std.os.poll_batch(-1, 0)
+    let who: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    for i in 0..LINES {
+        if w.lines[i].doing == .Nothing { continue }
+        if w.lines[i].fd is .Some(fd) {
+            set.items[n] = std.os.PollFd.new(fd.borrow(), if w.lines[i].doing == .Connecting { std.os.POLLOUT } else { std.os.POLLIN })
+            who[n] = i
+            n += 1
+        }
+    }
+    if n == 0 { return }
+    let ready: i32 = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(n), wait) catch { std.os.Errno { code } => { if code == std.os.EINTR { return }; fail std.os.Errno { code } } }
+    w.looked = std.perf.now_ns()
+    if ready == 0 {
+        if wait > 0 { for j in 0..n { w.again(who[j], std.os.ETIMEDOUT)? } }
+        return
+    }
+    for j in 0..n {
+        if set.items[j].revents == 0 { continue }
+        w.step(who[j])?
+        // What came may be more than one step's worth, and the system won't tell us about it again.
+        while w.lines[who[j]].has_more() { w.step(who[j])? }
+    }
+}
+
+fn Web.step(mut w: Web, i: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    if w.lines[i].doing == .Connecting {
+        let up: Result<(), std.os.Errno> = if w.lines[i].fd is .Some(fd) { try std.os.tcp_connect_finish(fd) } else { .Ok(()) }
+        if up is .Err(e) { w.again(i, e.code)?; return }
+        w.dial(i)?
+        return
+    }
+    if w.lines[i].doing == .Greeting {
+        let ready: bool = w.lines[i].listen()? ?? return
+        if ready { w.dial(i)? } else { w.again(i, std.os.ECONNRESET)? }
+        return
+    }
+    let p: u64 = w.lines[i].piece
+    if w.lines[i].doing == .Waiting {
+        let had: u64 = w.lines[i].reply.len()
+        let some = [0u8; 4096]
+        let n: u64 = w.lines[i].take(mut some)? ?? return
+        if n == 0 { w.again(i, std.os.ECONNRESET)?; return }
+        w.lines[i].reply.push_bytes(some[0..n])
+        // The blank line may be split over two reads.
+        let end: u64 = blank_line(w.lines[i].reply, if had > 3 { had - 3 } else { 0 })
+        if end == 0 { if w.lines[i].reply.len() > LIMIT_REPLY { fail std.os.Errno { code: std.os.EPROTO } }; return }
+        let text: str = std.text.from_utf8_slice(w.lines[i].reply[0..end]) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EPROTO } }
+        let .Some(r) = read_reply(text) else { fail std.os.Errno { code: std.os.EPROTO } }
+        if r.status == 429 || r.status >= 500 {
+            // Busy. Give it a moment, longer each time.
+            let _ = try std.os.Libc.poll(mut set_none(), std.ffi.CNfds.from_u64(0), std.num.min(w.patience, 100 << w.pieces[p].tries.to_i32()))
+            w.again(i, std.os.EBUSY)?
+            return
+        }
+        if r.status != 206 { w.turned_away(i, r)?; return }
+        if w.size == 0 {
+            // The first one says how big the file is, which may be less than what was asked for.
+            if r.size == 0 { fail std.os.Errno { code: std.os.EPROTO } }
+            w.size = r.size
+            w.tag = r.tag.clone()
+            w.pieces[p].b = std.num.min(w.pieces[p].b, r.size)
+        }
+        if r.size != w.size || r.tag != w.tag { fail std.os.Errno { code: CHANGED } }
+        if !r.plain || r.a != w.pieces[p].at || r.b != w.pieces[p].b || r.length != r.b - r.a { fail std.os.Errno { code: std.os.EPROTO } }
+        let rest: u64 = w.lines[i].reply.len() - end
+        if rest > r.length { fail std.os.Errno { code: std.os.EPROTO } }
+        let s: Berth = w.pieces[p].mem
+        let to: u64 = s.at + w.pieces[p].at - w.pieces[p].a
+        let _ = std.slice.copy_bytes(mut w.mem.all[s.arena].mem.slice_mut(to, to + rest), w.lines[i].reply[end..end + rest])
+        w.pieces[p].at += rest
+        w.lines[i].doing = .Taking
+        w.lines[i].last = r.last
+    } else {
+        let s: Berth = w.pieces[p].mem
+        let (from, to) = (s.at + w.pieces[p].at - w.pieces[p].a, s.at + w.pieces[p].b - w.pieces[p].a)
+        let n: u64 = w.lines[i].take(mut w.mem.all[s.arena].mem.slice_mut(from, to))? ?? return
+        if n == 0 { w.again(i, std.os.ECONNRESET)?; return }
+        w.pieces[p].at += n
+    }
+    if w.pieces[p].at < w.pieces[p].b { return }
+    w.pieces[p].line = 0
+    w.lines[i].doing = .Nothing
+    if w.lines[i].last { w.lines[i].hang_up() }
+    w.start()?
+}
+
+fn set_none() -> std.os.PollBatch { std.os.poll_batch(-1, 0) }
+
+/// Where the headers end, looking from `from` on, or 0.
+fn blank_line(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i + 4 <= b.len { if b[i] == 13 && b[i + 1] == 10 && b[i + 2] == 13 && b[i + 3] == 10 { return i + 4 }; i += 1 }
+    0
+}
+
+/// A reply that isn't the bytes we asked for: the file may be somewhere else, or not for us.
+fn Web.turned_away(mut w: Web, i: u64, r: Reply) needs { std.os.Libc } fails { std.os.Errno } {
+    let sent_on: bool = r.to != "" && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308)
+    let refused: bool = r.status == 400 || r.status == 401 || r.status == 403
+    let why: i32 = if sent_on { std.os.ELOOP } else if r.status == 401 || r.status == 403 { std.os.EACCES } else if r.status == 404 || r.status == 410 { std.os.ENOENT } else if r.status == 200 { NO_PARTS } else { std.os.EPROTO }
+    if w.size == 0 && sent_on {
+        w.moved = r.to.clone()
+        w.pieces[w.lines[i].piece].line = 0
+        w.lines[i].hang_up()
+        return
+    }
+    // The link we were sent to may have run out. If so, whoever gave it to us can give us a new one. The other
+    // connections find out at the same time, and only the first has to do something about it.
+    let late: bool = w.lines[i].turn != w.turn
+    if !late && !sent_on && (!refused || w.size == 0 || w.at == w.first) { fail std.os.Errno { code: why } }
+    if !late && sent_on { w.follow(r.to)? }
+    if !late && !sent_on { w.turn_to(w.first, w.known[w.known_at(w.first) ?? fail std.os.Errno { code: why }].2) }
+    w.again(i, why)?
+}
+
+/// Exactly these bytes, waiting for them if they're not here yet.
+fn Web.read(mut w: Web, mut to: [u8], a: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if a > w.size || to.len > w.size - a { fail Damaged { at: a } }
+    let done: u64 = 0
+    while done < to.len {
+        let pos: u64 = a + done
+        let got: u64 = 0
+        let coming: bool = false
+        for p in w.pieces {
+            if pos < p.a || pos >= p.b { continue }
+            coming = true
+            if p.at <= pos { continue }
+            got = std.num.min(p.at - pos, to.len - done)
+            let from: u64 = p.mem.at + pos - p.a
+            let _ = std.slice.copy_bytes(mut to[done..done + got], w.mem.all[p.mem.arena].mem[from..from + got])
+            break
+        }
+        done += got
+        if got > 0 { continue }
+        if coming { w.work(w.patience)? } else { w.ask([(pos, a + to.len)])? }
+    }
+    // Don't let the others fill up in the meantime.
+    if w.pieces.len() > w.stay && std.perf.now_ns() - w.looked > 200_000 { w.work(0)? }
+}
+
+/// Lets go of everything but what came with opening it. Anything still on its way isn't wanted any more.
+fn Web.forget(mut w: Web) needs { std.os.Libc } {
+    if w.pieces.len() == w.stay { return }
+    for i in 0..LINES { if w.lines[i].doing != .Nothing { w.lines[i].hang_up() } }
+    while w.pieces.len() > w.stay { if (try w.pieces.pop()) is .Ok(p) { w.mem.give(p.mem) } }
+    w.have.clear()
+    for p in w.pieces { w.have.push((p.a, p.b)) }
+    w.have = joined(std.mem.take(mut w.have))
+}
+
+// What the reader sees.
+
+pub fn Source.none() -> Source { Source { disk: .None, web: .None, far: false, near: 0, opened: std.sync.next_unique_id() } }
+pub fn Source.file(move fd: std.os.Fd) -> Source { Source { disk: .Some(move fd), web: .None, far: false, near: 0, opened: std.sync.next_unique_id() } }
+fn Source.web(move w: Web) -> Source needs { std.os.Libc } {
+    let near: u64 = if w.pieces.len() > 0 { w.pieces[0].b } else { 0 }
+    let s: Source = Source { disk: .None, web: .Some(std.sync.Channel.new(1)), far: true, near, opened: std.sync.next_unique_id() }
+    s.put(move w)
+    s
+}
+fn Source.on(s: Source) -> bool { s.far || s.disk.is_some() }
+
+fn Source.take(s: Source) -> Web fails { std.os.Errno } {
+    let .Some(c) = s.web else { fail std.os.Errno { code: std.os.EBADF } }
+    c.recv() catch { _ => fail std.os.Errno { code: std.os.EINTR } }
+}
+
+fn Source.put(s: Source, move w: Web) needs { std.os.Libc } {
+    if s.web is .Some(c) {
+        match c.try_send(move w) { .Ok(_) => {}, .Err(.Full { item }) => { Web.close(move item) }, .Err(.Closed { item }) => { Web.close(move item) } }
+    } else { Web.close(move w) }
+}
+
+pub fn Source.close(move s: Source) needs { std.os.Libc } {
+    let Source { disk, web, .. } = move s
+    if move disk is .Some(fd) { std.os.close_quiet(move fd) }
+    if move web is .Some(c) { std.sync.Channel.close_drain(move c) { move w => Web.close(move w) } }
+}
+
+pub fn Source.size(s: Source) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    if s.disk is .Some(fd) { return std.sys.stat_size(fd.fstat()?).to_u64() }
+    let w: Web = s.take()?
+    let n: u64 = w.size
+    s.put(move w)
+    n
+}
+
+/// Whether all of the file came in when it was opened.
+fn Source.all_here(s: Source) -> bool needs { std.os.Libc } {
+    if !s.far { return true }
+    let w: Web = s.take() catch { _ => return false }
+    let all: bool = w.pieces.len() == 1 && w.pieces[0].b == w.size
+    s.put(move w)
+    all
+}
+
+/// Reads from a file on a disk, and says how much it got.
+///
+/// Some AMD processors copy out of the system's file cache eight times slower when the memory begins 1 to 31
+/// bytes further into its page than the bytes do in the file. That can't always be avoided, as when parts
+/// of a column are put one after another. Those go through a little memory that's lined up with the file.
+fn read_at(fd: std.os.Fd, mut to: [u8], at: u64) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    let n: u64 = to.len
+    let past: u64 = (Mem.addr(mut to[0..0], 0) % PAGE + PAGE - at % PAGE) % PAGE
+    if n < PAGE || past == 0 || past > 31 { return fd.pread(mut to, at)? }
+    let size: u64 = std.num.min(n, 65_536)
+    let mem: Vec<u8> = Vec.zeroed_u8(size + 64)
+    let skip: u64 = (at % 64 + 64 - Mem.addr(mut mem.slice_mut(0, 0), 0) % 64) % 64
+    let got: u64 = 0
+    while got < n {
+        let want: u64 = std.num.min(size, n - got)
+        let m: u64 = fd.pread(mut mem.slice_mut(skip, skip + want), at + got)?
+        let _ = std.slice.copy_bytes(mut to[got..got + m], mem[skip..skip + m])
+        got += m
+        if m < want { break }
+    }
+    got
+}
+
+/// Exactly these bytes of a file.
+pub fn Source.read(s: Source, mut to: [u8], at: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if s.disk is .Some(fd) {
+        let got: u64 = 0
+        let n: u64 = to.len
+        while got < n { let m: u64 = read_at(fd, mut to[got..n], at + got)?; if m == 0 { fail Damaged { at } }; got += m }
+        return
+    }
+    let w: Web = s.take()?
+    try { w.read(mut to, at)? } catch {
+        std.os.Errno { code } => { s.put(move w); fail std.os.Errno { code } },
+        Damaged { at: x } => { s.put(move w); fail Damaged { at: x } },
+    }
+    s.put(move w)
+}
+
+pub fn Source.fetch(s: Source, at: u64, size: u64) -> Vec<u8> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let raw: Vec<u8> = Vec.zeroed_u8(size)
+    s.read(mut raw.slice_mut(0, size), at)?
+    raw
+}
+
+/// Has the system fetch part of a file from the disk without waiting for it.
+fn Source.soon(s: Source, a: u64, b: u64) needs { Mem } { if s.disk is .Some(fd) { let _ = Mem.soon(fd.borrow().raw_fd(), a.to_i64(), (b - a).to_i64(), 3) } }
+
+/// Asks for bytes that will be read soon, all at once. Only matters far away.
+fn Source.ask(s: Source, want: Vec<(u64, u64)>) needs { std.os.Libc, Mem } fails { std.os.Errno } {
+    if !s.far { return }
+    let w: Web = s.take()?
+    try { w.ask(want)? } catch { std.os.Errno { code } => { s.put(move w); fail std.os.Errno { code } } }
+    s.put(move w)
+}
+
+/// Lets go of everything fetched since it was opened.
+pub fn Source.forget(s: Source) needs { std.os.Libc } {
+    if !s.far { return }
+    let w: Web = s.take() catch { _ => return }
+    w.forget()
+    s.put(move w)
+}
+
+/// Opens a recording by its web address.
+pub fn Part.far(url: str) -> Part needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } { Part.far_for(url, .None)? }
+
+fn Part.far_for(url: str, only: Option<Vec<str>>) -> Part needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let w: Web = Web.new(Address.read(url)?, Vec.new_linear<Trust>(), PATIENCE)
+    try { w.find()? } catch { std.os.Errno { code } => { Web.close(move w); fail std.os.Errno { code } } }
+    Part.from_for(Source.web(move w), only)?
+}
+
+/// Opens a file wherever it is: on a disk, or at a web address.
+pub fn Part.open(at: str) -> Part needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    if is_web(at) { Part.far(at)? } else { Part.load(at)? }
+}
+
+/// The same, but only for questions about readings on these paths, see `Part.load_for`.
+pub fn Part.open_for(at: str, paths: Vec<str>) -> Part needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    if is_web(at) { Part.far_for(at, .Some(paths.clone()))? } else { Part.load_for(at, paths)? }
+}
+
+/// Goes from one address to the next until there's a file.
+fn Web.find(mut w: Web) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, Mem } fails { std.os.Errno } {
+    for _ in 0..HOPS {
+        if w.at.safe && w.trust.len() == 0 { w.trust.push_linear(Trust.new()?) }
+        let why: i32 = std.os.EHOSTUNREACH
+        let answered: bool = false
+        let all: Vec<std.sys.SocketAddr> = addresses(w.at)?
+        for i in 0..all.len() {
+            w.others = i + 1 < all.len()
+            match try w.open(all[i]) {
+                .Ok(_) => { answered = true; break },
+                .Err(e) => { why = e.code },
+            }
+            // One that answers is the right one, whatever it says.
+            if !(why == std.os.EHOSTUNREACH || why == std.os.ENETUNREACH || why == std.os.ECONNREFUSED || why == std.os.ETIMEDOUT || why == std.os.ECONNRESET) { break }
+            for j in 0..LINES { w.lines[j].hang_up() }
+            for j in 0..w.pieces.len() { w.pieces[j].line = 0; w.pieces[j].tries = 0 }
+        }
+        if !answered { fail std.os.Errno { code: why } }
+        if w.moved == "" { return }
+        w.remember()
+        w.at = w.at.next(w.moved)?
+        w.turn += 1
+    }
+    fail std.os.Errno { code: std.os.ELOOP }
+}
+
+/// Every place on the network a server can be found.
+fn addresses(at: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.os.Errno } {
+    if (try std.sys.SocketAddr.parse_ip(at.name, at.port)) is .Ok(x) { return [x] }
+    let out: Vec<std.sys.SocketAddr> = []
+    for f in std.sys.Dns.resolve(at.name) catch { _ => fail std.os.Errno { code: std.os.EHOSTUNREACH } } { if (try std.sys.SocketAddr.parse_ip(f, at.port)) is .Ok(x) { out.push(x) } }
+    out
+}

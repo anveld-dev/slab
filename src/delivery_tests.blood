@@ -1,0 +1,327 @@
+/// A proof that nothing is missing has to hold for exactly the rows it was made for, whatever is done with the files.
+namespace slab
+
+/// A capture of the recording `run`, with rows at these times on two paths. The value of each is its time.
+fn captured(id: u64, level: str, times: Vec<i64>) -> Vec<u8> fails { Refused } {
+    let w: Writer = Writer.new(id, 4)
+    let r: Recording = Recording { app: "rig", name: "run", is_layout: false, notes: [("source", "test")] }
+    if level != "" { r.vouch(level, id, times.len(), "t") }
+    let _ = w.record(r, .None)?
+    for p in 0..2u64 {
+        let s: Schema = Schema.new(if p == 0 { "/a" } else { "/b" })
+        s.clock("t")
+        s.field("v", "", .I64)
+        let c: u32 = w.describe(s)?
+        let mine: Vec<u64> = [times[i].to_u64() for i in 0..times.len() if i % 3 == 0 == (p == 1)]
+        let i: u64 = 0
+        while i < mine.len() { let some: Vec<u64> = mine.slice(i, std.num.min(i + 3, mine.len())); let _ = w.add(c, [col(.I64, some), col(.I64, some)])?; i += 3 }
+    }
+    w.close()?
+    w.take()
+}
+
+fn upto(n: i64) -> Vec<i64> { [i for i in 1..n + 1] }
+
+/// Puts some of some files in another one.
+fn make_one(from: Vec<str>, to: str, spans: Vec<(i64, i64)>, w: Option<Choice>) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let parts: Vec<Part> = []
+    defer close_all(move parts)
+    for p in from { parts.push(Part.load(p)?) }
+    let (names, lanes) = everything_in(parts)
+    if w is .Some(x) { let _ = sift(parts, mut names, mut lanes, x)? }
+    let _ = make_files(mut parts, lanes, "t", [Make { path: to.clone(), names: move names, spans: spans.clone() }], false, false)?
+}
+
+struct WhatItSays { delivery: str, loss: str, times: Vec<i64> }
+
+/// What a file says of itself, and which times are in it, each as often as it's there.
+fn said_by(path: str) -> WhatItSays needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let parts: Vec<Part> = [Part.load(path)?]
+    defer close_all(move parts)
+    let p: view Part = parts[0]
+    let times: Vec<i64> = []
+    for k in p.o.blocks { if p.o.schemas[k.channel.to_u64()].is_delivered() { let c: Vec<Column> = p.everything(k)?; for i in 0..c[0].len() { times.push(c[0].bits(i).to_i64()) } } }
+    times.sort()
+    // The same is on disk, and reading several files at once says the same as reading one.
+    let (names, _) = everything_in(parts)
+    assert names[0].notes == p.o.recordings[0].notes
+    WhatItSays { delivery: p.o.recordings[0].delivery(), loss: p.o.recordings[0].loss(), times: move times }
+}
+
+fn WhatItSays.sure(s: WhatItSays) -> bool { s.delivery == "proven" && s.loss == "" }
+fn WhatItSays.doubtful(s: WhatItSays) -> bool { s.delivery == "unproven" && s.loss != "" }
+
+test "delivery: separate captures never become one, whatever their times are" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("delivery")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (a, b, plain, to, again): (str, str, str, str, str) = (d.join("a.slab")?, d.join("b.slab")?, d.join("plain.slab")?, d.join("to.slab")?, d.join("again.slab")?)
+        std.sys.Fs.write(a, captured(1, "proven", [1, 2])?)?
+        std.sys.Fs.write(plain, captured(3, "", [5, 6])?)?
+        let later: Vec<Vec<i64>> = [[8, 9], [3, 4]]
+        for times in later {
+            std.sys.Fs.write(b, captured(2, "proven", times)?)?
+            let orders1: Vec<Vec<str>> = [[a.clone(), b.clone()], [b.clone(), a.clone()]]
+            for pair in orders1 {
+                make_one(pair, to, [], .None)?
+                assert said_by(to)?.doubtful() && said_by(to)?.loss.contains("separate captures")
+                // Nothing done after that brings the proof back.
+                make_one([to.clone(), a.clone(), b.clone()], again, [], .None)?
+                assert said_by(again)?.doubtful()
+                make_one([to.clone()], again, [(1, 2)], .None)?
+                assert said_by(again)?.doubtful()
+            }
+        }
+        let orders2: Vec<Vec<str>> = [[a.clone(), plain.clone()], [plain.clone(), a.clone()]]
+        for pair in orders2 {
+            make_one(pair, to, [], .None)?
+            assert said_by(to)?.doubtful() && said_by(to)?.loss.contains("rows were added")
+        }
+        // Files that never claimed anything still don't.
+        make_one([plain.clone()], to, [(5, 5)], .None)?
+        assert said_by(to)?.delivery == "" && said_by(to)?.loss == ""
+        // A loss stays the first thing that's said, in any order.
+        let lossy: Writer = Writer.new(4, 4)
+        let _ = lossy.record(Recording { app: "rig", name: "run", is_layout: false, notes: [(DELIVERY_NOTE, "incomplete"), (LOSS_NOTE, "capture:lost")] }, .None)?
+        let s: Schema = Schema.new("/a")
+        s.clock("t")
+        s.field("v", "", .I64)
+        let _ = lossy.add(lossy.describe(s)?, [col(.I64, [20]), col(.I64, [20])])?
+        lossy.close()?
+        std.sys.Fs.write(b, lossy.take())?
+        let orders3: Vec<Vec<str>> = [[a.clone(), b.clone()], [b.clone(), a.clone()]]
+        for pair in orders3 {
+            make_one(pair, to, [], .None)?
+            assert said_by(to)?.delivery == "incomplete" && said_by(to)?.loss.contains("went missing")
+        }
+    }
+}
+
+test "delivery: leaving out a path takes the proof, and leaving out what was put next to it doesn't" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("delivery")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (a, less, tags, to): (str, str, str, str) = (d.join("a.slab")?, d.join("less.slab")?, d.join("tags.slab")?, d.join("to.slab")?)
+        std.sys.Fs.write(a, captured(1, "proven", upto(9))?)?
+        let w: Choice = Choice.new()
+        w.drop = ["/b"]
+        make_one([a.clone()], less, [], .Some(w))?
+        assert said_by(less)?.doubtful()
+        make_one([less.clone(), a.clone()], to, [], .None)?
+        assert said_by(to)?.sure()
+        // Another file about the same recording, with a row that's always true.
+        let x: Writer = Writer.new(2, 4)
+        let who: u32 = x.record(Recording { app: "rig", name: "run", is_layout: false, notes: [("by", "me")] }, .None)?
+        let s: Schema = Schema.new("/still")
+        s.recording = who
+        s.field("v", "", .I64)
+        let _ = x.add(x.describe(s)?, [col(.I64, [1])])?
+        x.close()?
+        std.sys.Fs.write(tags, x.take())?
+        let orders4: Vec<Vec<str>> = [[a.clone(), tags.clone()], [tags.clone(), a.clone()]]
+        for pair in orders4 {
+            make_one(pair, to, [], .None)?
+            assert said_by(to)?.sure()
+            let y: Choice = Choice.new()
+            y.drop = ["/still"]
+            make_one([to.clone()], less, [], .Some(y))?
+            assert said_by(less)?.sure()
+        }
+        // Dropping the clock makes the rows true the whole time, and then nobody can tell when they came.
+        let z: Choice = Choice.new()
+        z.drop_clocks = ["t"]
+        z.still = true
+        make_one([a.clone()], to, [], .Some(z))?
+        assert said_by(to)?.doubtful()
+    }
+}
+
+test "delivery: whatever is cut, left out, repeated or joined, a proof means that all of one capture is there" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("delivery")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let seed: u64 = 20261225
+        let (proven, doubtful): (u64, u64) = (0, 0)
+        for round in 0..60u64 {
+            let sizes: Vec<i64> = [(next_rand(mut seed) % 12).to_i64() + 1, (next_rand(mut seed) % 12).to_i64() + 1]
+            let pool: Vec<str> = []
+            for k in 0..2u64 {
+                let p: str = d.join("$round-c$k.slab")?
+                // The second one's times are its own, so that they show which rows it has.
+                let from: i64 = k.to_i64() * 100
+                std.sys.Fs.write(p, captured(k + 1, "proven", [from + t for t in upto(sizes[k])])?)?
+                pool.push(move p)
+            }
+            for step in 0..8u64 {
+                let from: Vec<str> = []
+                for _ in 0..1 + (next_rand(mut seed) % 3) { let i: u64 = if (next_rand(mut seed) % 3) == 0 { (next_rand(mut seed) % pool.len()) } else { (next_rand(mut seed) % 2) * (pool.len() - 1) }; from.push(pool[i].clone()) }
+                if (next_rand(mut seed) % 4) > 0 { from = [p.clone() for p in from if !p.ends_with("c1.slab")]; if from.is_empty() { from.push(pool[0].clone()) } }
+                let spans: Vec<(i64, i64)> = []
+                if (next_rand(mut seed) % 2) == 0 { let a: i64 = (next_rand(mut seed) % 12).to_i64(); spans.push((if a == 0 { std.i64.MIN } else { a }, if (next_rand(mut seed) % 2) == 0 { std.i64.MAX } else { a + (next_rand(mut seed) % 8).to_i64() })) }
+                let w: Option<Choice> = .None
+                if (next_rand(mut seed) % 5) == 0 { let c: Choice = Choice.new(); c.drop = ["/b"]; c.missing_ok = true; w = .Some(move c) }
+                let to: str = d.join("$round-$step.slab")?
+                let made: bool = try { make_one(from, to, spans, w)?; true } catch { Refused { .. } => false, _ => ? }
+                if !made { continue }
+                let s: WhatItSays = said_by(to)?
+                let there: Vec<i64> = []
+                for t in s.times { if !there.contains(t) { there.push(t) } }
+                if s.delivery == "proven" {
+                    proven += 1
+                    assert s.loss == ""
+                    assert there == upto(sizes[0]) || there == [100 + t for t in upto(sizes[1])]
+                } else { doubtful += 1; assert s.doubtful() }
+                pool.push(move to)
+            }
+        }
+        // Both have to come up, or this says little.
+        assert proven > 40 && doubtful > 100
+    }
+}
+
+test "delivery: a capture from before there were receipts counts if its own numbers add up" {
+    provide { std.os.Libc, Mem } {
+        // How many rows there are, what was noted, and whether that's enough.
+        let cases: Vec<(u64, Vec<(str, str)>, str)> = [
+            (4, [("received", "4"), ("rejected", "0"), (DELIVERY_NOTE, "proven")], "proven"),
+            (4, [("received", "5"), ("rejected", "1"), (DELIVERY_NOTE, "assumed")], "assumed"),
+            (3, [("received", "4"), ("rejected", "0"), (DELIVERY_NOTE, "proven")], "unproven"),
+            (4, [("received", "2"), ("rejected", "0"), (DELIVERY_NOTE, "proven")], "unproven"),
+            (4, [("received", "4"), ("rejected", "0"), ("received", "3"), (DELIVERY_NOTE, "proven")], "unproven"),
+            (4, [("received", "4"), ("rejected", "0"), (DELIVERY_NOTE, "proven"), (DELIVERY_NOTE, "assumed")], "unproven"),
+            (4, [("received", "x"), ("rejected", "0"), (DELIVERY_NOTE, "proven")], "unproven"),
+            (4, [(DELIVERY_NOTE, "proven")], "unproven"),
+            (4, [(LOSS_NOTE, "capture:partial")], "unproven"),
+        ]
+        for (rows, notes, want) in cases {
+            for twice in [false, true] {
+                let w: Writer = Writer.new(5, 4)
+                let _ = w.record(Recording { app: "rig", name: "run", is_layout: false, notes: notes.clone() }, .None)?
+                let s: Schema = Schema.new("/a")
+                s.clock(LOGGED)
+                s.field("v", "", .I64)
+                let c: u32 = w.describe(s)?
+                // Two halves, or the same times again in the second one, as after joining pieces that overlap.
+                let n: u64 = rows / 2
+                for (from, to) in [(0u64, n), (n, rows)] { let t: Vec<u64> = [if twice { x % 2 } else { x } for x in from..to]; let _ = w.add(c, [col(.I64, t), col(.I64, t)])? }
+                w.close()?
+                let p: Part = Part.new(w.take())?
+                defer Part.close(move p)
+                let r: view Recording = p.o.recordings[0]
+                assert r.delivery() == (if twice { "unproven" } else { want })
+                assert (r.loss() == "") == (r.delivery() != "unproven")
+            }
+        }
+    }
+}
+
+test "delivery: one recording under several numbers in a file is still one recording" {
+    provide { std.os.Libc, Mem } {
+        // What the second one has: which capture, or none, and how many rows.
+        let cases: Vec<(u64, u64, str)> = [(1, 2, "proven"), (2, 2, "unproven"), (0, 2, "unproven"), (0, 0, "proven"), (2, 0, "proven")]
+        for (capture, rows, want) in cases {
+            for reverse in [false, true] {
+                let w: Writer = Writer.new(5, 4)
+                for k in if reverse { [1u64, 0] } else { [0u64, 1] } {
+                    let r: Recording = Recording { app: "rig", name: "run", is_layout: false, notes: [("which", "$k")] }
+                    if k == 0 { r.vouch("proven", 1, 2, "t") } else if capture > 0 { r.vouch("proven", capture, 2, "t") }
+                    if k == 1 && capture > 0 && rows == 0 { r.notes = [n.clone() for n in r.notes if n.0 == "which"] }
+                    let s: Schema = Schema.new("/a")
+                    s.recording = w.record(r, .None)?
+                    s.clock("t")
+                    s.field("v", "", .I64)
+                    let c: u32 = w.describe(s)?
+                    if k == 0 || rows > 0 { let _ = w.add(c, [col(.I64, [k * 7, k * 7 + 1]), col(.I64, [0, 0])])? }
+                }
+                w.close()?
+                let p: Part = Part.new(w.take())?
+                defer Part.close(move p)
+                for r in p.o.recordings { if r.notes.any({ n => n == ("which", "0") }) { assert r.delivery() == want && (r.loss() == "") == (want == "proven") } }
+                let again: Opened = p.o.clone()
+                again.settle_claims(.None)
+                assert again.recordings == p.o.recordings
+            }
+        }
+    }
+}
+
+test "delivery: an unfinished file proves nothing, even with everything in it" {
+    provide { std.os.Libc, Mem } {
+        let f: Vec<u8> = captured(1, "proven", upto(9))?
+        let p: Part = Part.new(f.clone())?
+        defer Part.close(move p)
+        assert p.o.recordings[0].delivery() == "proven"
+        let q: Part = Part.new(f[0..f.len() - 9].to_vec())?
+        defer Part.close(move q)
+        assert !q.o.clean && q.o.recordings[0].delivery() == "unproven" && q.o.recordings[0].loss() != ""
+    }
+}
+
+test "delivery: listing blocks after an index failure cannot restore a raw delivery claim" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab-relisted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("piece.slab")?
+        let bytes = captured(1, "proven", upto(9))?
+        std.sys.Fs.write(path, bytes[0..bytes.len() - 9].to_vec())?
+        let p = Part.load(path)?
+        defer Part.close(move p)
+        assert !p.o.clean && p.o.recordings[0].delivery() == "unproven"
+        assert p.told[0].delivery() == "proven"
+        p.list_by_blocks()?
+        assert p.told[0].delivery() == "proven"
+        assert p.o.recordings[0].delivery() == "unproven"
+        assert p.o.recordings[0].loss() != ""
+    }
+}
+
+test "delivery: a receipt is read back exactly, and nothing else is one" {
+    let r: Receipt = Receipt { capture: std.u64.MAX, level: "assumed", of: 9, rows: 3, clock: "a clock, 1", spans: [(std.i64.MIN, -5), (-3, 7), (9, std.i64.MAX)] }
+    assert r.text() == "1 18446744073709551615 assumed 9 3 ..-5,-3..7,9.. a clock, 1"
+    assert Receipt.read(r.text()) == .Some(r.clone())
+    r.spans.clear()
+    assert Receipt.read(r.text()) == .Some(r.clone()) && !r.whole()
+    let bad: Vec<str> = ["", "1", "2 1 proven 9 9 .. t", "1 1 certain 9 9 .. t", "1 1 proven 0 0 .. t", "1 1 proven 9 9 5..4 t", "1 1 proven 9 9 1..5,5..6 t", "1 1 proven 09 9 .. t", "1 1 proven 9 9 1..2..3 t", "1 1 proven 9 9 .. ", "1 -1 proven 9 9 .. t", "1 1 proven 9 9 0..99999999999999999999 t"]
+    for s in bad { assert Receipt.read(s).is_none() || s == "1 1 proven 9 9 .. " }
+    // Too much to count is no proof either.
+    let x: Receipt = Receipt { capture: 1, level: "proven", of: 9, rows: std.u64.MAX, clock: "t", spans: [ALL_TIME] }
+    assert tally([x.clone(), x]) is .Not(_)
+}
+
+test "delivery: MCAP counts a repeated capture once without confusing files that share an ID" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let d = std.r#test.TempDir.with_prefix("mcap-repeated-capture")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = d.join("repeated.mcap")?
+        let back = d.join("again.slab")?
+        let a = captured(44, "proven", upto(6))?
+        std.sys.Fs.write(d.join("a.slab")?, a)?
+        let parts: Vec<Part> = [Part.load(d.join("a.slab")?)?, Part.new(a.clone())?]
+        defer close_all(move parts)
+        let saved = slab.mcap.save(parts, path)?
+        assert saved.rows == 6
+        let _ = slab.mcap.import_file(path, back, 77)?
+        let got = said_by(back)?
+        assert got.sure() && got.times == upto(6)
+        // Identical file id, row count and channel names, different bytes.
+        parts.push(Part.new(captured(44, "proven", [7,8,9,10,11,12])?)?)
+        let second = d.join("unrelated.mcap")?
+        let also = slab.mcap.save(parts, second)?
+        assert also.rows == 12
+        let other = d.join("all.slab")?
+        let _ = slab.mcap.import_file(second, other, 78)?
+        let joined = said_by(other)?
+        assert joined.doubtful() && joined.times == upto(12)
+        // A front index changes physical offsets and the length on disk.
+        let packed = seal_front(a)?
+        std.sys.Fs.write(d.join("sealed.slab")?, packed)?
+        let sealed: Vec<Part> = [Part.load(d.join("sealed.slab")?)?, Part.load(d.join("sealed.slab")?)?]
+        defer close_all(move sealed)
+        assert slab.mcap.save(sealed, d.join("sealed.mcap")?)?.rows == 6
+        // Ordinary data without delivery assertions keeps the original MCAP multiplicity.
+        let plain = captured(44, "", upto(5))?
+        let raw: Vec<Part> = [Part.new(plain.clone())?, Part.new(move plain)?]
+        defer close_all(move raw)
+        assert slab.mcap.save(raw, d.join("raw.mcap")?)?.rows == 10
+    }
+}

@@ -1,0 +1,429 @@
+/// What anyone who looks at some signals of a recording should know about where their rows are from, going by what's in
+/// the files now and what `import_note.blood` has noted.
+///
+/// Whether an import is about this recording is worked out here and nowhere else. A check, a case, a replay, the library, a
+/// comparison and the window all ask `Regard`. It isn't worked out when something's imported: someone can give a trace the
+/// name of any run, or put it next to one and then combine it with another.
+///
+/// Each signal has to show that by itself: at least one of its own rows has to be from while the recording ran. That there's
+/// something else in the import from then says nothing about a signal that has nothing. `import_ran.blood` has when it ran.
+namespace slab
+
+/// A signal. `mine` are the imports that it has rows from, `made` what was calculated from imports, and `sources` the
+/// imports that all of those go back to. `kin` has the imports that each of its channels has counts of. `spots` is where the
+/// rows are from in time.
+struct Rests { path: str, field: str, mine: Vec<u64>, made: Vec<u64>, sources: Vec<Spring>, kin: Vec<Vec<u64>>, spots: Vec<Placed> }
+
+/// Whether some rows that a signal has from an import, or from what was calculated from one, are from while the recording ran.
+/// `inside` if any are, and `outside` if any aren't. `early` rows are only here because they still held when a cut started.
+/// `seen` if something was recorded close to one that's inside. `between` if one that's outside could be from a pause.
+struct Placed { number: u64, early: bool, inside: bool, outside: bool, ran: Ran, seen: bool = false, between: bool = false }
+
+/// `see` takes every channel of the recording, and then `look` finds out when the rows are from.
+pub struct Regard {
+    on: Vec<Rests>
+    who: Recording
+    /// Whether some of the rows were recorded.
+    recorded: bool
+    /// When the recording ran, and whether there's something recorded that's on no clock that says so.
+    ran: Vec<Ran>, adrift: bool
+    /// Whether anyone has looked, and could read it all. Until then nobody knows when any of it is from.
+    looked: bool
+    /// Whether everything that a rule judged rests on rows from another time. `Bound.as_of` finds out.
+    idle: bool = false
+}
+
+/// `on` are the paths and fields that matter. Any field of a path will do if it's empty.
+pub fn Regard.new(who: Recording, on: Vec<(str, str)>) -> Regard { Regard { on: [Rests.new(x.0, x.1) for x in on], who: who.clone(), recorded: false, ran: [], adrift: false, looked: false } }
+
+fn Rests.new(path: str, field: str) -> Rests { Rests { path: path.clone(), field: field.clone(), mine: [], made: [], sources: [], kin: [], spots: [] } }
+
+/// Starts again with another signal of the same recording. When that ran is still known.
+fn Regard.turn_to(mut g: Regard, path: str, field: str) { g.on = [Rests.new(path, field)]; g.recorded = false }
+
+/// Signals with the same key have the same to say about them.
+fn Regard.key(g: Regard) -> str {
+    let strays: str = std.text.join([x.text.clone() for x in g.strays()], " ")
+    "${g.recorded} ${std.text.join(["${is_timing(x.path)} ${x.mine} ${x.made} ${[s.text() for s in x.sources]} ${x.kin} ${[(s.outside, s.seen) for s in x.spots]} ${if x.guessed() is .Some(_) { x.path } else { "" }}" for x in g.on], "/")} $strays"
+}
+
+fn Rests.is_in(x: Rests, s: Schema) -> bool { s.role == READINGS && x.path == s.path && (x.field == "" || s.find(x.field).is_some()) }
+
+pub fn Regard.see(mut g: Regard, s: Schema) {
+    for x in mut g.on {
+        if !x.is_in(s) { continue }
+        let .Some(n) = s.import_number() else { g.recorded = true; continue }
+        if s.is_imported() { add_number(mut x.mine, n) } else { add_number(mut x.made, n) }
+        let from: Vec<Spring> = g.who.sources_of(s, x.field)
+        for y in from { if !x.sources.contains(y) { x.sources.push(y) } }
+        let kin: Vec<u64> = counts_in(from)
+        if !x.kin.contains(kin) { x.kin.push(move kin) }
+    }
+}
+
+/// The imports that something is a count of, in order.
+fn counts_in(all: Vec<Spring>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in all { if x.nature is .Count | .Tally { add_number(mut out, x.import) } }
+    out.sort()
+    out
+}
+
+/// Whether a channel has rows with a time that were recorded, or calculated from ones that were.
+fn Schema.is_first_hand(s: Schema) -> bool { s.role == READINGS && s.clocks > 0 && s.note(BEFORE).is_none() && !s.rests_on_import() }
+
+/// Finds out when the recording ran, and when the rows of the signals are from. `at` has the part and number of every channel
+/// it has in some files. Only what's been imported needs this, so nothing is read for anything else.
+pub fn Regard.look(mut g: Regard, parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) needs { std.os.Libc, Mem } {
+    if !g.is_brought() { return }
+    g.look_when(parts, at, mut kit)
+    g.look_where(parts, at, mut kit)
+}
+
+/// The first half of that. It's the same for every signal.
+fn Regard.look_when(mut g: Regard, parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) needs { std.os.Libc, Mem } {
+    g.looked = false
+    let mine: Vec<(u64, u64)> = [x for x in at if parts[x.0].o.schemas[x.1].is_first_hand() && !parts[x.0].by_channel[x.1].is_empty()]
+    g.adrift = mine.any({ x => parts[x.0].o.schemas[x.1].unix_clocks().is_empty() })
+    g.ran = ran_in(parts, mine, mut kit) catch { std.os.Errno { .. } | Damaged { .. } => { kit = Kit.new(); return } }
+    g.looked = true
+}
+
+/// The second half. `at` can be only the channels that have the signals.
+fn Regard.look_where(mut g: Regard, parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) needs { std.os.Libc, Mem } {
+    let all: Vec<Rests> = std.mem.take(mut g.on)
+    for x in mut all {
+        for (p, c) in at {
+            let s: view Schema = parts[p].o.schemas[c]
+            if !x.is_in(s) { continue }
+            let .Some(n) = s.import_number() else { continue }
+            for k in s.unix_clocks() {
+                let .Some(r) = g.ran_for(n, s.fields[k].name) else { continue }
+                let spot: Placed = Placed { number: n, early: s.note(BEFORE).is_some(), inside: false, outside: false, ran: move r }
+                parts[p].place(c, k, s.find(x.field), mut spot, mut kit) catch { std.os.Errno { .. } | Damaged { .. } => { g.looked = false; kit = Kit.new() } }
+                if spot.inside || spot.outside { x.spots.push(move spot) }
+            }
+        }
+    }
+    g.on = move all
+}
+
+/// Finds out whether any rows of a channel that have something in `field` are from while `x.ran` ran, and whether any aren't.
+/// The index is often enough to say so.
+fn Part.place(p: Part, channel: u64, clock: u64, field: Option<u64>, mut x: Placed, mut kit: Kit) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    for b in p.by_channel[channel] {
+        if x.inside && x.outside && x.seen { return }
+        let k: Block = p.o.blocks[b]
+        if k.rows == 0 || p.o.all_null(k, clock) || (field is .Some(f) && p.o.all_null(k, f)) { continue }
+        if p.o.range(k, clock) is .Some(r) {
+            let (from, to): (i64, i64) = (r.1.to_i64(), r.2.to_i64())
+            // There's a row at both ends.
+            if x.ran.has_all(from, to) && (x.seen || x.ran.pause == 0 || x.ran.saw(from) || x.ran.saw(to)) { x.inside = true; x.seen = true; continue }
+            if x.ran.has_none(from, to) { x.put(from); x.put(to); continue }
+        }
+        for t in p.moments_of(k, clock, field, mut kit)? { x.put(t) }
+    }
+}
+
+/// Takes in a row from that moment.
+fn Placed.put(mut x: Placed, t: i64) {
+    if x.ran.has_all(t, t) { x.inside = true; x.seen = x.seen || x.ran.saw(t); return }
+    x.outside = true
+    if x.ran.all.len() > 1 { let (from, to) = x.ran.ends(); x.between = x.between || (from < t && t < to) }
+}
+
+/// When the recording ran, for the import with this number, on `clock`. If nothing was recorded on that one, it's only when
+/// it ran on all of the others: they can disagree, and nothing says which is right. Then there may be no such time, and the
+/// name is empty. Nothing if there's nothing to go by.
+fn Regard.ran_for(g: Regard, number: u64, clock: str) -> Option<Ran> {
+    let noted: Vec<Ran> = [w.ran() for a in g.who.asides(number) if a is .During(w)]
+    // Without anything recorded, there's still the recording that it was put next to.
+    let all: Vec<Ran> = if g.ran.is_empty() && !g.adrift { noted.clone() } else { g.ran.clone() }
+    if all.is_empty() { return .None }
+    if all.any({ r => r.clock == clock }) { all.retain { r => r.clock == clock } }
+    // If this is only a part of that recording, it's still about all of it.
+    let out: Ran = all[0].within(noted)
+    for i in 1..all.len() { out = out.shared(all[i].within(noted)) }
+    .Some(out)
+}
+
+/// The one of `all` that this is a part of, or itself.
+fn Ran.within(r: Ran, all: Vec<Ran>) -> Ran {
+    for x in all { if x.clock == r.clock && r.all.all({ y => x.has_all(y.0, y.0) && x.has_all(y.1, y.1) }) { return Ran { seen: if x.seen.is_empty() { r.seen.clone() } else { x.seen.clone() }, ..x.clone() } } }
+    r.clone()
+}
+
+/// Some signals of a recording in some files, as `everything_in` gives them. It hasn't looked when anything is from, which
+/// makes no difference to how rows of one moment go together.
+fn regard_of(names: Vec<Recording>, lanes: Vec<Lane>, who: u64, on: Vec<(str, str)>) -> Regard {
+    let g: Regard = Regard.new(names[who], on)
+    for l in lanes { if l.to.recording.to_u64() == who { g.see(l.to) } }
+    g
+}
+
+/// The same, and it has looked.
+pub fn regard_in(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>, who: u64, on: Vec<(str, str)>, mut kit: Kit) -> Regard needs { std.os.Libc, Mem } {
+    let g: Regard = regard_of(names, lanes, who, on)
+    g.look(parts, places_of(lanes, who), mut kit)
+    g
+}
+
+/// Where the channels of a recording are.
+fn places_of(lanes: Vec<Lane>, who: u64) -> Vec<(u64, u64)> { [(l.part, l.channel) for l in lanes if l.to.recording.to_u64() == who] }
+
+/// Whether any of the rows were imported, or calculated from ones that were.
+pub fn Regard.is_brought(g: Regard) -> bool { g.on.any({ x => !x.mine.is_empty() || !x.made.is_empty() }) }
+/// Whether all of them were.
+pub fn Regard.is_all_brought(g: Regard) -> bool { g.is_brought() && !g.recorded }
+
+/// The imports that any of the rows go back to, and what was calculated from them.
+fn Regard.imports(g: Regard) -> Vec<u64> { let out: Vec<u64> = []; for x in g.on { for n in x.mine { add_number(mut out, n) }; for s in x.sources { add_number(mut out, s.import) } }; out }
+fn Regard.made(g: Regard) -> Vec<u64> { let out: Vec<u64> = []; for x in g.on { for n in x.made { add_number(mut out, n) } }; out }
+
+/// Every import that any of the rows go back to, once, with the most that it has to do with them.
+fn Regard.sources(g: Regard) -> Vec<Spring> {
+    let out: Vec<Spring> = []
+    for x in g.on { for s in x.sources { if !out.contains(s) { out.push(s) } } }
+    out
+}
+
+/// The imports with too many names that have no signal for one of these. Theirs may be among the spans that got none.
+/// Each signal has to have one: another from the same import says nothing about it. That goes for an import whose rows
+/// were left out of this file as well.
+fn Regard.unlisting(g: Regard) -> Vec<u64> {
+    let some: Vec<u64> = [n for n in g.who.noted() if g.who.asides(n).any({ a => a is .Unlisted(_) }) && !g.who.asides(n).any({ a => a is .Of(_) })]
+    let out: Vec<u64> = []
+    for x in g.on {
+        if !is_timing(x.path) && !x.sources.any({ s => s.nature != .Value }) { continue }
+        for n in some { if !x.mine.contains(n) && !x.sources.any({ s => s.import == n }) { add_number(mut out, n) } }
+    }
+    out
+}
+
+/// Something to say about imported rows. `doubts` if it means that nobody can say that something never happened.
+@derive(Eq)
+struct Remark { text: str, doubts: bool }
+
+fn unlisted(n: u64) -> Remark { Remark { text: "An import has $n spans without a signal in /otel/timing, because it has too many names. Some may belong here. Import one trace at a time with --trace, or look in /otel/spans.", doubts: true } }
+/// `what` of an import are all from another time than the recording, or some of them are.
+fn none_of(what: str, ran: str) -> Remark { Remark { text: "None of $what is from while this recording ran${if ran == "" { ". Its own clocks disagree about when that was, and none of them is the import's" } else { ", which was $ran" }}. Its clock may differ, or it's about another run.", doubts: true } }
+fn some_of(what: str, ran: str) -> Remark { Remark { text: "$what of an import are from before or after this recording ran, which was $ran.", doubts: false } }
+
+fn Aside.remark(a: Aside) -> Option<Remark> {
+    match a {
+        .Apart { out, all, from, to } => { let ran: str = "${show_time(from, UNIX)} to ${show_time(to, UNIX)}"; if out == 0 { .None } else if out >= all { .Some(none_of("an import", ran)) } else { .Some(some_of("$out of $all spans, events and log records", ran)) } },
+        .Unlisted(n) => .Some(unlisted(n)),
+        .Unclear => .Some(Remark { text: "This version can't read what was noted about an import.", doubts: true }),
+        _ => .None,
+    }
+}
+
+const STRETCH: str = "An import here was cut to a stretch of time. A span is only in the stretch that it started in, so one that was already going on may be missing."
+const OLDER_IMPORT: str = "An older version imported this, and didn't note when it's from or what it left out. So nothing shows whether it's all here, or about this recording. Import it again."
+const TIMELESS: str = "Nothing that was recorded here is on a clock that counts from 1970, so nobody can tell whether an import is from while it ran."
+const UNREAD: str = "It couldn't be read when the imported rows are from, so nothing shows whether they're about this recording."
+
+const OFF: str = " It may also be from a time when nothing was recorded, and then nothing shows that the recorder was on. Something that's recorded every second would show it."
+/// `ran` is when the recording did.
+fn idle(ran: str) -> Remark { Remark { text: "Every reading that was judged rests on imported rows from before or after this recording ran, which was $ran. Those from while it ran weren't judged, such as because a gate was shut.", doubts: true } }
+/// All rows that count are from silences that were only taken for part of the run.
+fn guessed(path: str, pause: u64) -> Remark { Remark { text: "What an import has for $path is only from silences in this recording. Silences of up to ${show_length(pause.to_i64())} are usual here, so they're taken for part of the run. If the recorder was off just then, this says nothing about it.", doubts: false } }
+
+/// Something that has nothing from while the recording ran, which is what `ran` is.
+struct Stray { text: str, ran: Ran }
+
+/// Every signal here, or anything one was calculated from, that has nothing from while the recording ran. That goes for each
+/// import by itself: a trace that fits doesn't make up for another that doesn't.
+fn Regard.strays(g: Regard) -> Vec<Stray> {
+    let out: Vec<Stray> = []
+    for x in g.on {
+        for s in x.spots { if !s.inside && x.counts(s) && !x.spots.any({ y => y.number == s.number && y.early == s.early && y.ran.clock == s.ran.clock && y.inside }) { let y: Stray = g.stray(x.path, s.number, s.ran); if s.between { y.text.push(OFF) }; out.push(move y) } }
+        // Without a time, or without a single value, it's about all of the import.
+        for n in x.unplaced() { for a in g.who.asides(n) { if a is .Went(w) { g.missed(x.path, n, w, mut out) } } }
+        for n in x.made { for a in g.who.asides(n) { if a is .Basis(w) { g.missed("", n, w, mut out) } } }
+    }
+    out
+}
+
+/// The longest silence that's taken for part of the run, if one of the imports has nothing but rows from those.
+fn Rests.guessed(x: Rests) -> Option<u64> {
+    for s in x.spots { if s.inside && !x.spots.any({ y => y.number == s.number && y.inside && y.seen }) { return .Some(s.ran.pause) } }
+    .None
+}
+
+/// Whether some of the rows are from before or after the recording ran, and when that was.
+fn Regard.apart(g: Regard) -> Option<Ran> { for x in g.on { for s in x.spots { if s.outside { return .Some(s.ran.clone()) } } }; .None }
+
+/// Whether the first signal has rows from before or after the recording ran.
+fn Regard.is_spread(g: Regard) -> bool { g.on[0].spots.any({ s => s.outside }) }
+
+/// The imports that it has rows from, but none that has a time and a value.
+fn Rests.unplaced(x: Rests) -> Vec<u64> { [n for n in x.mine if !x.spots.any({ s => s.number == n })] }
+
+/// Rows that were cut off only count if there are no others. A check doesn't look at them when it has better ones.
+fn Rests.counts(x: Rests, s: Placed) -> bool { !s.early || !x.spots.any({ y => y.number == s.number && !y.early }) }
+
+/// Adds what was at the moments in `w`, if none of them is from while the recording ran.
+fn Regard.missed(g: Regard, path: str, number: u64, w: Went, mut out: Vec<Stray>) { if g.ran_for(number, w.clock) is .Some(r) { if !w.meets(r) { out.push(g.stray(path, number, r)) } } }
+
+/// Someone should know whether it's only this signal, or all of the import.
+fn Regard.stray(g: Regard, path: str, number: u64, r: Ran) -> Stray {
+    let all: bool = g.who.asides(number).any({ a => a is .Went(w) && !w.meets(r) })
+    let what: str = if all { "an import" } else if path == "" { "one signal that this was calculated from" } else { "what an import has for $path" }
+    Stray { text: none_of(what, r.show()).text, ran: r.clone() }
+}
+
+/// What to say about a signal that has some rows from while the recording ran, and some that aren't.
+fn Regard.partly(g: Regard, x: Rests, s: Placed) -> Option<Remark> {
+    if !s.outside || !x.counts(s) { return .None }
+    // The importer has counted everything. That's no help if what's here ran at another time.
+    for a in g.who.asides(s.number) { if a is .Apart { from, to, .. } { if s.inside && (from, to) == s.ran.ends() { return a.remark() } } }
+    .Some(some_of("Some rows", s.ran.show()))
+}
+
+/// Everything there is to say about these rows.
+fn Regard.remarks(g: Regard) -> Vec<Remark> {
+    let out: Vec<Remark> = []
+    if !g.looked { add_remark(mut out, Remark { text: UNREAD, doubts: true }) }
+    for n in g.imports() {
+        let all: Vec<Aside> = g.who.asides(n)
+        if !all.any({ a => a is .Went(_) }) { add_remark(mut out, Remark { text: OLDER_IMPORT, doubts: true }) }
+        for a in all { if a is .Unclear { if a.remark() is .Some(x) { add_remark(mut out, x) } } }
+        // Nothing here was recorded, and only the ends of what it was put next to are noted. There may have been a pause.
+        if g.ran.is_empty() && !g.adrift && all.any({ a => a is .Apart { .. } }) && !all.any({ a => a is .During(_) }) { add_remark(mut out, Remark { text: OLDER_IMPORT, doubts: true }) }
+    }
+    if g.adrift && g.ran.is_empty() { add_remark(mut out, Remark { text: TIMELESS, doubts: true }) }
+    for s in g.strays() { add_remark(mut out, Remark { text: s.text.clone(), doubts: true }) }
+    if g.idle { if g.apart() is .Some(r) { add_remark(mut out, idle(r.show())) } }
+    if out.is_empty() { for x in g.on {
+        if x.guessed() is .Some(n) { add_remark(mut out, guessed(x.path, n)) }
+        for s in x.spots { if g.partly(x, s) is .Some(r) { add_remark(mut out, r) } }
+    } }
+    for n in g.made() {
+        let all: Vec<Aside> = g.who.asides(n)
+        if !all.any({ a => a is .Of(_) }) { add_remark(mut out, Remark { text: OLDER_IMPORT, doubts: true }) }
+        for a in all { if a.remark() is .Some(x) { add_remark(mut out, x) } }
+    }
+    for n in g.unlisting() { for a in g.who.asides(n) { if a is .Unlisted(x) { add_remark(mut out, unlisted(x)) } } }
+    if g.is_short() { out.push(Remark { text: STRETCH, doubts: false }) }
+    out
+}
+
+fn add_remark(mut to: Vec<Remark>, x: Remark) { if !to.contains(x) { to.push(x.clone()) } }
+
+/// Whether part of an import is known to be missing, or could be. A receipt shows when all pieces are back together.
+fn Regard.is_short(g: Regard) -> bool {
+    let all: Vec<u64> = g.imports()
+    all.append_cloned(g.made())
+    for n in all { if g.who.asides(n).any({ a => a is .Cut }) { if g.who.receipt_for(n) is .Some(r) { if r.whole() { continue } }; return true } }
+    false
+}
+
+/// Why these signals can't show that something never happened, or nothing.
+pub fn Regard.doubt(g: Regard) -> str { if !g.is_brought() { return "" }; for x in g.remarks() { if x.doubts { return x.text.clone() } }; "" }
+
+/// What to say next to anything that's said about these signals.
+pub fn Regard.says(g: Regard) -> Vec<str> {
+    if !g.is_brought() { return [] }
+    let out: Vec<str> = [IMPORTED]
+    for x in g.remarks() { out.push(x.text.clone()) }
+    out
+}
+
+/// What to note on something that's calculated from these signals. `as_is` if it's one of them and nothing else. `at` is the
+/// same as for `look`.
+fn Regard.passes_on(g: Regard, as_is: bool, parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) -> Vec<Aside> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<Aside> = []
+    for s in g.sources() { out.push(.Of(Spring { import: s.import, nature: if s.nature is .Tally && !as_is { .Count } else { s.nature } })) }
+    for n in g.unlisting() { for a in g.who.asides(n) { if a is .Unlisted(_) { out.push(a.clone()) } } }
+    for n in g.made() { for a in g.who.asides(n) { if a is .Unlisted(_) | .Unclear | .Apart { .. } | .Basis(_) { out.push(a.clone()) } } }
+    if g.is_short() { out.push(.Cut) }
+    // It's about both then, and nothing that's added later changes when each was.
+    if g.recorded { for s in g.strays() { let (from, to) = if s.ran.all.is_empty() { g.ran[0].ends() } else { s.ran.ends() }; out.push(.Apart { out: 1, all: 1, from, to }) } }
+    for x in g.on {
+        for w in move x.moments(parts, at, mut kit)? { out.push(.Basis(move w)) }
+        for n in x.unplaced() { for a in g.who.asides(n) { if a is .Went(w) { out.push(.Basis(w.clone())) } } }
+    }
+    out
+}
+
+/// When a signal has rows that go back to an import, for each channel and clock.
+fn Rests.moments(x: Rests, parts: Vec<Part>, at: Vec<(u64, u64)>, mut kit: Kit) -> Vec<Went> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let out: Vec<Went> = []
+    for (p, c) in at {
+        let s: view Schema = parts[p].o.schemas[c]
+        if !x.is_in(s) || s.import_number().is_none() { continue }
+        for k in s.unix_clocks() {
+            let all: Vec<(i64, i64)> = []
+            for b in parts[p].by_channel[c] { for t in parts[p].moments_of(parts[p].o.blocks[b], k, s.find(x.field), mut kit)? { all.push((t, t)) } }
+            if !all.is_empty() { out.push(Went.new(s.fields[k].name, move all)) }
+        }
+    }
+    out
+}
+
+/// What several rows at one moment mean, for someone who has the values but not where each is from.
+@derive(Copy, Eq)
+pub enum Together {
+    /// The last one counts, as for anything that was recorded.
+    Last
+    /// Each is something that happened.
+    Each
+    /// Each is a count by another import, and they may or may not have counted the same things.
+    Counts
+    /// The same, but what was calculated from them doesn't add up when they do.
+    Unlike
+    /// Some were recorded and some imported, and nothing says which are which.
+    Mixed
+}
+
+pub fn Regard.together(g: Regard) -> Together {
+    if !g.is_brought() { return .Last }
+    if g.recorded { return .Mixed }
+    if !g.on.any({ x => x.kin.len() > 1 }) { return .Each }
+    if g.sources().any({ s => !(s.nature is .Tally) }) || g.on.any({ x => x.kin.any({ k => k.len() != 1 }) }) { .Unlike } else { .Counts }
+}
+
+/// The same as the recording's own answer about delivery, but a proof for what was captured says nothing about what was
+/// imported next to it. If the readings were captured and only a gate wasn't, an assumption about them still matters most.
+pub fn Regard.delivery(g: Regard, own: str) -> str { if g.is_brought() && (own is "" | "proven" || (own == "assumed" && g.is_all_brought())) { BROUGHT } else { own.clone() } }
+
+/// What to say about how some readings were delivered. `delivery` is what the recording says of its messages.
+pub fn Regard.caution(g: Regard, delivery: str) -> str {
+    let all: Vec<str> = if delivery == "assumed" && !g.is_all_brought() { [ASSUMPTION] } else { [] }
+    for s in g.says() { all.push(s.clone()) }
+    std.text.join(all, " ")
+}
+
+// ---- When only a part of some files is kept ----
+
+/// Notes when all of a recording ran, for imports that are left in a part of it. A signal's rows can be from before or after
+/// that part, and nothing else would show that they still go together. `kept` is whether a recording has any recorded rows
+/// left: a trace by itself isn't about any run.
+fn note_during(parts: Vec<Part>, lanes: Vec<Lane>, cut: bool, kept: Vec<bool>, mut names: Vec<Recording>, mut kit: Kit) needs { std.os.Libc, Mem } {
+    for i in 0..names.len() {
+        let noted: Vec<u64> = names[i].noted()
+        if names[i].is_layout || !kept[i] || noted.is_empty() { continue }
+        let (all, left) = before_and_after(parts, lanes, i)
+        if !cut && all.len() == left.len() { continue }
+        let g: Regard = Regard.new(names[i], [])
+        g.look_when(parts, all, mut kit)
+        // What can't be read stays out of it. A check is unsure then.
+        if !g.looked { continue }
+        for n in noted { for r in g.ran { names[i].note_import(n, .During(Went.of(r.within([w.ran() for a in g.who.asides(n) if a is .During(w)])))) } }
+    }
+}
+
+/// Where the recorded channels of a recording are in these files, and which of them stay.
+fn before_and_after(parts: Vec<Part>, lanes: Vec<Lane>, number: u64) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let (all, left): (Vec<(u64, u64)>, Vec<(u64, u64)>) = ([], [])
+    for p in 0..parts.len() {
+        let o: view Opened = parts[p].o
+        let stay: Vec<bool> = Vec.filled(o.schemas.len(), false)
+        for l in lanes { if l.part == p && l.to.role != DEFINITIONS && l.to.recording.to_u64() == number { stay[l.channel] = true } }
+        // The same recording can be in a file more than once.
+        let same: Vec<u32> = [o.schemas[c].recording for c in 0..stay.len() if stay[c]]
+        for c in 0..stay.len() { if o.schemas[c].is_first_hand() && same.contains(o.schemas[c].recording) { all.push((p, c)); if stay[c] { left.push((p, c)) } } }
+    }
+    (move all, move left)
+}

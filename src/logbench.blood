@@ -1,0 +1,94 @@
+namespace slab.bench
+
+fn cpu() -> u64 needs { std.sys.HostTelemetry } { std.sys.HostTelemetry.sample().proc_cpu_ns }
+
+/// log LOG.bin OUT row|batch [REPEATS [DEPTH [BATCH_SIZE [buffered]]]]
+fn log(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Random, std.tasks.Tasks, std.sys.Clock, std.sys.HostTelemetry } fails { std.sys.IoError, slab.Damaged, slab.Refused, std.os.Errno, std.Malformed, std.Overflow } {
+    let src: Vec<Source> = parse(std.sys.Fs.read(a[1])?)?
+    let repeat: u64 = if a.len() > 4 { std.num.parse_u64(a[4])? } else { 1 }
+    let depth: u64 = if a.len() > 5 { std.num.parse_u64(a[5])? } else { 1 }
+    let batch: u64 = if a.len() > 6 { std.num.parse_u64(a[6])? } else { 1000 }
+    let buffered: bool = a.len() >= 8 && a[7] == "buffered"
+    let limit: u64 = if a.len() == 9 { std.num.parse_u64(a[8])? * 1_000_000 } else { slab.WAITING }
+    if src.len() == 0 || batch == 0 || repeat == 0 || (a[3] != "row" && a[3] != "batch") { fail slab.Refused { why: "log LOG.bin OUT row|batch [REPEATS [DEPTH [BATCH_SIZE [buffered]]]]" } }
+    let schemas: Vec<slab.Schema> = []
+    for s in src {
+        let d: slab.Schema = slab.Schema.new(s.path)
+        d.clock(s.cols[0].name)
+        for k in 1..s.cols.len() { d.field(s.cols[k].name, "", s.cols[k].kind) }
+        schemas.push(move d)
+    }
+    let order: Vec<(i64, u64)> = []
+    for c in 0..src.len() {
+        for j in 0..src[c].rows { order.push((std.bytes.load_u64_le(src[c].cols[0].data, j * 8).to_i64(), (c << 32) | j)) }
+    }
+    if order.is_empty() { fail slab.Refused { why: "empty log" } }
+    order.sort_by { x, y => if x.0 == y.0 { x.1.cmp(y.1) } else { x.0.cmp(y.0) } }
+    let start_cpu: u64 = cpu()
+    let t: u64 = std.perf.now_ns()
+    let fd: std.os.Fd = std.os.open(a[2], std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 420)?
+    defer std.os.close_quiet(move fd)
+    let calls: Vec<u32> = []
+    let buffers: Vec<Vec<u64>> = []
+    for s in src { buffers.push(Vec.filled(s.cols.len(), 0)) }
+    let id = std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0)
+    let result: slab.Written = if a[3] == "row" {
+        let l = slab.Logger.start(fd, a[2], id, schemas, depth)?
+        for r in 0..repeat {
+            let offset: u64 = r * 3_600_000_000_000
+            for x in order {
+                let c: u64 = x.1 >> 32
+                let j: u64 = x.1 & 0xFFFF_FFFF
+                let now: u64 = std.perf.now_ns()
+                let s: view Source = src[c]
+                buffers[c][0] = x.0.to_u64() + offset
+                for i in 1..s.cols.len() { buffers[c][i] = slab.bits_at(s.cols[i].data, j, s.cols[i].kind.width()) }
+                l.row(fd, c, buffers[c])?
+                if !buffered { l.tick(fd, now)? }
+                calls.push((std.perf.now_ns() - now).to_u32())
+            }
+        }
+        if buffered { l.drain(fd, true)? } else { l.flush(fd, true)? }
+        l.stats()
+    } else {
+        let b = slab.Batches.new(limit)
+        defer slab.Batches.release(move b)
+        scope {
+            let writer = fork { b.run(fd, a[2], id, schemas, depth, buffered) }
+            submit(b, src, repeat, batch, mut calls)
+            b.close()
+            let .Some(stats) = std.tasks.Task.join(move writer).ok() else { fail slab.Refused { why: "writer failed" } }
+            if stats.error != 0 { fail std.os.Errno { code: stats.error } }
+            if stats.why != "" { fail slab.Refused { why: stats.why } }
+            stats
+        }
+    }
+    let ns: u64 = std.perf.now_ns() - t
+    let work: u64 = cpu() - start_cpu
+    let peak: u64 = std.perf.peak_rss_bytes() ?? 0
+    calls.sort()
+    std.sys.Stdio.eprintln("mode=${a[3]} depth=$depth saved=${result.saved} rows=${result.rows} wall_ns=$ns rows_s=${result.rows * 1000000000 / ns} cpu_ns_row=${work / result.rows} rss=$peak p50=${calls[calls.len()/2]} p99=${calls[calls.len()*99/100]} worst=${calls[calls.len()-1]} bytes=${result.bytes} visible_us=${result.visible_ns / 1000} safe_us=${result.safe_ns / 1000}")
+}
+
+fn submit(b: slab.Batches, src: Vec<Source>, repeat: u64, batch: u64, mut calls: Vec<u32>) needs { std.sys.Clock } {
+    for r in 0..repeat {
+        let offset: u64 = r * 3_600_000_000_000
+        for c in 0..src.len() {
+            let s: view Source = src[c]
+            let j: u64 = 0
+            while j < s.rows {
+                let now: u64 = std.perf.now_ns()
+                let end: u64 = std.num.min(s.rows, j + batch)
+                let cols: Vec<slab.Column> = []
+                for x in s.cols {
+                    let w: u64 = x.kind.width()
+                    cols.push(slab.Column.of(x.kind, x.data[j * w..end * w].to_vec()))
+                }
+                if offset > 0 { for k in 0..end - j { let v: u64 = std.bytes.load_u64_le(cols[0].data, k * 8); std.bytes.store_u64_le(mut cols[0].data.items, k * 8, v + offset) } }
+                if !b.columns(c.to_u32(), move cols) { return }
+                calls.push((std.perf.now_ns() - now).to_u32())
+                j = end
+            }
+        }
+    }
+}

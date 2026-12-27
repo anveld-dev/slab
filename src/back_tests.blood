@@ -1,0 +1,91 @@
+namespace slab
+
+/// Values whose differences take up to `bits` bits, some of them going on in a line.
+@overflow(wrap)
+fn drifting(n: u64, far: u64, bits: u64, mut seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(n * 4)
+    for i in 0..n {
+        let r: u32 = if bits == 0 { 0 } else { (next_rand(mut seed) >> (64 - bits)).to_u32() }
+        let near: u32 = guess(out, i, far, (i / 40) % 2 == 1)
+        std.bytes.store_u32_le(mut out.items, i * 4, near + (if next_rand(mut seed) % 2 == 0 { r } else { 0 - r }))
+    }
+    out
+}
+
+test "looking back gives the same values, however many, however far and however wide" {
+    let seed: u64 = 5
+    let widths: Vec<bool> = Vec.filled(33, false)
+    for go in 0u64..3000 {
+        let n: u64 = 1 + next_rand(mut seed) % (if go % 10 == 0 { 3000 } else { 90 })
+        let far: u64 = 1 + next_rand(mut seed) % (if go % 3 == 0 { 9 } else { 200 })
+        let xs: Vec<u8> = drifting(n, far, go % 33, mut seed)
+        let b: Vec<u8> = back_pack(xs, n, far)
+        for g in 0..(n + 7) / 8 { widths[(b[2 + g] & 63).to_u64()] = true }
+        let to: Vec<u8> = Vec.filled(n * 4, 0xEE)
+        back_unpack(b, n, mut to.view_of_mut())?
+        assert to == xs
+    }
+    for w in 0u64..33 { assert widths[w] == !(w is 27 | 29 | 30 | 31) }
+}
+
+test "clocks come back the same, whatever they do" {
+    let seed: u64 = 9
+    let (some, none) = (0u64, 0u64)
+    for go in 0u64..3000 {
+        let n: u64 = 1 + next_rand(mut seed) % (if go % 10 == 0 { 2000 } else { 300 })
+        let (unit, wild, pace): (u64, u64, i64) = ([1u64, 1000, 1_000_000, 7][go % 4], next_rand(mut seed) % 36, (next_rand(mut seed) % 9_000_000).to_i64() - 3_000_000)
+        let t: i64 = [0i64, 1_700_000_000_000_000_000, -5_000_000_000, std.i64.MAX, std.i64.MIN][next_rand(mut seed) % 5]
+        let xs: Vec<u8> = []
+        for i in 0..n { xs.push_u64_le(clock_at(t, i, pace, next_rand(mut seed) % (1u64 << wild), unit)) }
+        let .Some(b) = clock_pack(xs, n) else { none += 1; continue }
+        some += 1
+        let to: Vec<u8> = Vec.filled(n * 8, 0xEE)
+        clock_unpack(b, n, mut to.view_of_mut())?
+        assert to == xs
+    }
+    assert some > 2000 && none > 50
+}
+
+@overflow(wrap) fn clock_at(t: i64, i: u64, pace: i64, off: u64, unit: u64) -> u64 { t.to_u64() + (i * pace.to_u64() + off) * unit }
+
+test "a damaged body is refused or gives something, but never goes over the edge" {
+    let seed: u64 = 31
+    let (bad, odd) = (0u64, 0u64)
+    for go in 0u64..6000 {
+        let n: u64 = 1 + next_rand(mut seed) % 400
+        let clock: bool = go % 2 == 0
+        let b: Vec<u8> = []
+        if clock { let xs: Vec<u8> = []; for i in 0..n { xs.push_u64_le(i * 1000 + next_rand(mut seed) % 300) }; b = clock_pack(xs, n) ?? [] } else { b = back_pack(drifting(n, 1 + go % 40, 9, mut seed), n, 1 + go % 40) }
+        match next_rand(mut seed) % 4 {
+            0 => { b.truncate(next_rand(mut seed) % (b.len() + 1)) },
+            1 => { for _ in 0..next_rand(mut seed) % 40 { b.push((next_rand(mut seed) & 255).to_u8()) } },
+            2 => { for i in 0..b.len() { if next_rand(mut seed) % 5 == 0 { b[i] = (next_rand(mut seed) & 255).to_u8() } } },
+            _ => { b[next_rand(mut seed) % std.num.min(b.len(), 60)] = (next_rand(mut seed) & 255).to_u8() },
+        }
+        let to: Vec<u8> = Vec.zeroed_u8(n * (if clock { 8 } else { 4 }))
+        let ok: bool = (if clock { try clock_unpack(b, n, mut to.view_of_mut()) } else { try back_unpack(b, n, mut to.view_of_mut()) }).is_ok()
+        if ok { odd += 1 } else { bad += 1 }
+    }
+    assert bad > 2000 && odd > 100
+}
+
+test "how far back is found out from the values, and the writer picks it where it helps" {
+    let seed: u64 = 77
+    for far in [1u64, 3, 7, 16, 96, 384, 1000] {
+        let xs: Vec<u8> = drifting(20_000, far, 32, mut seed)
+        // Every value is close to the one `far` places before it, and to nothing else.
+        for i in far..20_000 { std.bytes.store_u32_le(mut xs.items, i * 4, close_to(std.bytes.load_u32_le(xs, (i - far) * 4), next_rand(mut seed))) }
+        assert how_far(xs, 20_000) == .Some(far)
+        let c: Column = Column.of(.F32, xs)
+        let e: Encoded = encode(c, 20_000, Hint { tag: NO_HINT, keep: 0 }, 64)
+        // Next to the one before, bytes in planes do as well.
+        assert (e.tag == BACK || far == 1) && decode(.F32, e.tag, e.a, e.b, false, e.body, 20_000)?.data == c.data
+        // They take too long to try while recording.
+        for depth in [1u64, 2, 3, 16] { assert encode(c, 20_000, Hint { tag: NO_HINT, keep: 0 }, depth).tag & PLAIN <= RAW }
+    }
+    let t: Vec<u8> = []
+    for i in 0u64..4096 { t.push_u64_le(1_700_000_000_000_000_000 + i * 5_000_000 + next_rand(mut seed) % 90 * 1000) }
+    assert encode(Column.of(.I64, t), 4096, Hint { tag: NO_HINT, keep: 0 }, 64).tag == CLOCK
+}
+
+@overflow(wrap) fn close_to(v: u32, r: u64) -> u32 { v + (r % 200).to_u32() - 100 }

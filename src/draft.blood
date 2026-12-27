@@ -1,0 +1,146 @@
+/// A recording that's put together on disk, for when it may not fit in memory.
+namespace slab
+
+/// What's done so far, in a file with no name. If the program stops, it's gone by itself.
+/// While it's being saved, the disk needs room for it twice. `place` doesn't need that if it's `loose`:
+/// it never had a name, and Linux can still give it one.
+pub struct Draft { fd: std.os.Fd, back: Source, size: u64, loose: bool }
+
+/// On the same disk as `path`, where it's going to be saved.
+pub fn Draft.new(path: str) -> Draft needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    // Not every kind of disk can do this.
+    if (try Draft.nameless(path)) is .Ok(d) { return d }
+    Draft.unnamed(path)?
+}
+
+fn Draft.nameless(path: str) -> Draft needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(folder_of(path), std.os.O_WRONLY | std.os.o_directory() | NO_NAME, 420)?
+    errdefer std.os.close_quiet(move fd)
+    let back: std.os.Fd = std.os.open(open_name(fd), std.os.O_RDONLY, 0)?
+    Draft { fd: move fd, back: Source.file(move back), size: 0, loose: true }
+}
+
+fn Draft.unnamed(path: str) -> Draft needs { std.os.Libc, std.sys.Random } fails { std.os.Errno } {
+    let name: str = part_name(path)?
+    let fd: std.os.Fd = std.os.open(name, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384)?
+    errdefer std.os.close_quiet(move fd)
+    // Once it's open twice, for writing and for reading back, it doesn't need its name.
+    defer std.os.unlink(name) catch { _ => () }
+    let back: std.os.Fd = std.os.open(name, std.os.O_RDONLY, 0)?
+    Draft { fd: move fd, back: Source.file(move back), size: 0, loose: false }
+}
+
+pub fn Draft.close(move d: Draft) needs { std.os.Libc } { let Draft { fd, back, .. } = move d; std.os.close_quiet(move fd); Source.close(move back) }
+
+fn Draft.part(d: Draft, a: u64, b: u64) -> Vec<u8> needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno } {
+    let .Some(fd) = d.back.disk else { fail std.os.Errno { code: std.os.EBADF } }
+    read_span(fd, a, b - a)?
+}
+
+/// Checks some whole blocks that come next, then adds them. The ones without data are checked by `save`.
+/// Whoever calls this adds their size to `d.size` after, so that it can run beside other work.
+pub fn Draft.put(d: Draft, b: Vec<u8>, id: u64) needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, Damaged } {
+    let blocks: Vec<u64> = []
+    let at: u64 = 0
+    if d.size == 0 && b.len() > 0 { at = FILE_HEADER }
+    while at < b.len() {
+        let .Some(h) = head(b[at..b.len()], d.size + at, id) else { fail Damaged { at: d.size + at } }
+        if HEADER + h.dir + h.body > b.len() - at { fail Damaged { at: d.size + at } }
+        if h.kind == DATA { blocks.push(at) }
+        at += HEADER + h.dir + h.body
+    }
+    let good: Vec<bool> = std.tasks.par_map_dynamic(blocks, 1) { at => block_is_good(b, d.size, at, id) }
+    for i in 0..blocks.len() { if !good[i] { fail Damaged { at: d.size + blocks[i] } } }
+    std.os.write_all(d.fd, b)?
+}
+
+/// Whether everything in the block at `at` of `b` is right. `b` is the file from byte `base` on.
+fn block_is_good(b: [u8], base: u64, at: u64, id: u64) -> bool {
+    let .Some(h) = head(b[at..b.len], base + at, id) else { return false }
+    let .Some(d) = dir_at(b, at, h) else { return false }
+    let .Ok((_, cols)) = try read_columns(d, base + at, h) else { return false }
+    let s: Shop = Shop.new()
+    for c in cols { if !honest_with(b, base, c, mut s) { return false } }
+    true
+}
+
+/// Checks that the index is right about every block, and gives it back. The writer must be closed, and
+/// everything it had `put`.
+pub fn Draft.proven(d: Draft) -> Opened needs { std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let .Some(o) = open_far(d.back, d.size)? else { fail Damaged { at: 0 } }
+    for k in o.blocks { if !o.index_is_right(d.part(k.at, k.at + k.head())?, k) { fail Damaged { at: k.at } } }
+    // What's between them has the names.
+    let names: Opened = Opened { id: o.id, schemas: [], recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
+    let seen: u64 = FILE_HEADER
+    for i in 0..o.blocks.len() + 1 {
+        let to: u64 = if i < o.blocks.len() { o.blocks[i].at } else { d.size }
+        if to > seen { let b: Vec<u8> = d.part(seen, to)?; walk_from(b, seen, mut names)? }
+        if i < o.blocks.len() { seen = o.blocks[i].end() }
+    }
+    if !o.names_are_right(mut names) { fail Damaged { at: 0 } }
+    o
+}
+
+/// Seals a draft that's all there and `proven` into a file at `path`, like `save_sealed`.
+pub fn Draft.save(d: Draft, path: str, safe: bool) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    d.seal(d.proven()?, path, safe)?
+}
+
+/// `o` is what `proven` gave back.
+fn Draft.seal(d: Draft, o: Opened, path: str, safe: bool) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let s: Sealed = seal_plan(o) { mut to, a, b => try { to.push_bytes(d.part(a, b)?); true } catch { _ => false } }?
+    d.write(path, s, safe)?
+}
+
+/// Puts the draft at `path` just as it is, whatever is in it, replacing what's there in one step. With
+/// `safe` it has survived a power cut once this returns.
+pub fn Draft.place(d: Draft, path: str, safe: bool) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
+    if d.loose && !is_out(path) {
+        let name: str = part_name(path)?
+        if (try give_name(d.fd, name)).is_ok() {
+            errdefer std.os.unlink(name) catch { _ => () }
+            if safe { std.os.sync(d.fd)? }
+            std.os.rename(name, path)?
+            if safe { std.os.sync_dir(folder_of(path))? }
+            return
+        }
+    }
+    let _ = d.write(path, Sealed { front: [], bulk: [Extent { lo: 0, hi: d.size, at: 0 }], spare: [] }, safe)?
+}
+
+/// Writes what `s` says, with the rest of it from the draft.
+fn Draft.write(d: Draft, path: str, s: Sealed, safe: bool) -> u64 needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged } {
+    let starts: Vec<u64> = s.starts()
+    write_sealed(path, s, safe) { mut to, from =>
+        let bad: std.sync.Atomic<i32> = std.sync.Atomic.new(0i32)
+        std.tasks.par_for_chunks_mut(mut to, TILE_OUT) { j, mut some => let e: i32 = s.tile(starts, from + j * TILE_OUT, mut some) { mut x, a => try { d.back.read(mut x, a)?; 0 } catch { std.os.Errno { code } => code, Damaged { .. } => NOT_READ } }; if e != 0 { bad.store(e, .Relaxed) } }
+        bad.load(.Relaxed)
+    }?
+}
+
+/// Reads blocks that aren't data. `b` is the file from byte `base` on.
+fn walk_from(b: [u8], base: u64, mut names: Opened) fails { Damaged } {
+    let at: u64 = 0
+    while at < b.len {
+        let .Some(h) = head(b[at..b.len], base + at, names.id) else { fail Damaged { at: base + at } }
+        if h.kind == DATA || HEADER + h.dir + h.body > b.len - at { fail Damaged { at: base + at } }
+        let .Some(d) = dir_at(b, at, h) else { fail Damaged { at: base + at } }
+        if !take_block(d, base + at, h, mut names) { fail Damaged { at: base + at } }
+        at += HEADER + h.dir + h.body
+    }
+}
+
+/// Whether a block is what the index says it is, going by its directory. `b` is where the block starts.
+fn Opened.index_is_right(o: Opened, b: [u8], k: Block) -> bool {
+    let .Ok(cols) = try columns_of(b, k, o.id) else { return false }
+    let s: view Schema = o.schemas[k.channel.to_u64()]
+    if cols.len() != s.fields.len() { return false }
+    for i in 0..cols.len() {
+        let c: view ColumnInfo = cols[i]
+        if !c.is_a(s.fields[i]) || c.all_null != o.all_null(k, i) { return false }
+        if i == 0 && !k.still { continue }
+        let as_said: bool = match o.range(k, i) { .Some(r) => c.has_range && r.1 == c.lo && r.2 == c.hi, .None => !c.has_range }
+        if !as_said { return false }
+    }
+    true
+}

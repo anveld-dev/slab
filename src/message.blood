@@ -1,0 +1,344 @@
+/// Messages from other formats, kept so each one comes back byte for byte.
+///
+/// A message is unpacked into ordinary fields, so one field can be read, searched and plotted
+/// without the rest. Writing the fields out again nearly always gives the same bytes, and then
+/// nothing more is stored. Where it doesn't, the last field, `FIX`, says what to change. A message
+/// that can't be unpacked has empty fields, and its fix is the whole message.
+///
+/// "Writing the fields out" has to give the same bytes forever, so those rules have a number.
+namespace slab
+
+/// Which definition a channel's messages follow, and how they were packed.
+@derive(Eq)
+pub struct Message {
+    /// The definition's key, or 0 for none.
+    pub definition: u64
+    /// `cdr`, `ros1`, `protobuf`, `json` or anything else.
+    pub encoding: str
+    /// The rules for writing the fields out again, or 0 if they were never unpacked.
+    pub rules: u8
+}
+
+pub const RULES: u8 = 1
+
+/// Fields that go with a message but aren't in it.
+pub const SEQUENCE: str = "message:sequence"
+pub const FIX: str = "message:fix"
+pub const LOGGED: str = "log_time"
+pub const PUBLISHED: str = "publish_time"
+
+fn Message.packed(m: Message) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(m.definition)
+    b.push(m.rules)
+    push_text(mut b, m.encoding)
+    b
+}
+
+fn Message.read(b: [u8]) -> Message fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: b.len }
+    let m: Message = Message { definition: c.u64(b)?, rules: c.u8(b)?, encoding: c.text(b)? }
+    if c.at != b.len { fail Damaged { at: c.at } }
+    m
+}
+
+/// What a kind of message looks like, in the words of the format it came from.
+pub struct Definition { pub name: str, pub encoding: str, pub data: Vec<u8> }
+
+/// The same definition has the same key in every file, so files can be joined without renumbering.
+pub fn Definition.key(d: Definition) -> u64 {
+    let b: Vec<u8> = []
+    push_text(mut b, d.name)
+    push_text(mut b, d.encoding)
+    b.push_bytes(d.data)
+    let k: u64 = sum(b)
+    if k == 0 { 1 } else { k }
+}
+
+/// Writes a definition if the file doesn't have it yet. Do this before describing a channel that
+/// uses it, so no part of the file ever has the channel without it.
+pub fn Writer.define(mut w: Writer, d: Definition) -> u64 fails { Refused } {
+    let key: u64 = d.key()
+    if w.defined.contains(key) { return key }
+    let at: Option<u32> = .None
+    for s in w.schemas { if s.role == DEFINITIONS { at = .Some(s.channel) } }
+    if at.is_none() { at = .Some(w.describe(Schema.of_definitions())?) }
+    let cols: Vec<Column> = [Column.of(.U64, []), Column.new(.Text), Column.new(.Text), Column.new(.Bytes)]
+    cols[0].push_bits(key)
+    cols[1].push_text(d.name)
+    cols[2].push_text(d.encoding)
+    cols[3].push_blob(d.data)
+    let _ = w.add(at ?? 0, cols)?
+    w.defined.push(key)
+    key
+}
+
+/// Looks a definition up in any of a recording's files.
+pub fn definition(parts: Vec<Part>, key: u64, mut kit: Kit) -> Option<Definition> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    for p in parts {
+        for s in p.o.schemas {
+            if s.role != DEFINITIONS { continue }
+            for b in p.by_channel[s.channel.to_u64()] {
+                let k: Block = p.o.blocks[b]
+                let .Some(r) = p.o.range(k, 0) else { continue }
+                if key < r.1 || key > r.2 { continue }
+                let got: Rows = p.some(k, [0, 1, 2, 3], mut kit)?
+                for i in 0..got.n { if got.cols[0].bits(i) == key { return .Some(Definition { name: got.cols[1].text(i), encoding: got.cols[2].text(i), data: got.cols[3].blob(i) }) } }
+            }
+        }
+    }
+    .None
+}
+
+/// One value in a message, and the column it goes in.
+pub struct Shape {
+    pub name: str
+    pub kind: Kind
+    /// How it's packed, in its own format's terms.
+    how: u8
+    /// How many, if that's fixed. 0 if it isn't.
+    n: u32
+    /// Protobuf's number for it.
+    tag: u32
+    /// Can be missing, which isn't the same as 0 or empty.
+    maybe: bool
+    kids: Vec<Shape>
+}
+
+fn Shape.field(s: Shape) -> Field {
+    let f: Field = Field.new(s.name, "", s.kind)
+    if s.kind is .Fixed { f.size = s.n }
+    for k in s.kids { f.kids.push(k.field()) }
+    f
+}
+
+priv const CDR: u8 = 1
+priv const ROS1: u8 = 2
+priv const PROTOBUF: u8 = 3
+
+/// How to take one kind of message apart and put it back together.
+pub struct Codec { format: u8, pub top: Vec<Shape> }
+
+/// Nothing if this format isn't known, or the definition has something in it that isn't.
+pub fn Codec.of(encoding: str, d: Definition) -> Option<Codec> {
+    let format: u8 = if encoding == "cdr" && d.encoding == "ros2msg" { CDR } else if encoding == "ros1" && d.encoding == "ros1msg" { ROS1 } else if encoding == "protobuf" && d.encoding == "protobuf" { PROTOBUF } else { return .None }
+    let top: Option<Vec<Shape>> = if format == PROTOBUF { proto_shapes(d) } else { ros_shapes(d, format == CDR) }
+    let .Some(t) = top else { return .None }
+    let s: Schema = Schema.new("")
+    for x in t { s.fields.push(x.field()) }
+    // A message with nothing in it has no fields to unpack, and one nested too deep doesn't fit.
+    if s.fields.len() == 0 || !s.sound() { return .None }
+    .Some(Codec { format, top: move t })
+}
+
+/// Unpacks a message onto the end of `cols`, which start at `first`. False if it isn't a message of
+/// this kind, and then the columns may be uneven.
+fn Codec.take(c: Codec, b: [u8], mut cols: Vec<Column>, first: u64) -> bool {
+    if c.format == PROTOBUF { proto_take(c.top, b, mut cols, first) } else { ros_take(c.top, b, c.format == CDR, mut cols, first) }
+}
+
+/// Writes row `i` out as a message, by the rules numbered `RULES`.
+fn Codec.give(c: Codec, cols: Vec<Column>, first: u64, i: u64, mut out: Vec<u8>) {
+    if c.format == PROTOBUF { proto_give(c.top, cols, first, i, mut out) } else { ros_give(c.top, cols, first, i, c.format == CDR, mut out) }
+}
+
+fn push_varint(mut b: Vec<u8>, v: u64) {
+    let x: u64 = v
+    while x >= 128 { b.push((x & 127 | 128).to_u8()); x >>= 7 }
+    b.push(x.to_u8())
+}
+
+/// What turns `made` into `real`: the real length, then runs of how far to skip, how many bytes to
+/// change, and those bytes. Past its end, `made` counts as zeros.
+fn fix_for(made: [u8], real: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_varint(mut out, real.len)
+    let at: u64 = 0
+    let i: u64 = 0
+    let both: u64 = std.num.min(made.len, real.len)
+    loop {
+        while i + 8 <= both && std.bytes.load_u64_le(made, i) == std.bytes.load_u64_le(real, i) { i += 8 }
+        while i < real.len && real[i] == (if i < made.len { made[i] } else { 0 }) { i += 1 }
+        if i >= real.len { return out }
+        // A run goes on until four bytes in a row are right: stopping sooner costs more than it saves.
+        let end: u64 = i + 1
+        let k: u64 = end
+        while k < real.len && k - end < 4 { if real[k] != (if k < made.len { made[k] } else { 0 }) { end = k + 1 }; k += 1 }
+        push_varint(mut out, i - at)
+        push_varint(mut out, end - i)
+        out.push_bytes(real[i..end])
+        // Rewriting most of it means the fields came out in another order. Then it's shorter to say so.
+        at = end
+        i = end
+        if out.len() > real.len + 8 {
+            let all: Vec<u8> = []
+            push_varint(mut all, real.len); push_varint(mut all, 0); push_varint(mut all, real.len)
+            all.push_bytes(real)
+            return all
+        }
+    }
+}
+
+fn fixed(move made: Vec<u8>, fix: [u8]) -> Vec<u8> fails { Damaged } {
+    let c: Cursor = Cursor { at: 0, end: fix.len }
+    let size: u64 = c.varint(fix)?
+    if size > MAX_BLOB_BYTES { fail Damaged { at: 0 } }
+    made.resize_u8(size, 0)
+    let at: u64 = 0
+    while c.at < fix.len {
+        let skip: u64 = c.varint(fix)?
+        let n: u64 = c.varint(fix)?
+        if skip > size - at || n > size - at - skip { fail Damaged { at: c.at } }
+        at += skip
+        let from: u64 = c.skip(n)?
+        for i in 0..n { made[at + i] = fix[from + i] }
+        at += n
+    }
+    made
+}
+
+fn Cursor.varint(mut c: Cursor, b: [u8]) -> u64 fails { Damaged } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let x: u64 = c.u8(b)?.to_u64()
+        if shift == 63 && x > 1 { fail Damaged { at: c.at } }
+        v |= (x & 127) << shift
+        if x < 128 { return v }
+        shift += 7
+    }
+}
+
+/// Drops everything after the first `n` values.
+fn Column.cut(mut c: Column, n: u64) {
+    if c.valid.len() > n { c.valid.truncate(n) }
+    match c.kind {
+        .Text | .Bytes | .List => {
+            let had: u64 = if n == 0 { 0 } else { u32_at(c.ends, n - 1).to_u64() }
+            c.ends.truncate(n * 4)
+            if c.kind is .List { c.kids[0].cut(had) } else { c.data.truncate(had) }
+        },
+        .Fixed => { c.kids[0].cut(n * c.size.to_u64()) },
+        .Struct => { for k in 0..c.kids.len() { c.kids[k].cut(n) } },
+        .Union => {
+            let used: Vec<u64> = Vec.filled(c.kids.len(), 0u64)
+            for i in 0..n { used[c.data[i].to_u64()] += 1 }
+            c.data.truncate(n); c.ends.truncate(n * 4)
+            for k in 0..c.kids.len() { c.kids[k].cut(used[k]) }
+        },
+        _ => { c.data.truncate(n * c.kind.width()) },
+    }
+}
+
+/// Collects one channel's messages and writes them as blocks.
+pub struct Messages { pub schema: Schema, codec: Option<Codec>, rows: Rows, made: Vec<u8>, pub channel: Option<u32>, bytes: u64, pub count: u64, pub fixes: u64, pub fix_bytes: u64, pub kept: u64 }
+
+/// `d` is nothing for messages that come without a definition.
+pub fn Messages.new(path: str, recording: u32, encoding: str, d: Option<Definition>, notes: Vec<(str, str)>) -> Messages {
+    let codec: Option<Codec> = if d is .Some(x) { Codec.of(encoding, x) } else { .None }
+    let s: Schema = Schema.new(path)
+    s.recording = recording
+    s.notes = notes.clone()
+    s.fields.push(Field.new(LOGGED, UNIX, .I64))
+    s.fields.push(Field.new(PUBLISHED, UNIX, .I64))
+    s.clocks = 2
+    if codec is .Some(c) { for x in c.top { s.fields.push(x.field()) } }
+    s.field(SEQUENCE, "", .U32)
+    s.field(FIX, "", .Bytes)
+    s.message = .Some(Message { definition: if d is .Some(x) { x.key() } else { 0 }, encoding: encoding.clone(), rules: if codec.is_some() { RULES } else { 0 } })
+    let every: Vec<u64> = []
+    for i in 0..s.fields.len() { every.push(i) }
+    let rows: Rows = Rows.blank(s.fields, every, false)
+    Messages { schema: move s, codec: move codec, rows: move rows, made: [], channel: .None, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
+}
+
+pub fn Messages.push(mut m: Messages, logged: i64, published: i64, sequence: u32, b: [u8]) {
+    let last: u64 = m.rows.cols.len() - 1
+    let n: u64 = m.rows.n
+    m.rows.cols[0].push_bits(logged.to_u64())
+    m.rows.cols[1].push_bits(published.to_u64())
+    m.rows.cols[last - 1].push_bits(sequence.to_u64())
+    m.made.clear()
+    let known: bool = false
+    if m.codec is .Some(c) {
+        known = c.take(b, mut m.rows.cols, 2)
+        // Checked against what's in the columns, not what was read: that's what will be there later.
+        if known { c.give(m.rows.cols, 2, n, mut m.made) }
+        else { for i in 2..last - 1 { m.rows.cols[i].cut(n); m.rows.cols[i].push_null() } }
+    }
+    if known && m.made.view_of() == b { m.rows.cols[last].push_null() }
+    else {
+        let f: Vec<u8> = fix_for(m.made, b)
+        if known { m.fixes += 1; m.fix_bytes += f.len() } else { m.kept += 1 }
+        m.rows.cols[last].push_blob(f)
+    }
+    m.rows.n += 1
+    m.count += 1
+    m.bytes += b.len
+}
+
+/// Whether that's enough for a block.
+pub fn enough(messages: u64, bytes: u64) -> bool { messages >= 4096 || bytes >= 1_000_000 }
+
+pub fn Messages.due(m: Messages) -> bool { enough(m.rows.n, m.bytes) }
+
+/// The channel's number, which it gets the first time. The definition has to be in the file already.
+pub fn Messages.number(mut m: Messages, mut w: Writer) -> u32 fails { Refused } {
+    if m.channel.is_none() { m.channel = .Some(w.describe(m.schema)?) }
+    m.channel ?? 0
+}
+
+/// Writes what's waiting.
+pub fn Messages.flush(mut m: Messages, mut w: Writer) fails { Refused } {
+    if m.rows.n == 0 { return }
+    let _ = w.add(m.number(mut w)?, m.rows.cols)?
+    m.rows = m.rows.like()
+    m.bytes = 0
+}
+
+/// An empty one for the same channel, so several threads can each fill a block. See `pack`.
+pub fn Messages.another(m: Messages) -> Messages {
+    Messages { schema: m.schema.clone(), codec: m.codec.clone(), rows: m.rows.like(), made: [], channel: m.channel, bytes: 0, count: 0, fixes: 0, fix_bytes: 0, kept: 0 }
+}
+
+/// Packs what's waiting, without adding it. The channel must have its number.
+pub fn Messages.pack(m: Messages, w: Writer, start: Start) -> Packed fails { Refused } {
+    let .Some(c) = m.channel else { fail Refused { why: "a channel that isn't described yet" } }
+    w.pack(c, m.rows.cols, start)?
+}
+
+/// Counts messages that another one like this took.
+pub fn Messages.tally(mut m: Messages, count: u64, fixes: u64, fix_bytes: u64, kept: u64) { m.count += count; m.fixes += fixes; m.fix_bytes += fix_bytes; m.kept += kept }
+
+/// A message as it was.
+pub struct Original { pub logged: i64, pub published: i64, pub sequence: u32, pub data: Vec<u8> }
+
+/// The messages in one block. `codec` comes from the channel's definition, and has to be there if
+/// they were unpacked.
+pub fn Part.originals(p: Part, k: Block, codec: Option<Codec>, mut kit: Kit) -> Vec<Original> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let s: view Schema = p.o.schemas[k.channel.to_u64()]
+    let every: Vec<u64> = []
+    for i in 0..s.fields.len() { every.push(i) }
+    let r: Rows = p.some(k, every, mut kit)?
+    let (.Some(sequence), .Some(fix)) = (s.find(SEQUENCE), s.find(FIX)) else { fail Damaged { at: k.at } }
+    let out: Vec<Original> = []
+    for i in 0..r.n {
+        let data: Vec<u8> = []
+        if codec is .Some(c) { if c.top.len() + 4 != s.fields.len() { fail Damaged { at: k.at } }; c.give(r.cols, 2, i, mut data) }
+        if !r.cols[fix].is_null(i) { data = fixed(move data, r.cols[fix].blob(i))? }
+        out.push(Original { logged: r.cols[0].bits(i).to_i64(), published: r.cols[1].bits(i).to_i64(), sequence: r.cols[sequence].bits(i).to_u32(), data: move data })
+    }
+    out
+}
+
+/// The way to put a channel's messages back together. Fails if this version doesn't know its rules,
+/// though its fields can still be read.
+pub fn codec_for(parts: Vec<Part>, s: Schema, mut kit: Kit) -> Option<Codec> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let .Some(m) = s.message else { return .None }
+    if m.rules == 0 { return .None }
+    if m.rules > RULES { fail Unsupported { major: MAJOR, features: m.rules.to_u32() } }
+    let .Some(d) = definition(parts, m.definition, mut kit)? else { fail Damaged { at: 0 } }
+    let c: Option<Codec> = Codec.of(m.encoding, d)
+    if c.is_none() { fail Damaged { at: 0 } }
+    c
+}

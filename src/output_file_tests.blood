@@ -1,0 +1,32 @@
+namespace slab.output
+
+test "screenshot publication is exclusive and incomplete files stay private" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("autopsy-image")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let old = d.join("source.slab")?
+        std.sys.Fs.write(old, [1, 2, 3])?
+        let conflict: Option<Draft> = try picture(old)
+        assert conflict.is_none() && std.sys.Fs.read(old)? == [1, 2, 3]
+        let target = d.join("view.png")?
+        let a = picture(target)?
+        let b = picture(target)?
+        let head: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+        std.sys.Fs.write(a.path, head)?
+        let cut: Option<()> = try a.publish_picture()
+        assert cut.is_none() && !std.sys.Fs.exists(target)?
+        // Simulate two window backends completing in the same directory.
+        // Only the signature and trailer are inspected by this layer.
+        head.resize_u8(55, 0)
+        head.push_bytes([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130])
+        std.sys.Fs.write(a.path, head)?
+        head[12] = 1
+        std.sys.Fs.write(b.path, head)?
+        b.publish_picture()?
+        let lost: Option<()> = try a.publish_picture()
+        assert lost.is_none()
+        Draft.close(move a)
+        Draft.close(move b)
+        assert std.sys.Fs.read(target)? == head && std.sys.Fs.list(d.path())?.len() == 2
+    }
+}
