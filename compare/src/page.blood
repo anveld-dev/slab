@@ -23,7 +23,7 @@ struct Shown {
 const LOOK: str = r"
 const $ = (q, e = document) => e.querySelector(q), $$ = (q, e = document) => [...e.querySelectorAll(q)], T = e => e.textContent
 const charts = e => $$('.chart', e).map(c => [T($('h4', c)), ...$$('.bar', c).map(b => T($('b', b))), T($('p', c))])
-const out = { score: {}, bars: {}, write: charts($('#write')), text: $$('#loses .point, #write .disk').map(T), fast: T($('#write .point')), beats: {}, loses: $$('#loses tbody tr').map(r => $$('th, td', r).map(T)) }
+const out = { score: {}, bars: {}, write: charts($('#write')), text: $$('#loses .point').map(T), fast: T($('#write .point')), beats: {}, loses: $$('#loses tbody tr').map(r => $$('th, td', r).map(T)) }
 for (const t of $$('#score .tabs button')) {
   t.click(); out.beats[T(t)] = T($('#score .point .now'))
   out.score[T(t)] = $$('#score [role=gridcell]').map(b => { b.click(); return { how: b.className, by: b.firstChild.textContent, says: T($('#score .say b')), values: $$('#score strong').map(T) } })
@@ -276,8 +276,6 @@ fn recording(mut t: Tally, r: bench.rounds.Rounds, page: Shown) needs { std.sys.
         }
     }
     let said: str = std.text.join(page.text, " ")
-    let forced: str = "batches got ${rate(r, SAFE, "batch", 1)?} instead of ${rate(r, "slab to the OS", "batch", 1)?} in the middle round, and ${rate(r, SAFE, "batch", 2)?} in the worst"
-    same(mut t, "recording, forced to disk", forced, if said.contains(forced) { forced } else { said })
     let grown: Vec<f64> = [at(r, "size|${c.folder}", "mcap plain", 0)? / at(r, "size|${c.folder}", "slab", 0)? for c in bench.rounds.cases()]
     let bigger: str = "${std.text.fmt_f64_fixed(bench.least(grown), 1)} to ${std.text.fmt_f64_fixed(bench.most(grown), 1)} times the size"
     same(mut t, "size of uncompressed MCAP", bigger, if said.contains(bigger) { bigger } else { said })
@@ -339,7 +337,7 @@ fn single_rows(r: bench.rounds.Rounds) -> Option<str> fails { bench.Wrong } {
     let (how, _): (str, f64) = verdict(r, "row rows/s", PLAIN)?
     if how == "win1" { return .None }
     let (ours, theirs): (f64, f64) = pair(r, "row rows/s", PLAIN, 0)?
-    let said: str = if how == "same" { "A draw to disk. MCAP wins when writing to memory" } else { "${value("row rows/s", theirs)}M rows a second against ${value("row rows/s", ours)}M" }
+    let said: str = if how == "same" { "A draw" } else { "${value("row rows/s", theirs)}M rows a second against ${value("row rows/s", ours)}M" }
     .Some("Recording single rows | $PLAIN | $said")
 }
 
