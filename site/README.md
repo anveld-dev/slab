@@ -10,11 +10,13 @@ One page that explains how Slab differs from Rerun's `.rrd`, and compares both w
 | `look/` | `dots.js` draws dots, `blood.js` the dripping name, `demos.js` the four things to poke at, `bars.js` and `bench.js` the charts |
 | `data/` | What was measured. The page draws from these files, and `bench/` makes them |
 | `bench/` | How it was measured, and [how to repeat it](bench/README.md) |
-| `relay/` | relay 5, built with `./build.sh web FOLDER` in Autopsy's `experiments/arcade`. Its files belong together, so replace all of them at once |
+| `relay/` | relay 5, built with `./build.sh web FOLDER` in Autopsy's `experiments/arcade`. Its files belong together, so replace all of them at once. The arrows next to the machine's name are drawn in the picture (`title` in `web/game.blood`), and `show.js` puts a button on each, so both have to agree on where they are |
 | `fonts/` | Departure Mono, IBM Plex Mono and Anton, with their licences (all OFL) |
 | `check/` | `chrome.mjs` takes pictures of the page in a Chrome without a window |
 
 **On the web:** [page.yml](../.github/workflows/page.yml) puts it on GitHub Pages, at <https://anveld-dev.github.io/slab/>, whenever `site/` changes on `main`. `bench/` and `check/` stay out of it.
+
+**The picture in link previews** is `look/card.png`, 1200 by 630. The tags in `index.html` have the site's full address in them, so change those if it moves. X and others keep a picture for days, so a new one needs a new file name.
 
 **Before it goes public:**
 

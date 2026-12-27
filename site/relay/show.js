@@ -5,20 +5,25 @@
 //   const it = await show(document.querySelector('#here'))
 //   it.turn(1); it.close()
 //
-// It takes the width of the box it's in, 16 to 9. The arrow keys, or a click on its left or right edge, go from one machine to
-// the next. It rests while nobody can see it. For people who'd rather have less motion it's a still picture.
+// It takes the width of the box it's in, 16 to 9. The arrow keys, or a click on the arrows next to the machine's name, go from
+// one machine to the next. It rests while nobody can see it. For people who'd rather have less motion it's a still picture.
 // `machine` 0 to 4 is where it starts, and `seed` picks the course: from a million on, it's one that training never used.
 import { connect, nothing } from './gpu.js'
 
 const NAMES = ['quadcopter', 'plane', 'rover', 'boat', 'humanoid robot']
+/// The arrows in the picture (`title` in web/game.blood): how many machines on, the dot in the middle of it, and which part of
+/// each of its seven rows is black on the plate that lights up. A part is two dots wide.
+const ARROWS = [[-1, 'previous machine', 149, 24, [7, 6, 5, 4, 5, 6, 7]], [1, 'next machine', 333, 24, [4, 5, 6, 7, 6, 5, 4]]]
 const load = async name => { const r = await fetch(new URL(name, import.meta.url)); if (!r.ok) throw Error(`${name}: ${r.status}`); return r }
 
 export async function show(box, { machine = 0, seed = 1e6 + crypto.getRandomValues(new Uint32Array(1))[0] % 1e9, card = true, timed = false, held = false } = {}) {
-  const frame = document.createElement('div'), canvas = document.createElement('canvas')
+  const frame = document.createElement('div'), canvas = document.createElement('canvas'), over = document.createElement('div')
   frame.style.cssText = 'position:relative;width:100%;max-height:100%;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;background:#0b0809'
-  canvas.style.cssText = 'display:block;image-rendering:pixelated'
+  canvas.style.cssText = 'grid-area:1/1;display:block;image-rendering:pixelated'
+  // Lies on the canvas and is as big, so a dot is as many percent of both.
+  over.style.cssText = 'grid-area:1/1;position:relative;height:100%;pointer-events:none'
   canvas.setAttribute('role', 'img')
-  frame.append(canvas)
+  frame.append(canvas, over)
   box.append(frame)
   const quit = new AbortController(), { signal } = quit
 
@@ -42,7 +47,7 @@ export async function show(box, { machine = 0, seed = 1e6 + crypto.getRandomValu
     const { clientWidth: all, clientHeight: high } = frame, dpr = devicePixelRatio || 1, lim = gpu?.maxTex ?? 8192
     if (!all || !high) return false
     const flat = all > (high + 1) * 16 / 9, wide = flat ? Math.round(high * 16 / 9) : all
-    canvas.style.width = flat ? `${wide}px` : '100%'
+    canvas.style.width = over.style.width = flat ? `${wide}px` : '100%'
     const [w, h] = gpu ? [wide, high].map(x => Math.max(1, Math.min(lim, Math.round(x * dpr)))) : [480, 270]
     if (canvas.width === w && canvas.height === h) return false
     canvas.width = w; canvas.height = h
@@ -98,21 +103,30 @@ export async function show(box, { machine = 0, seed = 1e6 + crypto.getRandomValu
   sizes.observe(frame); sights.observe(frame)
   calm.addEventListener('change', wake, { signal })
 
-  for (const [by, edge, label, arrow] of [[-1, 'left', 'previous machine', '‹'], [1, 'right', 'next machine', '›']]) {
-    const b = document.createElement('button')
-    b.type = 'button'; b.textContent = arrow; b.setAttribute('aria-label', label)
-    b.style.cssText = `position:absolute;${edge}:0;top:0;height:100%;width:14%;border:0;padding:0;background:none;color:#ece9e2;font:32px ui-monospace,monospace;cursor:pointer;opacity:0;transition:opacity .15s`
-    const lit = on => () => { b.style.opacity = on ? 0.9 : 0 }
-    b.addEventListener('pointerenter', lit(true)); b.addEventListener('pointerleave', lit(false))
-    b.addEventListener('focus', () => { if (b.matches(':focus-visible')) lit(true)() }); b.addEventListener('blur', lit(false))
+  const lights = new Map(ARROWS.map(([by, label, x, y, rows]) => {
+    const b = document.createElement('button'), across = n => `${n / 4.8}%`, down = n => `${n / 2.7}%`
+    b.type = 'button'; b.setAttribute('aria-label', label)
+    // Big enough for a thumb, and the plate is as big as the arrow needs.
+    b.style.cssText = `position:absolute;left:${across(x)};top:max(0px,calc(${down(y)} - max(22px,${down(15)})));width:max(44px,${across(30)});height:max(44px,${down(30)});transform:translateX(-50%);border:0;padding:0;background:none;cursor:pointer;pointer-events:auto;touch-action:manipulation;-webkit-tap-highlight-color:transparent`
+    const plate = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), path = document.createElementNS(plate.namespaceURI, 'path')
+    plate.setAttribute('viewBox', '0 0 13 13'); plate.setAttribute('shape-rendering', 'crispEdges'); plate.setAttribute('aria-hidden', 'true')
+    plate.style.cssText = `position:absolute;left:${across(x - 13)};top:${down(y - 13)};width:${across(26)};height:${down(26)};background:#dc1f3a;pointer-events:none;visibility:hidden`
+    path.setAttribute('d', rows.map((n, row) => `M${n} ${row + 3}h1v1h-1z`).join('')); path.setAttribute('fill', '#0b0809'); plate.append(path)
+    const why = new Set(), lit = (what, on) => { on ? why.add(what) : why.delete(what); plate.style.visibility = why.size ? 'visible' : 'hidden' }
+    b.addEventListener('pointerenter', p => lit('over', p.pointerType !== 'touch')); b.addEventListener('pointerleave', () => { lit('over', false); lit('down', false) })
+    b.addEventListener('pointerdown', () => lit('down', true)); for (const end of ['pointerup', 'pointercancel']) b.addEventListener(end, () => lit('down', false))
+    b.addEventListener('focus', () => lit('focus', b.matches(':focus-visible'))); b.addEventListener('blur', () => lit('focus', false))
     b.addEventListener('click', () => turn(by))
-    frame.append(b)
-  }
+    over.append(plate, b)
+    return [by, lit]
+  }))
+  // The arrow lights up for a moment when its key is used, too.
+  const key = by => { turn(by); lights.get(by)('key', true); setTimeout(lights.get(by), 160, 'key', false) }
   // Only while it's in sight, and never when the keys are meant for something else on the page.
   addEventListener('keydown', k => {
     if (!seen || k.defaultPrevented || k.repeat || k.ctrlKey || k.altKey || k.metaKey || k.shiftKey) return
     if (k.target instanceof Element && k.target.closest('input,textarea,select,[contenteditable],[role=slider],[role=tablist],[role=menu],video,audio')) return
-    if (k.code === 'ArrowLeft') turn(-1); else if (k.code === 'ArrowRight') turn(1)
+    if (k.code === 'ArrowLeft') key(-1); else if (k.code === 'ArrowRight') key(1)
   }, { signal })
 
   name()
