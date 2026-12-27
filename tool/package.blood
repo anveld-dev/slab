@@ -1,4 +1,4 @@
-/// `slab`, the program: import, export, check, compare, split, and the timings. See ../README.md#run-it.
+/// `slab`, the program: import, export, check, compare, split, and the timings. See ../README.md#commands.
 Package {
     name: "slab.tool"
     entry: "slab.tool.main"
