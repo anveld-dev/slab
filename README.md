@@ -61,7 +61,7 @@ What we do differently on disk:
 |---|---|---|
 | **`.rrd`** | Every value the same, in all 7 files. Rerun 0.24 or newer. | Every value the same again. `rerun rrd verify` passes. |
 | **MCAP** | Faster than Rerun's converter, with less memory | Every message, attachment and note comes back unchanged. Everything else goes in as JSON, and our import turns it back. |
-| **Parquet** | — | One file for each path. pyarrow and DataFusion read every value right. |
+| **Parquet** | — | One file for each path. Arrow's C++ library and the `parquet` crate read every value right. |
 
 [What gets lost on the way, how much memory it takes, and what's refused](tool/README.md#in-and-out).
 
@@ -102,7 +102,7 @@ Compared with `.rrd` and Rerun's tools:
 |---|---|
 | `src/` | The library, `slab`, with its tests. Autopsy builds on this |
 | `tool/` | The `slab` program, and [what it does](tool/README.md) |
-| `compare/` | [Scripts that check Slab](compare/README.md) against Rerun, MCAP and Parquet, and time them, with what they found |
+| `compare/` | [`bench`](compare/README.md), which checks Slab against Rerun, MCAP and Parquet, times them, and makes the page's numbers |
 | `site/` | [The page](site/README.md) that explains Slab next to `.rrd` and MCAP, with the newest timings |
 
 To build on it, add this to a `package.blood` and run `blood pkg lock`, which pins the newest commit:
@@ -132,8 +132,8 @@ blood build slab.tool.main -o /tmp/slab
 /tmp/slab split OUT -o FOLDER --parts 4        # cut it up; --help after any of these four says how
 /tmp/slab filter OUT -o NEW --keep /arm        # only some paths, fields, clocks or times
 /tmp/slab combine FILE... -o NEW               # join files, with repeats going in once
-/tmp/slab table QUESTIONS ANSWERS OUT...       # many fields at once; tables.py shows the format
-/tmp/slab clips QUESTIONS ANSWERS OUT...       # video for a moment; clips.py shows the format
+/tmp/slab table QUESTIONS ANSWERS OUT...       # many fields at once; compare/src/answers_tables.blood shows the format
+/tmp/slab clips QUESTIONS ANSWERS OUT...       # video for a moment; compare/src/answers_clips.blood shows the format
 /tmp/slab record LOG.bin OUT 60 1 64 100       # live test: seconds, speed, memory in MB, sync every ms
 ```
 

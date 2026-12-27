@@ -1,0 +1,156 @@
+/// `bench report`: puts the rounds together in results.json, and prints them in words and tables.
+namespace bench.summary
+
+/// `bench report [ROUNDS.json...]`
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, [], [])?
+    let r: bench.rounds.Rounds = bench.rounds.new()
+    for path in if f.words.is_empty() { h.measured()? } else { f.words.clone() } { bench.rounds.load(mut r, path)? }
+    let all: bench.report.Results = bench.report.sum(r)?
+    bench.folder(h.site())?
+    bench.write("${h.site()}/results.json", std.bytes.of_str(bench.report.json(all)))?
+    print(all)
+    bench.say("\nIt's in ${h.site()}/results.json. `bench page` checks the page with it.")
+    0
+}
+
+/// How to print a measure: what it's called, its unit, and what to divide by.
+struct Unit { measure: str, title: str, by: f64, places: u64 }
+
+fn units() -> Vec<Unit> {
+    [
+        Unit { measure: "size", title: "File size, MB", by: 1e6, places: 2 },
+        Unit { measure: "one field", title: "Read one field, ms", by: 1.0, places: 2 },
+        Unit { measure: "everything", title: "Read everything, ms", by: 1.0, places: 2 },
+        Unit { measure: "tables", title: "Three tables, ms", by: 1.0, places: 2 },
+        Unit { measure: "value half", title: "One value, µs, half are under", by: 1.0, places: 2 },
+        Unit { measure: "value 99", title: "One value, µs, 99% are under", by: 1.0, places: 2 },
+        Unit { measure: "jump half", title: "Jump in a video, µs, half are under", by: 1.0, places: 2 },
+        Unit { measure: "jump 99", title: "Jump in a video, µs, 99% are under", by: 1.0, places: 2 },
+    ]
+}
+
+/// The same for what gets recorded, as rows or in batches.
+fn recorded() -> Vec<Unit> {
+    [
+        Unit { measure: "rows/s", title: "million rows a second", by: 1e6, places: 2 },
+        Unit { measure: "cpu ns", title: "ns of processor a row", by: 1.0, places: 0 },
+        Unit { measure: "memory", title: "MB of memory", by: 1.0, places: 0 },
+        Unit { measure: "file", title: "MB on disk", by: 1.0, places: 2 },
+        Unit { measure: "call half", title: "µs a call, half are under", by: 1e3, places: 2 },
+        Unit { measure: "call 99", title: "µs a call, 99% are under", by: 1e3, places: 2 },
+    ]
+}
+
+pub fn print(r: bench.report.Results) needs { std.sys.Stdio } {
+    let rounds: str = if r.fewest == r.most { "${r.most}" } else { "${r.fewest} to ${r.most}" }
+    bench.say("$rounds ${if r.most == 1 { "round" } else { "rounds" }}. The best one of each counts, and a win has to hold in the middle one too.\n")
+    for u in units() { by_recording(r, u) }
+    written(r)
+    score(r)
+    draws(r)
+    unsteady(r)
+}
+
+fn heading(title: str) -> str {
+    let line: str = "${bench.left(title, 38)}${bench.right("Slab", 11)}"
+    for v in bench.report.rivals() { line.push(bench.right(v.name, 22)) }
+    line
+}
+
+fn by_recording(r: bench.report.Results, u: Unit) needs { std.sys.Stdio } {
+    let .Some(each) = r.against.get_cloned(u.measure) else { return }
+    bench.say(heading(u.title))
+    for (folder, sides) in each.into_entries() { bench.say(line("  ${called(folder)}", sides, u)) }
+    bench.say("")
+}
+
+fn written(r: bench.report.Results) needs { std.sys.Stdio } {
+    for (how, title) in [("row", "Record single rows"), ("batch", "Record batches")] {
+        if !r.against.contains("$how rows/s") { continue }
+        bench.say(heading(title))
+        for u in recorded() {
+            let measure: str = "$how ${u.measure}"
+            let sides: Map<str, bench.report.Verdict> = (r.against.get_cloned(measure).unwrap_or(Map.new())).get_cloned("log").unwrap_or(Map.new())
+            bench.say(line("  ${u.title}", sides, u))
+            let safe: Vec<f64> = bench.report.marks_of(r.numbers, measure, "log").get_cloned("slab forced to disk") ?? []
+            if u.measure == "rows/s" && !safe.is_empty() { bench.say("${bench.left("    forced to disk every 100 ms", 38)}${bench.right(bench.show(safe[0] / u.by, u.places), 11)}") }
+        }
+        bench.say("")
+    }
+}
+
+fn line(name: str, sides: Map<str, bench.report.Verdict>, u: Unit) -> str {
+    let out: str = bench.left(name, 38)
+    let first: bool = true
+    for rival in bench.report.rivals() {
+        let .Some(v) = sides.get_cloned(rival.key) else { if !first { out.push(bench.right("", 22)) }; continue }
+        if first { out.push(bench.right(bench.show(v.ours / u.by, u.places), 11)); first = false }
+        out.push(bench.right("${bench.show(v.theirs / u.by, u.places)}${bench.right(outcome(v), 11)}", 22))
+    }
+    out
+}
+
+/// How a test ended for Slab: `3.1x`, `lost 1.2x` or `draw`.
+fn outcome(v: bench.report.Verdict) -> str { match v.how { .Win => times(v.times), .Same => "draw", .Lose => "lost ${times(v.times)}" } }
+
+pub fn times(x: f64) -> str { "${bench.show(x, if x < 1.095 { 2 } else if x < 9.95 { 1 } else { 0 })}x" }
+
+/// What the page calls a recording or a video.
+fn called(folder: str) -> str {
+    for c in bench.rounds.cases() { if c.folder == folder { return c.name.clone() } }
+    for f in bench.rounds.films() { if f.folder == folder { return f.name.clone() } }
+    folder.clone()
+}
+
+/// The scoreboard: wins, draws and losses over the five main tests.
+fn score(r: bench.report.Results) needs { std.sys.Stdio } {
+    bench.say("Slab against ${bench.right("wins", 14)}${bench.right("draws", 7)}${bench.right("losses", 8)}")
+    for rival in bench.report.rivals() {
+        let (wins, draws, losses): (u64, u64, u64) = (0, 0, 0)
+        for measure in bench.report.main_tests() {
+            for sides in r.against.get_cloned(measure).unwrap_or(Map.new()).values() {
+                if sides.get_cloned(rival.key) is .Some(v) { match v.how { .Win => { wins += 1 }, .Same => { draws += 1 }, .Lose => { losses += 1 } } }
+            }
+        }
+        bench.say("  ${bench.left(rival.name, 20)}${bench.right("$wins", 5)}${bench.right("$draws", 7)}${bench.right("$losses", 8)}")
+    }
+    bench.say("")
+}
+
+fn draws(r: bench.report.Results) needs { std.sys.Stdio } {
+    let l: Vec<str> = []
+    for (measure, each) in r.against.entries() {
+        for (folder, sides) in each.entries() {
+            for (rival, v) in sides.entries() {
+                if v.how != .Same { continue }
+                let why: str = match v.why.clone() { "turns" => "the middle rounds disagree", "close" => "within 10%", _ => "equal" }
+                l.push("  ${bench.left("$measure, ${called(folder)}", 36)}${bench.left(rival, 7)}${bench.right(bench.show(v.ours, 2), 14)}${bench.right(bench.show(v.theirs, 2), 14)}  $why")
+            }
+        }
+    }
+    if l.is_empty() { return }
+    bench.say("Draws")
+    for x in l { bench.say(x) }
+    bench.say("")
+}
+
+/// A number that was much worse in the middle round than in the best one says the computer was busy, and that more rounds would help.
+fn unsteady(r: bench.report.Results) needs { std.sys.Stdio } {
+    let (all, shaky): (u64, Vec<(f64, str)>) = (0, [])
+    for (measure, each) in r.numbers.entries() {
+        for (folder, marks) in each.entries() {
+            for (who, v) in marks.entries() {
+                if v.len() != 3 { continue }
+                all += 1
+                let off: f64 = std.f64.max(v[0], v[1]) / std.f64.min(v[0], v[1])
+                if off > 1.5 { shaky.push((off, "  ${bench.left("$measure, ${called(folder)}", 36)}${bench.left(who, 26)}${times(off)} worse in the middle round")) }
+            }
+        }
+    }
+    if !r.busy.is_empty() { bench.say("Other programs used ${bench.show(bench.median(r.busy), 1)} cores in the middle round, and ${bench.show(bench.most(r.busy), 1)} in the busiest.") }
+    if shaky.is_empty() { bench.say("Steady: no number was more than 1.5x worse in the middle round than in the best one."); return }
+    bench.say("${bench.count(shaky.len())} of ${bench.count(all)} numbers were more than 1.5x worse in the middle round than in the best one. More rounds on a quiet computer would settle them.")
+    shaky.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    for (_, x) in shaky.slice(0, std.num.min(8, shaky.len())) { bench.say(x) }
+}

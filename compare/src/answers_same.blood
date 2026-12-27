@@ -1,0 +1,116 @@
+/// `bench check same`: does our copy of an `.rrd` hold exactly what's in it? Compares every value.
+namespace bench.answers.same
+
+pub const USAGE: str = "same NATIVE FILE.rrd DUMP [front|index|raw]      (NATIVE is rerun-native, and DUMP comes from `slab dump`)"
+
+/// `front` asks Rerun's own reader, which brings chunks from older versions up to date as it reads. `index` does too,
+/// but finds them by the index. With `raw`, the file's Arrow tables are unpacked without Rerun, to see what was stored.
+///
+/// Rerun also upgrades the screen layouts saved in an old file, so with `front` and `index` those may differ. They're
+/// counted, but only `raw` can say if they're wrong.
+pub fn command(a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let how: str = if a.len() > 4 { a[4].clone() } else { "front" }
+    let said: str = match how { "front" => "as Rerun reads it", "index" => "as Rerun finds it by its index", "raw" => "as stored", _ => fail bench.Wrong { why: "usage: bench check $USAGE" } }
+    let file: str = "${a[3]}.theirs"
+    let _ = bench.run([a[1].clone(), "values", a[2].clone(), file.clone(), how.clone()])?
+    let theirs: Vec<u8> = bench.read(file)?
+    let _ = try std.sys.Fs.remove(file)
+    let r: Result = compare(theirs, bench.read(a[3])?, how != "raw")?
+    for x in r.wrong { bench.say(x) }
+    if r.upgraded > 0 { bench.say("${r.upgraded} differences in saved layouts, which Rerun upgrades. `raw` compares them as they're stored.") }
+    bench.say("${bench.answers.called(a[2])} $said: ${r.chunks} chunks, ${bench.count(r.bytes)} bytes of values compared, ${r.wrong.len()} differences")
+    if r.wrong.is_empty() { 0 } else { 1 }
+}
+
+pub struct Column { names: Vec<str>, values: bench.answers.Span }
+
+pub struct Chunk { layout: bool, app: str, recording: str, path: str, clocks: u64, columns: Vec<Column> }
+
+/// The values of the column by this name.
+pub fn Chunk.values(c: Chunk, name: str) -> Option<bench.answers.Span> {
+    for x in c.columns { if x.names[0] == name { return .Some(x.values) } }
+    .None
+}
+
+/// Takes apart what `slab dump` and `rerun-native values` write.
+pub fn parse(b: [u8]) -> Vec<Chunk> fails { bench.Wrong } {
+    let out: Vec<Chunk> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let kind: bench.answers.Span = bench.answers.take(b, mut at, 1)?
+        let c: Chunk = Chunk { layout: b[kind.from] == 1, app: bench.answers.take_text(b, mut at)?, recording: bench.answers.take_text(b, mut at)?, path: bench.answers.take_text(b, mut at)?, clocks: bench.answers.take_u32(b, mut at)?, columns: [] }
+        for _ in 0..bench.answers.take_u32(b, mut at)? {
+            let names: Vec<str> = [bench.answers.take_text(b, mut at)? for _ in 0..4]
+            let n: u64 = bench.answers.take_u64(b, mut at)?
+            c.columns.push(Column { names, values: bench.answers.take(b, mut at, n)? })
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// `upgraded` is how many differences there are in saved layouts, if those are allowed to have some.
+pub struct Result { chunks: u64, bytes: u64, wrong: Vec<str>, upgraded: u64 }
+
+/// `layouts_may` is true if Rerun may have upgraded the saved layouts.
+pub fn compare(theirs: [u8], ours: [u8], layouts_may: bool) -> Result fails { bench.Wrong } {
+    let all: Result = Result { chunks: 0, bytes: 0, wrong: [], upgraded: 0 }
+    let (a, b) = (parse(theirs)?, parse(ours)?)
+    all.chunks = a.len()
+    let (left, right) = (by_key(a, theirs)?, by_key(b, ours)?)
+    // Lists, not single chunks: if one is there twice, it had better be there twice in both.
+    for k in left.keys_view() {
+        let mine: Vec<u64> = right.lookup(k) ?? []
+        let his: Vec<u64> = left.lookup(k) ?? []
+        let wrong: Vec<str> = []
+        if mine.len() != his.len() { wrong.push("${his.len()} times in Rerun's, ${mine.len()} in ours: ${bench.tail(k, 150)}") }
+        else { for i in 0..his.len() { columns(a[his[i]], b[mine[i]], theirs, ours, mut wrong, mut all.bytes) } }
+        all.add(layouts_may && a[his[0]].layout, wrong)
+    }
+    for k in right.keys_view() {
+        if left.contains(k) { continue }
+        let mine: Vec<u64> = right.lookup(k) ?? []
+        all.add(layouts_may && b[mine[0]].layout, ["0 times in Rerun's, ${mine.len()} in ours: ${bench.tail(k, 150)}"])
+    }
+    all
+}
+
+fn Result.add(mut r: Result, upgraded: bool, wrong: Vec<str>) { if upgraded { r.upgraded += wrong.len() } else { for x in wrong { r.wrong.push(x.clone()) } } }
+
+/// Chunks that should be the same one: from the same place, with the same row IDs and the same columns.
+fn by_key(chunks: Vec<Chunk>, b: [u8]) -> Map<str, Vec<u64>> fails { bench.Wrong } {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for i in 0..chunks.len() {
+        let c: view Chunk = chunks[i]
+        let (Option.Some(times), Option.Some(counts)) = (c.values("row time"), c.values("row count")) else { fail bench.Wrong { why: "a chunk of ${c.path} has no row IDs" } }
+        let names: Vec<str> = [x.names[0].clone() for x in c.columns]
+        names.sort()
+        let k: str = "${std.hash.xxh64(times.of(b), 0)} ${std.hash.xxh64(counts.of(b), 0)} ${c.clocks} ${std.text.join(names, ",")} ${c.layout} ${c.app} ${c.recording} ${c.path}"
+        let l: Vec<u64> = out.lookup(k) ?? []
+        l.push(i)
+        out.insert(k, l)
+    }
+    out
+}
+
+/// Every column of the same chunk on both sides, by name.
+fn columns(a: Chunk, b: Chunk, theirs: [u8], ours: [u8], mut wrong: Vec<str>, mut bytes: u64) {
+    let (x, y) = (sorted(a, theirs), sorted(b, ours))
+    if x.len() != y.len() { wrong.push("${a.path} has ${x.len()} columns in Rerun's, ${y.len()} in ours") }
+    for i in x { bytes += a.columns[i].values.to - a.columns[i].values.from }
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let (c, d) = (a.columns[x[i]].clone(), b.columns[y[i]].clone())
+        let (v, w) = (c.values.of(theirs), d.values.of(ours))
+        if c.names != d.names { wrong.push("differs: ${a.path} is ${std.text.join(c.names, " ")} in Rerun's, ${std.text.join(d.names, " ")} in ours") }
+        else if v != w { wrong.push("differs: ${a.path} ${std.text.join(c.names, " ")}, ${v.len()} bytes in Rerun's, ${w.len()} in ours, from byte ${bench.answers.apart(v, w)}") }
+    }
+}
+
+fn sorted(c: Chunk, b: [u8]) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..c.columns.len()]
+    order.sort_by { (i: u64, j: u64) -> Ordering =>
+        let o: Ordering = std.text.join(c.columns[i].names, "\t").cmp(std.text.join(c.columns[j].names, "\t"))
+        if o == .Equal { std.slice.cmp(c.columns[i].values.of(b), c.columns[j].values.of(b)) } else { o }
+    }
+    order
+}

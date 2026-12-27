@@ -1,24 +1,20 @@
-//! The same recordings as Parquet and MCAP, each set up as well as we know how.
+//! The same recordings as MCAP, set up as well as we know how.
 //!
-//!     others make FILE.rrd CLOCK OUT...              converts a recording. A name ending in .mcap makes an MCAP file, any
-//!                                                    other a folder with one Parquet file per table. The name picks how:
-//!                                                    z, l, n, z64, l64 (.mcap) or z, zs, ls, see the two writers
-//!     others check FILE.rrd CLOCK SIDE QUESTIONS...  every value, moment, clip and table, against a slow plain search
+//!     others make FILE.rrd CLOCK OUT.mcap...         converts a recording. The name picks how: z, l, n, z64 or l64, see the writer
+//!     others check FILE.rrd CLOCK FILE.mcap QUESTIONS...   every value, moment, clip and table, against a slow plain search
 //!     others cells FILE.rrd QUESTIONS...             rows and filled cells in each table, by Rerun's own engine
-//!     others time SIDE PATH FIELD                    opening, one field, everything
-//!     others ask SIDE QUESTIONS                      one field at a moment
-//!     others clips SIDE QUESTIONS [CLOCK]            video for a moment
-//!     others table SIDE QUESTIONS...                 many fields lined up by time
-//!     others record LOG.bin OUT HOW ROWS REPEATS     logging, so many rows at a time
-//!     others damage SIDE WORK TRIES SEED             flips a byte and reads everything back
-//!     others cut SIDE WORK TRIES SEED                cuts the file short and reads what's left
-//!     others types FILE.rrd CLOCK                    what's in a recording
+//!     others time FILE.mcap PATH FIELD               opening, one field, everything
+//!     others ask FILE.mcap QUESTIONS                 one field at a moment
+//!     others clips FILE.mcap QUESTIONS [CLOCK]       video for a moment
+//!     others table FILE.mcap QUESTIONS...            many fields lined up by time
+//!     others damage FILE.mcap TRIES SEED             flips a byte and reads everything back
 //!
-//! SIDE is a file or folder that `make` wrote. CLOCK is the one the questions use most: MCAP sorts and searches by it.
-//! Neither library can line up fields by time, so `line_up` does it for both. It returns row numbers and copies nothing.
+//! CLOCK is the one the questions use most: MCAP sorts and searches by it.
+//! The library can't line up fields by time, so `line_up` does it. It returns row numbers and copies nothing.
 use crate::*;
 use arrow::array::*;
 use arrow::datatypes::DataType;
+use crate::others_mcap::{File, write};
 use std::collections::BTreeMap;
 
 /// Rows of one path that have the same fields and clocks. `parts` holds a field in the simplest form that keeps every
@@ -69,6 +65,23 @@ pub fn simplest(l: &ListArray) -> Vec<ArrayRef> {
 fn blob(n: usize, at: &dyn Fn(usize) -> Option<(usize, usize)>, b: &[u8]) -> ArrayRef { Arc::new((0..n).map(|i| at(i).map(|(x, y)| &b[x..y])).collect::<LargeBinaryArray>()) }
 fn blobs(l: &ListArray, w: usize) -> ArrayRef { let o = l.value_offsets(); blob(l.len(), &|i| l.is_valid(i).then(|| (o[i] as usize * w, o[i + 1] as usize * w)), bytes_of(l.values()).unwrap().0) }
 
+/// The simplest type that holds the same values: bytes and text of one kind each, and numbers for times.
+fn simple_type(t: &DataType) -> DataType {
+    use DataType::*;
+    let of = |f: &arrow::datatypes::FieldRef| Arc::new(f.as_ref().clone().with_data_type(simple_type(f.data_type())));
+    match t {
+        Binary | BinaryView | FixedSizeBinary(_) => LargeBinary,
+        LargeUtf8 | Utf8View => Utf8,
+        Dictionary(_, v) => simple_type(v),
+        Timestamp(..) | Duration(_) | Time64(_) | Date64 => Int64,
+        Time32(_) | Date32 => Int32,
+        List(f) => List(of(f)),
+        FixedSizeList(f, n) => FixedSizeList(of(f), *n),
+        Struct(f) => Struct(f.iter().map(of).collect()),
+        t => t.clone(),
+    }
+}
+
 /// Everything in an `.rrd`, one table for every path and set of fields, in the order of `clock`.
 pub fn tables(path: &str, clock: &str) -> Vec<Table> {
     let mut groups: BTreeMap<(bool, String, bool, Vec<String>, Vec<String>), Vec<Arc<Chunk>>> = BTreeMap::new();
@@ -91,6 +104,7 @@ pub fn tables(path: &str, clock: &str) -> Vec<Table> {
         let cols = fields.iter().map(|f| {
             let all: Vec<ArrayRef> = chunks.iter().map(|c| Arc::new(c.components().values().find(|x| x.descriptor.component.as_str() == f).unwrap().list_array.clone()) as ArrayRef).collect();
             let one = arrow::compute::take(&arrow::compute::concat(&all.iter().map(|x| x.as_ref()).collect::<Vec<_>>()).unwrap(), &at, None).unwrap();
+            let one = arrow::compute::cast(&one, &simple_type(one.data_type())).unwrap();
             (f.clone(), simplest(one.as_any().downcast_ref::<ListArray>().unwrap()))
         }).collect();
         Table { path, layout, still, clocks: clocks.into_iter().zip(times).map(|(n, t)| (n, order.iter().map(|i| t[*i as usize]).collect())).collect(), fields: cols, rows }
@@ -127,19 +141,6 @@ pub fn needed(map: &mut [u32], rows: usize) -> Option<Vec<u32>> {
     for r in map { if *r == NONE { continue; } if last != NONE && *r != last { k += 1; } last = *r; *r = k; }
     Some(used)
 }
-
-/// What both of them have to be able to do. `prepare` is what a viewer does once, when it opens a recording.
-pub trait Side {
-    fn prepare(&mut self);
-    fn field(&self, path: &str, field: &str) -> Vec<ArrayRef>;
-    fn everything(&self) -> usize;
-    fn moment(&self, path: &str, field: &str, clock: &str, at: i64) -> Option<(i64, Vec<ArrayRef>)>;
-    fn clip(&self, path: &str, clock: &str, at: i64) -> Vec<ArrayRef>;
-    fn table(&self, q: &Ask) -> Answer;
-    fn all(&self) -> Vec<Table>;
-}
-
-pub fn side(path: &str) -> Box<dyn Side> { if path.ends_with(".mcap") { Box::new(others_mcap::File::open(path)) } else { Box::new(others_parquet::Folder::open(path)) } }
 
 fn ask_of(f: &str) -> Ask {
     let (paths, _) = question(f);
@@ -198,7 +199,7 @@ pub fn all_same(a: &[ArrayRef], b: &[ArrayRef]) -> bool { a.len() == b.len() && 
 
 fn check(rrd: &str, clock: &str, path: &str, asks: &[String]) {
     let t = tables(rrd, clock);
-    let mut s = side(path);
+    let mut s = File::open(path);
     let mut got = s.all();
     assert_eq!(t.len(), got.len());
     let (mut values, mut bad) = (0, 0);
@@ -258,45 +259,32 @@ fn cells(path: &str, f: &str) -> (usize, usize) {
 
 pub fn main(a: &[String]) {
     match a[0].as_str() {
-        "make" => { let t = tables(&a[1], &a[2]); for out in &a[3..] { let how = std::path::Path::new(out).file_stem().unwrap().to_str().unwrap().to_owned(); if out.ends_with(".mcap") { others_mcap::write(&t, &a[2], out, &how) } else { others_parquet::write(&t, &a[2], out, &how) } } }
+        "make" => { let t = tables(&a[1], &a[2]); for out in &a[3..] { write(&t, &a[2], out, std::path::Path::new(out).file_stem().unwrap().to_str().unwrap()) } }
         "check" => check(&a[1], &a[2], &a[3], &a[4..]),
-        "record" => crate::others_live::record(&a[1], &a[2], &a[3], a[4].parse().unwrap(), a[5].parse().unwrap()),
-        "damage" => crate::others_live::damage(&a[1], &a[2], a[3].parse().unwrap(), a[4].parse().unwrap()),
-        "cut" => crate::others_live::cut(&a[1], &a[2], a[3].parse().unwrap(), a[4].parse().unwrap()),
+        "damage" => crate::others_damage::damage(&a[1], a[2].parse().unwrap(), a[3].parse().unwrap()),
         "cells" => for f in &a[2..] { let (r, c) = cells(&a[1], f); println!("table\t{r}\t{c}"); },
         "time" => {
-            let (o, _) = mid(|| side(&a[1]));
-            let (f, rows) = mid(|| side(&a[1]).field(&a[2], &a[3]).first().map_or(0, |x| x.len()));
-            let (e, n) = mid(|| side(&a[1]).everything());
+            let (o, _) = mid(|| File::open(&a[1]));
+            let (f, rows) = mid(|| File::open(&a[1]).field(&a[2], &a[3]).first().map_or(0, |x| x.len()));
+            let (e, n) = mid(|| File::open(&a[1]).everything());
             println!("{o:.3}\t{f:.3}\t{e:.3}\t{rows}\t{n}");
         }
         "ask" => {
-            let mut s = side(&a[1]); s.prepare();
+            let mut s = File::open(&a[1]); s.prepare();
             let text = std::fs::read_to_string(&a[2]).unwrap();
             let (mut v, mut n) = (vec![], 0);
             for l in text.lines() { let q: Vec<&str> = l.split('\t').collect(); let at = q[5].parse().unwrap(); let t = Instant::now(); n += std::hint::black_box(s.moment(q[2], q[3], q[4], at)).is_some() as usize; v.push(t.elapsed().as_secs_f64() * 1e6); }
             spread(v, n);
         }
         "clips" => {
-            let mut s = side(&a[1]); s.prepare();
+            let mut s = File::open(&a[1]); s.prepare();
             let text = std::fs::read_to_string(&a[2]).unwrap();
             let only = a.get(3);
             let (mut v, mut n) = (vec![], 0);
             for l in text.lines() { let q: Vec<&str> = l.split('\t').collect(); if only.is_some_and(|c| q[3] != c) { continue; } let at = q[4].parse().unwrap(); let t = Instant::now(); n += std::hint::black_box(s.clip(q[2], q[3], at)).first().map_or(0, |x| x.len()); v.push(t.elapsed().as_secs_f64() * 1e6); }
             spread(v, n);
         }
-        "table" => for f in &a[2..] { let q = ask_of(f); let (t, n) = mid(|| std::hint::black_box(side(&a[1]).table(&q)).times.len()); println!("{t:.3}\t{n}"); },
-        "types" => {
-            let mut n: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-            let t = tables(&a[1], &a[2]);
-            println!("{} tables, {} rows, {} columns", t.len(), t.iter().map(|x| x.rows).sum::<usize>(), t.iter().map(|x| x.fields.iter().map(|f| f.1.len()).sum::<usize>()).sum::<usize>());
-            for x in &t { for f in &x.fields { let e = n.entry(format!("{} x{}{}", f.1[0].data_type(), f.1.len(), if x.layout { " layout" } else { "" })).or_default(); e.0 += 1; e.1 += f.1[0].null_count().min(1); e.2 += x.rows; } }
-            let mut at: BTreeMap<(&str, &str), Vec<(bool, usize)>> = BTreeMap::new();
-            for x in t.iter().filter(|x| !x.layout) { for f in &x.fields { at.entry((&x.path, &f.0)).or_default().push((x.still, x.rows)); } }
-            for (k, v) in at.iter().filter(|x| x.1.len() > 1) { println!("  in several tables: {k:?} {v:?}"); }
-            println!("  longest path {}", t.iter().map(|x| x.path.len()).max().unwrap());
-            for (k, v) in n { println!("  {:4} fields, {:3} with gaps, {:7} rows  {}", v.0, v.1, v.2, &k[..k.len().min(150)]); }
-        }
+        "table" => for f in &a[2..] { let q = ask_of(f); let (t, n) = mid(|| std::hint::black_box(File::open(&a[1]).table(&q)).times.len()); println!("{t:.3}\t{n}"); },
         other => panic!("don't know {other}"),
     }
 }

@@ -1,0 +1,151 @@
+/// `mcap-back`: does everything that isn't a message survive a trip through MCAP?
+///
+/// Each `.rrd` is imported, exported as an MCAP, imported again and exported as an `.rrd`. That should have the same rows as the
+/// first one, in the same order, with every value the same to the bit. Chunks don't start and end in the same places, so the
+/// rows of a channel are joined first. The MCAP has one JSON message for every row, and its schema has a place for every key.
+namespace bench.trips
+
+/// Of a file with more rows than this, only about so many messages are held against their schema.
+const CHECKED: u64 = 5000
+
+/// All the chunks with the same path, columns and notes: a sum of every value of every column.
+pub struct Joined { chunk: u64, sums: Vec<Vec<Sum>> }
+
+pub fn mcap_back(p: Programs, work: str, files: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    ending(each(files.len(), AT_ONCE) { i => try mcap_trip(p, work, i, files[i]) }, files.len())
+}
+
+fn mcap_trip(p: Programs, work: str, i: u64, file: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let name: str = bench.title(file)
+    let dir: str = room(work, i, name)?
+    let mcap: str = "$dir/$name.mcap"
+    let back: str = "$dir/$name.rrd"
+    for step in [["import", "$file", "$dir/a.slab"], ["mcap-export", "$dir/a.slab", "$mcap"], ["mcap-import", "$mcap", "$dir/b.slab"], ["export", "$dir/b.slab", "$back"]] {
+        let _ = bench.run([p.slab.clone(), step[0].clone(), step[1].clone(), step[2].clone()])?
+    }
+    let _ = bench.run([p.native.clone(), "trips-chunks", file.clone(), "$dir/before", "rows"])?
+    let a: Contents = read_contents(bench.read("$dir/before")?, true)?
+    let b: Contents = contents(p.native, back, "rows")?
+    let r: Report = Report.new()
+    let channels: u64 = same_channels(mut r, a.chunks, b.chunks)
+    let different: u64 = r.wrong
+    let rows: u64 = 0
+    for c in a.chunks { rows += c.rows }
+    let told: Heard = hear(p.native, mcap, "$dir/heard", std.num.max(1, rows / CHECKED))?
+    if told.messages.len() != rows { r.bad("${told.messages.len()} messages for $rows rows") }
+    let unlike: u64 = unlike_schemas(mut r, told)?
+    r.say("$name: ${bench.count(rows)} rows of $channels channels, $different channels different; ${bench.count(told.messages.len())} messages in ${bench.count(bench.size(mcap)?)} bytes, $unlike unlike their schema")
+    if r.wrong == 0 { clear(dir)? }
+    r
+}
+
+// ---- Channels ----
+
+/// Compares every channel of two files, and gives back how many the first one has.
+pub fn same_channels(mut r: Report, a: Vec<Chunk>, b: Vec<Chunk>) -> u64 {
+    let x: Vec<Joined> = joined(a)
+    let y: Vec<Joined> = joined(b)
+    for j in x {
+        let c: view Chunk = a[j.chunk]
+        match y.find_index({ k => same_channel(c, b[k.chunk]) }) {
+            .None => r.bad("${c.path} isn't there anymore with ${columns_text(c)}"),
+            .Some(k) => if y[k].sums != j.sums { r.bad("${c.path} has other values or rows") },
+        }
+    }
+    for k in y { if x.find_index({ j => same_channel(a[j.chunk], b[k.chunk]) }).is_none() { r.bad("${b[k.chunk].path} is new with ${columns_text(b[k.chunk])}") } }
+    x.len()
+}
+
+/// Puts together the chunks of each channel, in the order they're in the file. `chunk` is the first one of them.
+fn joined(l: Vec<Chunk>) -> Vec<Joined> {
+    let out: Vec<Joined> = []
+    for i in 0..l.len() {
+        match out.find_index({ j => same_channel(l[j.chunk], l[i]) }) {
+            .None => out.push(Joined { chunk: i, sums: [c.sums.clone() for c in l[i].cols] }),
+            .Some(k) => for c in 0..l[i].cols.len() { out[k].sums[c].append_copy(l[i].cols[c].sums) },
+        }
+    }
+    out
+}
+
+/// The same recording and path, the same columns, and the same said about them.
+fn same_channel(a: Chunk, b: Chunk) -> bool {
+    if a.path != b.path || a.layout != b.layout || a.recording != b.recording || a.app != b.app || a.cols.len() != b.cols.len() { return false }
+    for i in 0..a.cols.len() {
+        let (x, y): (view Field, view Field) = (a.cols[i].field, b.cols[i].field)
+        if x.name != y.name || show_type(x) != show_type(y) || kept(x.notes) != kept(y.notes) { return false }
+    }
+    kept(a.notes) == kept(b.notes)
+}
+
+fn columns_text(c: Chunk) -> str { std.text.join([show_field(look(x.field)) for x in c.cols], "; ") }
+
+// ---- Messages against their schemas ----
+
+/// How many messages aren't what the schema of their channel says. Every row of a small file, and some of a big one.
+fn unlike_schemas(mut r: Report, h: Heard) -> u64 fails { bench.Wrong } {
+    let schemas: Vec<std.json.Value> = []
+    for c in h.channels {
+        let .Some(s) = c.schema else { fail bench.Wrong { why: "${c.topic} has no schema" } }
+        if c.encoding != "json" || s.encoding != "jsonschema" { fail bench.Wrong { why: "${c.topic} is ${c.encoding} with a ${s.encoding}" } }
+        schemas.push(json(s.data, "The schema of ${c.topic}")?)
+    }
+    let before: u64 = r.wrong
+    for m in h.messages {
+        if m.data.is_empty() { continue }
+        let odd: Vec<str> = []
+        fits(json(m.data, "A message of ${h.channels[m.channel].topic}")?, schemas[m.channel], mut odd)?
+        for o in odd { r.bad("${h.channels[m.channel].topic}: $o") }
+    }
+    r.wrong - before
+}
+
+fn json(b: Vec<u8>, what: str) -> std.json.Value fails { bench.Wrong } { std.json.Value.parse_bytes(b) catch { std.json.Bad { .. } => fail bench.Wrong { why: "$what isn't JSON" } } }
+
+/// Adds everything in `v` that isn't what the schema says. Only what JSON can't say may be text instead of a number.
+pub fn fits(v: std.json.Value, schema: std.json.Value, mut odd: Vec<str>) fails { bench.Wrong } {
+    let kind: str = text_of(schema, "type")?
+    if v.is_null() { return }
+    if !is_a(v, kind)? { odd.push("${bench.tail(v.encode(), 80)} should be of type $kind"); return }
+    match v {
+        .Object { keys, values } => {
+            let .Some(places) = schema.get_view("properties") else { fail bench.Wrong { why: "A schema for objects has no properties" } }
+            for i in 0..keys.len() {
+                match places.get_view(keys.get(i)) {
+                    .Some(s) => fits(values.get(i), s, mut odd)?,
+                    .None => odd.push("the schema has no place for ${keys.get(i)}"),
+                }
+            }
+        },
+        .List { items } => {
+            let .Some(s) = schema.get_view("items") else { fail bench.Wrong { why: "A schema for lists has no items" } }
+            for i in 0..items.len() { fits(items.get(i), s, mut odd)? }
+        },
+        _ => {},
+    }
+}
+
+fn text_of(v: std.json.Value, key: str) -> str fails { bench.Wrong } {
+    let .Some(x) = v.get_view(key) else { fail bench.Wrong { why: "A schema has no $key" } }
+    x.as_str() ?? fail bench.Wrong { why: "A schema has an odd $key" }
+}
+
+fn is_a(v: std.json.Value, kind: str) -> bool fails { bench.Wrong } {
+    match kind {
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "string" => v.is_str(),
+        "boolean" => v.is_bool(),
+        "integer" => match v { .Number { value } => !is_fraction(value.text), _ => false },
+        "number" => match v {
+            .Number { value } => is_fraction(value.text),
+            .Str { value } => { let w: str = value.split(":")[0].clone(); w == "NaN" || w == "Infinity" || w == "-Infinity" },
+            _ => false,
+        },
+        _ => fail bench.Wrong { why: "A schema has the type $kind" },
+    }
+}
+
+/// Whether a number is written as one that can have a fraction, like `1.0` or `1e5`.
+fn is_fraction(s: str) -> bool { s.contains(".") || s.contains("e") || s.contains("E") }

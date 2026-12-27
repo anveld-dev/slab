@@ -1,0 +1,34 @@
+/// Where the benchmark keeps things. It's all in one folder, `compare/out` unless `--home` says otherwise:
+///
+///     bin/       the programs: slab, rerun-native, rerun, mcap, mcap-read, rerun-cpp
+///     data/      a folder for each recording, `v` with one for each video, and quad.bin
+///     rounds/    what `bench run` measured: log.json, video.json, tables.json, files.json
+///     site/      results.json, demo.json and columns.json, as the page wants them
+///     work/      files that come and go
+namespace bench
+
+pub struct Home { root: str }
+
+pub fn Home.bin(h: Home, name: str) -> str { "${h.root}/bin/$name" }
+
+pub fn Home.data(h: Home) -> str { "${h.root}/data" }
+
+pub fn Home.rounds(h: Home) -> str { "${h.root}/rounds" }
+
+pub fn Home.site(h: Home) -> str { "${h.root}/site" }
+
+pub fn Home.work(h: Home) -> str { "${h.root}/work" }
+
+/// The files with rounds that are there.
+pub fn Home.measured(h: Home) -> Vec<str> needs { std.sys.Fs } fails { Wrong } {
+    let l: Vec<str> = ["${h.rounds()}/$n" for n in names(h.rounds()) if n.ends_with(".json")]
+    if l.is_empty() { fail Wrong { why: "No rounds in ${h.rounds()} yet. `bench run` makes them." } }
+    l
+}
+
+/// Fails with what to do about it if a program isn't there.
+pub fn Home.need(h: Home, name: str) -> str needs { std.sys.Fs } fails { Wrong } {
+    let path: str = h.bin(name)
+    if !there(path) { fail Wrong { why: "$path isn't there. `bench build` makes it." } }
+    path
+}

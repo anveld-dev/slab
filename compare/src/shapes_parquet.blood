@@ -1,0 +1,86 @@
+/// Parquet files, against the recordings they were made from.
+namespace bench.shapes
+
+/// How a recording came out. `cells` were compared by each reader, and `said` is how many things that the files say about themselves were checked.
+struct Compared { name: str, files: u64, rows: u64, found: u64, cells: u64, said: u64, size: u64, was: u64, bad: Vec<str>, types: Vec<(str, u64)> }
+
+fn Compared.failed(name: str, why: str) -> Compared { Compared { name: name.clone(), files: 0, rows: 0, found: 0, cells: 0, said: 0, size: 0, was: 0, bad: [why.clone()], types: [] } }
+
+/// Takes an .rrd into our format and out as Parquet, and has every value compared.
+fn compare(t: Tools, rrd: str) -> Compared needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let name: str = bench.title(rrd)
+    let at: str = "${t.folder}/$name"
+    let (slab, out, streams): (str, str, str) = ("$at.slab", "$at.parquet", "$at.arrow")
+    for e in ["slab", "parquet", "arrow"] { gone("$at.$e")? }
+    let _ = ask([t.slab.clone(), "import", rrd.clone(), slab.clone()])?
+    let _ = ask([t.slab.clone(), "parquet", slab.clone(), out.clone()])?
+    let check: Vec<str> = [t.native.clone(), "shapes-check", rrd.clone(), out.clone()]
+    if t.reader is .Some(reader) {
+        bench.folder(streams)?
+        let read: Vec<str> = [reader.clone()]
+        for f in bench.names(out) { if f.ends_with(".parquet") { read.push("$out/$f"); read.push("$streams/${bench.stem(f)}.arrow") } }
+        if read.len() > 1 { let _ = ask(read)? }
+        check.push(streams.clone())
+    }
+    let said: str = ask(check)?
+    if t.reader.is_some() { gone(streams)? }
+    let c: Compared = Compared.parse(name, said)?
+    if c.files == 0 || c.cells == 0 { c.bad.push("nothing was compared") }
+    c
+}
+
+/// What `shapes-check` printed: numbers, then a line for everything that's wrong.
+fn Compared.parse(name: str, said: str) -> Compared fails { bench.Wrong } {
+    let lines: Vec<str> = said.lines()
+    if lines.is_empty() { fail bench.Wrong { why: "shapes-check said nothing about $name" } }
+    let n: str = lines[0].clone()
+    let bad: Vec<str> = lines.slice(1, lines.len())
+    if bench.told(n, "wrong")? != bad.len() { fail bench.Wrong { why: "shapes-check found ${bench.told(n, "wrong")?} things wrong with $name, and named ${bad.len()}" } }
+    Compared { name: name.clone(), files: bench.told(n, "files")?, rows: bench.told(n, "rows")?, found: bench.told(n, "found")?, cells: bench.told(n, "cells")?, said: bench.told(n, "said")?, size: bench.told(n, "size")?, was: bench.told(n, "was")?, bad: move bad, types: [] }
+}
+
+fn twice(t: Tools) -> str { if t.reader.is_some() { "compared twice, in Rust and C++" } else { "compared once, in Rust, without the C++ reader" } }
+
+/// Do our Parquet files hold exactly what the recordings did?
+fn parquet(t: Tools, files: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let names: Vec<str> = [bench.title(f) for f in files]
+    for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail bench.Wrong { why: "Two files are called ${names[i]}" } } } }
+    let done: Vec<Compared> = std.tasks.for_n_bounded(files.len(), AT_ONCE) { i => try { compare(t, files[i])? } catch { bench.Wrong { why } => Compared.failed(names[i], why) } }
+    let wrong: u64 = 0
+    for c in done {
+        wrong += c.bad.len()
+        if c.files == 0 { bench.say("${c.name} couldn't be compared") } else { bench.say("${c.name}: ${bench.count(c.files)} files, ${bench.count(c.rows)} rows (${bench.count(c.found)} in the original), ${bench.count(c.cells)} cells ${twice(t)}, ${bench.count(c.said)} promises checked, ${mega(c.size)} MB (.rrd ${mega(c.was)}), ${c.bad.len()} wrong") }
+        complain(c.name, c.bad)
+    }
+    if wrong > 0 { 1 } else { 0 }
+}
+
+fn mega(bytes: u64) -> str { bench.show(bytes.to_f64() / 1e6, 2) }
+
+/// The same for random tables: lists in structs in vectors, nulls at any level, unions, maps, values that repeat a lot or never, NaN and -0.0.
+fn shapes(t: Tools, seeds: Vec<u64>) -> u8 needs { bench.World } {
+    let done: Vec<Compared> = std.tasks.for_n_bounded(seeds.len(), AT_ONCE) { i => try { shape(t, seeds[i])? } catch { bench.Wrong { why } => Compared.failed("shape ${seeds[i]}", why) } }
+    let (files, rows, cells, said, wrong): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    let types: Map<str, u64> = Map.new()
+    for c in done {
+        files += c.files; rows += c.rows; cells += c.cells; said += c.said
+        for k in c.types { types.insert(k.0.clone(), (types.lookup(k.0) ?? 0) + k.1) }
+        if !c.bad.is_empty() { wrong += 1; if wrong <= LINES { complain(c.name, c.bad) } }
+    }
+    let names: Vec<str> = [k.clone() for k in types.keys_view()]
+    names.sort()
+    bench.say("Columns with each type in them, at any depth:")
+    for k in names { bench.say("  ${bench.right(bench.count(types.lookup(k) ?? 0), 7)}  $k") }
+    bench.say("${bench.count(seeds.len())} random recordings, ${bench.count(files)} Parquet files, ${bench.count(rows)} rows, ${bench.count(cells)} cells ${twice(t)}, ${bench.count(said)} promises checked, $wrong wrong")
+    if wrong > 0 { 1 } else { 0 }
+}
+
+/// One of them. Its files stay if there's something wrong.
+fn shape(t: Tools, seed: u64) -> Compared needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let at: str = "${t.folder}/shape $seed"
+    let made: str = ask([t.native.clone(), "shapes-make", "$at.rrd", "$seed"])?
+    let c: Compared = compare(t, "$at.rrd")?
+    for l in made.lines() { let x: Vec<str> = l.split("\t"); if x.len() == 2 { c.types.push((x[0].clone(), bench.whole(x[1])?)) } }
+    if c.bad.is_empty() { for e in ["rrd", "slab", "parquet"] { gone("$at.$e")? } }
+    c
+}

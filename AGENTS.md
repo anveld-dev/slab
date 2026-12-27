@@ -3,7 +3,7 @@
 `src/` is the library, `tool/` the `slab` program. [README.md](README.md#whats-where) says what else is where.
 
 - Run `blood test --release` before you call a change finished. While you work, name the test files you need.
-- Speed is what this format is for. Before and after a change to a fast path, time it with a script from `compare/`.
+- Speed is what this format is for. Before and after a change to a fast path, time it with [`bench`](compare/README.md#running-it): `race`, `record`, `encode` or `speed`.
 - Autopsy pins a commit of this. A change to something public can break it, so
   say so in the commit.
 - No symbolic links: Blood won't fetch a package that has one.

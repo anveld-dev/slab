@@ -1,0 +1,161 @@
+/// `rrd-back`: is an exported `.rrd` the same as the one it came from?
+///
+/// Each file is imported, exported again, and compared chunk by chunk: the same rows in the same order, the same Arrow types,
+/// names and notes, and the same bytes in every value. Only these may differ: the chunk's own ID, whether a column is marked as
+/// sorted, how long it took to arrive, and whether repeated values were stored once in a list on the side.
+///
+/// If the original has an index, ours has to say the same: the same columns, and the same rows, times and counts for every
+/// chunk. Then `rerun rrd verify` goes over the exported file.
+namespace bench.trips
+
+/// What an index says about where a chunk is, which is different in every file.
+const PLACES: Vec<str> = ["chunk_id", "chunk_byte_offset", "chunk_byte_size", "chunk_byte_size_uncompressed"]
+
+pub fn rrd_back(p: Programs, work: str, files: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    ending(each(files.len(), AT_ONCE) { i => try rrd_trip(p, work, i, files[i]) }, files.len())
+}
+
+fn rrd_trip(p: Programs, work: str, i: u64, file: str) -> Report needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let name: str = bench.title(file)
+    let dir: str = room(work, i, name)?
+    let ours: str = "$dir/$name.slab"
+    let back: str = "$dir/$name.back.rrd"
+    let _ = bench.run([p.slab.clone(), "import", file.clone(), ours.clone()])?
+    let _ = bench.run([p.slab.clone(), "export", ours.clone(), back.clone()])?
+    let r: Report = Report.new()
+    let a: Contents = read_there(p, file, "$dir/before")?
+    let b: Contents = contents(p.native, back, "whole")?
+    same_chunks(mut r, a.chunks, b.chunks)
+    same_messages(mut r, bench.read(file)?, bench.read(back)?)?
+    let index: str = same_indexes(mut r, a.indexes, b.indexes)
+    let checked: std.sys.Output = bench.ran([p.rerun.clone(), "rrd", "verify", back.clone()])?
+    if !bench.ok(checked) { r.bad("Rerun says: ${bench.tail(checked.stderr, 400)}") }
+    let rows: u64 = 0
+    for c in a.chunks { rows += c.rows }
+    r.say("$name: ${a.chunks.len()} chunks, ${bench.count(rows)} rows, ${r.wrong} different; ${bench.count(bench.size(file)?)} bytes before, ${bench.count(bench.size(back)?)} after; $index")
+    if r.wrong == 0 { clear(dir)? }
+    r
+}
+
+/// What's in a file that isn't ours, without writing anything next to it.
+fn read_there(p: Programs, file: str, facts: str) -> Contents needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let _ = bench.run([p.native.clone(), "trips-chunks", file.clone(), facts.clone(), "whole"])?
+    let b: Vec<u8> = bench.read(facts)?
+    gone(facts)?
+    read_contents(b, false)?
+}
+
+// ---- Chunks ----
+
+/// Whether two files have the same chunks. They're paired up by recording, path and values, whatever their order.
+pub fn same_chunks(mut r: Report, a: Vec<Chunk>, b: Vec<Chunk>) {
+    let x: Vec<u64> = in_order(a)
+    let y: Vec<u64> = in_order(b)
+    for i in 0..std.num.min(x.len(), y.len()) {
+        if chunk_differs(a[x[i]], b[y[i]]) is .Some(what) { r.bad("${a[x[i]].path}: $what") }
+    }
+    if a.len() != b.len() { r.bad("${a.len()} chunks before, ${b.len()} after") }
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i].store != b[i].store || a[i].path != b[i].path { r.say("  The chunks are in another order from number $i on: ${a[i].path}, now ${b[i].path}"); break }
+    }
+}
+
+fn in_order(l: Vec<Chunk>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.from_fn(l.len()) { i => i }
+    out.sort_by { x, y => chunk_order(l[x], l[y]) }
+    out
+}
+
+fn chunk_order(a: Chunk, b: Chunk) -> Ordering {
+    if a.store != b.store { return a.store.cmp(b.store) }
+    if a.path != b.path { return a.path.cmp(b.path) }
+    for i in 0..std.num.min(a.cols.len(), b.cols.len()) {
+        if a.cols[i].sums != b.cols[i].sums { return a.cols[i].sums.cmp(b.cols[i].sums) }
+    }
+    if a.cols.len() != b.cols.len() { return a.cols.len().cmp(b.cols.len()) }
+    a.rows.cmp(b.rows)
+}
+
+/// What's different about a chunk after its trip, in words.
+pub fn chunk_differs(a: Chunk, b: Chunk) -> Option<str> {
+    if a.store != b.store { return .Some("another recording") }
+    if a.path != b.path { return .Some("now at ${b.path}") }
+    if a.rows != b.rows { return .Some("${a.rows} rows, now ${b.rows}") }
+    // Older files leave out whether a chunk has no times.
+    if a.still != 0 && a.still != b.still { return .Some("its mark for having no times was ${a.still}, now ${b.still}") }
+    if kept(a.notes) != kept(b.notes) { return .Some("its notes were ${kept(a.notes)}, now ${kept(b.notes)}") }
+    if a.cols.len() != b.cols.len() { return .Some("${a.cols.len()} columns, now ${b.cols.len()}") }
+    for i in 0..a.cols.len() {
+        let (x, y): (Field, Field) = (look(a.cols[i].field), look(b.cols[i].field))
+        if x != y { return .Some("${show_field(x)} is now ${show_field(y)}") }
+        if a.cols[i].sums != b.cols[i].sums { return .Some("other values in ${x.name}") }
+    }
+    .None
+}
+
+// ---- Everything that isn't a chunk ----
+
+/// What the other messages say: about each recording, and which screen layout to show. Rerun's own files say it twice over.
+fn same_messages(mut r: Report, a: [u8], b: [u8]) fails { bench.Wrong } {
+    let x: Set<Vec<u8>> = others(a)?
+    let y: Set<Vec<u8>> = others(b)?
+    for m in x.items_view() { if !y.contains(m) { r.bad("this message about a recording is gone: ${std.text.from_utf8_lossy(m)}") } }
+    for m in y.items_view() { if !x.contains(m) { r.bad("this message about a recording is new: ${std.text.from_utf8_lossy(m)}") } }
+}
+
+fn others(file: [u8]) -> Set<Vec<u8>> fails { bench.Wrong } {
+    let out: Set<Vec<u8>> = Set.new()
+    for f in frames(file)? {
+        if f.kind == TABLE { continue }
+        let l: Vec<Part> = parts(f.body)?
+        // Messages about a recording also have an ID of their own.
+        if f.kind == ABOUT { l = [bytes(2, bytes_of(l, 2))] } else { l.retain { p => p.wire != 0 || p.number != 0 }; l.sort() }
+        let b: Vec<u8> = [f.kind.to_u8()]
+        b.push_bytes(pack(l))
+        let _ = out.insert(move b)
+    }
+    out
+}
+
+// ---- Indexes ----
+
+/// Compares what the ends of both files say, and gives back a line about it.
+pub fn same_indexes(mut r: Report, a: Vec<Index>, b: Vec<Index>) -> str {
+    if a.is_empty() { return "no index to compare" }
+    let before: u64 = r.wrong
+    let prints: u64 = 0
+    let cells: u64 = 0
+    for y in b { if !a.view_of().any({ x => x.store == y.store }) { r.bad("an index for a recording that had none") } }
+    for x in a {
+        let .Some(k) = b.find_index({ y => y.store == x.store }) else { r.bad("a recording has no index anymore"); continue }
+        if x.print == b[k].print { prints += 1 }
+        same_lists(mut r, x.columns, b[k].columns)
+        cells += same_tables(mut r, x.table, b[k].table)
+    }
+    "$prints of ${a.len()} fingerprints and ${bench.count(cells)} cells of the index the same, ${r.wrong - before} different"
+}
+
+fn same_lists(mut r: Report, a: Vec<Field>, b: Vec<Field>) {
+    for f in a {
+        match b.find_index({ g => g.name == f.name }) {
+            .None => r.bad("the list of columns doesn't have ${f.name} anymore"),
+            .Some(k) => if b[k] != f { r.bad("the list of columns said ${show_field(f)}, now ${show_field(b[k])}") },
+        }
+    }
+    for g in b { if a.find_index({ f => f.name == g.name }).is_none() { r.bad("the list of columns has ${g.name} now") } }
+}
+
+/// The table has a row for every chunk, in the same order. Gives back how many cells were compared.
+fn same_tables(mut r: Report, a: Vec<Column>, b: Vec<Column>) -> u64 {
+    let cells: u64 = 0
+    for c in a {
+        let name: str = c.field.name.clone()
+        let .Some(k) = b.find_index({ d => d.field.name == name }) else { r.bad("the index doesn't have $name anymore"); continue }
+        if PLACES.contains(name) { continue }
+        cells += c.there.len()
+        if b[k].field != c.field { r.bad("the index had ${show_field(c.field)}, now ${show_field(b[k].field)}") } else if b[k].sums != c.sums || b[k].there != c.there { r.bad("the index has other values in $name") }
+    }
+    for d in b { if a.find_index({ c => c.field.name == d.field.name }).is_none() { r.bad("the index has ${d.field.name} now") } }
+    cells
+}

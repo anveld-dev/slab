@@ -1,0 +1,191 @@
+/// What a few real columns cost in each file, and some of their values, for the page to pack before your eyes.
+///
+/// A column's cost in the `.rrd` is every byte of the chunk's LZ4 that made one of its bytes, see `costs`. In the `.slab`
+/// it's the column's body and its entry in the block's directory, checksums included. The page gets 512 bytes of each, as
+/// they lie in memory, and for each of those bytes how much of it ended up in each file, in eighths.
+namespace bench.demos
+
+/// How many bytes of a column the page shows.
+const SHOWN: u64 = 512
+const JOINTS: str = "/right/arm/state/q"
+const VIDEO: str = "/top-camera"
+
+/// A column as the .rrd has it. `size` is how long it is in Arrow and `cost` what that takes in the file. `values` are the
+/// numbers themselves, without what says where each row starts, and `each` is the cost of every byte of those.
+struct Theirs { size: u64, cost: f64, values: Vec<u8>, each: Vec<f64> }
+
+/// The column of the longest chunk of a path. Some chunks aren't packed: then every byte costs one.
+fn theirs(b: [u8], all: Vec<Message>, inside: Vec<Chunk>, path: str, name: str) -> Theirs fails { bench.Wrong } {
+    let packed: Vec<Message> = [m for m in all if m.kind == ARROW]
+    let best: Option<u64> = .None
+    for i in 0..inside.len() {
+        if inside[i].path == path && (best.is_none() || inside[i].rows > inside[best ?? 0].rows) { best = .Some(i) }
+    }
+    let .Some(i) = best else { fail bench.Wrong { why: "The .rrd has no $path" } }
+    let raw: Vec<u8> = unpack(b, packed[i])?
+    let every: Vec<f64> = if packed[i].lz4 { costs(b[packed[i].from..packed[i].to], raw.len())? } else { Vec.filled(raw.len(), 1.0) }
+    for c in inside[i].columns {
+        if c.name != name { continue }
+        let (size, cost) = (0u64, 0.0f64)
+        for x in c.buffers {
+            size += x.1
+            for k in x.0..x.0 + x.1 { cost += every[k] }
+        }
+        let last: (u64, u64) = c.buffers[c.buffers.len() - 1]
+        return Theirs { size, cost, values: raw.slice(last.0, last.0 + last.1), each: every.slice(last.0, last.0 + last.1) }
+    }
+    fail bench.Wrong { why: "$path has no $name in the .rrd" }
+}
+
+/// The runs that the named fields are made of, from the longest block of a path.
+fn ours(s: Slab, path: str, names: Vec<str>) -> Vec<Run> fails { bench.Wrong } {
+    let best: Option<DataBlock> = .None
+    for m in s.blocks {
+        if m.kind != DATA { continue }
+        let d: DataBlock = data_block(s.b, m, s.schemas)?
+        if d.path == path && (if best is .Some(x) { d.rows > x.rows } else { true }) { best = .Some(move d) }
+    }
+    let .Some(d) = best else { fail bench.Wrong { why: "The .slab has no $path" } }
+    let out: Vec<Run> = []
+    for r in d.runs { if names.any({ n => r.name == n || r.name.starts_with("$n.") }) { out.push(r.clone()) } }
+    sure(!out.is_empty(), "$path has no ${std.text.join(names, " or ")} in the .slab")?
+    out
+}
+
+fn cost(runs: Vec<Run>) -> u64 { let n: u64 = 0; for r in runs { n += r.size + (r.entry ?? 0) }; n }
+
+/// How the clock was packed, for the page to draw: each time is a straight line plus `scale` times a code of `wide` bits.
+struct Line { wide: u64, codes: Vec<u64>, step: i64, scale: u64 }
+
+/// Unpacks the 64 times from number `first` ourselves, and stops if they aren't what the `.rrd` has. 128 times share a
+/// line, and these all have to be on the same one.
+fn clock_line(z: [u8], n: u64, first: u64, right: [u8]) -> Line fails { bench.Wrong } {
+    let (many, group) = (SHOWN / 8, first / 128)
+    sure((first + many - 1) / 128 == group, "Those times aren't on one line")?
+    let c: Cursor = cursor_at(z, 21 * group)
+    let start: i64 = c.u64()?.to_i64()
+    let step: i64 = c.u64()?.to_i64()
+    let scale: u64 = c.u32()?
+    let wide: u64 = c.u8()?
+    // First come all lines, then the codes, 16 bytes for each of their bits.
+    let body: u64 = 21 * ((n + 127) / 128)
+    for k in 0..group { body += 16 * part(z, 21 * k + 20, 21 * k + 21)?[0].to_u64() }
+    let packed: [u8] = part(z, body, body + 16 * wide)?
+    let codes: Vec<u64> = []
+    for k in first - 128 * group..first - 128 * group + many {
+        let v: u64 = 0
+        for i in 0..wide {
+            let bit: u64 = k * wide + i
+            v |= (packed[bit / 8].to_u64() >> (bit % 8) & 1) << i
+        }
+        codes.push(v)
+        let t: i64 = start + k.to_i64() * step + (v * scale).to_i64()
+        sure(t == std.bytes.load_u64_le(right, (group * 128 + k) * 8).to_i64(), "The clock unpacks to something else")?
+    }
+    Line { wide, codes: move codes, step, scale }
+}
+
+/// Python's `round`: half goes to the even one. The page's data has always been rounded like that.
+fn rounded(x: f64) -> u64 {
+    let n: u64 = x.to_u64()
+    let over: f64 = x - n.to_f64()
+    if over > 0.5 || (over == 0.5 && n % 2 == 1) { n + 1 } else { n }
+}
+
+fn eighths(each: [f64]) -> Vec<u64> { [std.num.min(8, rounded(x * 8.0)) for x in each] }
+
+/// One of the columns on the page. `each` is what every byte cost in the .slab, or nothing if the page draws that itself.
+struct Shown { name: str, at: u64, theirs: Theirs, runs: Vec<Run>, each: Option<Vec<f64>>, line: Option<Line> }
+
+fn clock_shown(b: [u8], all: Vec<Message>, inside: Vec<Chunk>, s: Slab) -> Shown fails { bench.Wrong } {
+    let t: Theirs = theirs(b, all, inside, JOINTS, "message_log_time")?
+    let runs: Vec<Run> = ours(s, JOINTS, ["message_log_time"])?
+    let r: Run = runs[0].clone()
+    sure(r.how() == "CLOCK", "The clock is packed as ${r.how()}")?
+    let at: u64 = 1200 * 8
+    let line: Line = clock_line(part(s.b, r.from, r.from + r.size)?, r.n, at / 8, t.values)?
+    Shown { name: "clock", at, theirs: move t, runs: move runs, each: .None, line: .Some(move line) }
+}
+
+fn ids_shown(b: [u8], all: Vec<Message>, inside: Vec<Chunk>, s: Slab) -> Shown fails { bench.Wrong } {
+    let t: Theirs = theirs(b, all, inside, JOINTS, "rerun.controls.RowId")?
+    let none: Vec<f64> = Vec.filled(t.values.len(), 0.0)
+    Shown { name: "ids", at: 1200 * 16, theirs: move t, runs: ours(s, JOINTS, ["row time", "row count"])?, each: .Some(move none), line: .None }
+}
+
+/// The angles. In the .slab the first bytes of all numbers come together, then the second ones, and so on.
+fn joint_shown(b: [u8], all: Vec<Message>, inside: Vec<Chunk>, s: Slab) -> Shown fails { bench.Wrong } {
+    let t: Theirs = theirs(b, all, inside, JOINTS, "Scalars:scalars")?
+    let runs: Vec<Run> = ours(s, JOINTS, ["Scalars:scalars"])?
+    let r: Run = runs[runs.len() - 1].clone()
+    sure(r.how() == "SPLIT+LZ4" && r.w == 8 && r.size > 0, "The angles are packed as ${r.how()}")?
+    // Its last byte says how many of the bytes are kept as they are.
+    let body: [u8] = part(s.b, r.from, r.from + r.size - 1)?
+    let planes: Vec<u8> = unlz4(body, r.n * 8)?
+    let by_plane: Vec<f64> = costs(body, r.n * 8)?
+    let each: Vec<f64> = []
+    sure(t.values.len() == planes.len(), "The angles aren't as many")?
+    for i in 0..planes.len() {
+        let from: u64 = i % 8 * r.n + i / 8
+        sure(planes[from] == t.values[i], "The angles unpack to something else")?
+        each.push(by_plane[from])
+    }
+    // From where the arm moves as much as it does on average.
+    let (mine, rrd) = (mean(each), mean(t.each))
+    let (at, least) = (0u64, std.f64.INFINITY)
+    for k in 0..(each.len() - SHOWN + 47) / 48 {
+        let far: f64 = std.f64.abs(mean(t.each.view_of()[k * 48..k * 48 + SHOWN]) - rrd) + std.f64.abs(mean(each.view_of()[k * 48..k * 48 + SHOWN]) - mine)
+        if far < least { at = k * 48; least = far }
+    }
+    Shown { name: "joint", at, theirs: move t, runs: move runs, each: .Some(move each), line: .None }
+}
+
+fn mean(v: [f64]) -> f64 { let n: f64 = 0.0; for x in v { n += x }; n / v.len().to_f64() }
+
+fn camera_shown(b: [u8], all: Vec<Message>, inside: Vec<Chunk>, s: Slab) -> Shown fails { bench.Wrong } {
+    let t: Theirs = theirs(b, all, inside, VIDEO, "VideoStream:sample")?
+    let one: Vec<f64> = Vec.filled(t.values.len(), 1.0)
+    t.each = one.clone()
+    Shown { name: "camera", at: 200000, theirs: move t, runs: ours(s, VIDEO, ["VideoStream:sample"])?, each: .Some(move one), line: .None }
+}
+
+fn write_shown(mut w: std.json.Writer, x: Shown) needs { std.sys.Stdio } fails { bench.Wrong } {
+    let values: [u8] = part(x.theirs.values, x.at, x.at + SHOWN)?
+    w.key(x.name)
+    w.begin_object()
+    w.field_u64("at", x.at)
+    w.field_u64("arrow", x.theirs.size)
+    w.field_u64("rrd", rounded(x.theirs.cost))
+    w.field_u64("slab", cost(x.runs))
+    w.field("how", [("${r.name} ${r.how()}") for r in x.runs])
+    if x.line is .Some(l) {
+        w.field_u64("wide", l.wide)
+        w.field("codes", l.codes)
+        w.field_i64("step", l.step)
+        w.field_u64("scale", l.scale)
+    }
+    w.field_str("bytes", std.enc.base64_str(values, .Standard))
+    w.field("inrrd", eighths(x.theirs.each.view_of()[x.at..x.at + SHOWN]))
+    if x.each is .Some(e) { w.field("inslab", eighths(e.view_of()[x.at..x.at + SHOWN])) }
+    w.end_object()
+    bench.say("${bench.left(x.name, 7)} ${bench.right(bench.count(x.theirs.size), 9)} bytes, ${bench.right(bench.count(rounded(x.theirs.cost)), 8)} in the .rrd, ${bench.right(bench.count(cost(x.runs)), 8)} in the .slab: ${std.text.join([r.how() for r in x.runs], ", ")}")
+}
+
+/// The page's `columns.json`, from a recording that has the arm's angles and the camera.
+fn columns(native: str, rrd: str, slab: str, work: str) -> str needs { Hands } fails { bench.Wrong } {
+    let b: Vec<u8> = bench.read(rrd)?
+    let all: Vec<Message> = messages(b)?
+    let inside: Vec<Chunk> = chunks(native, b, all, work)?
+    let s: Slab = open_slab(bench.read(slab)?)?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for x in [clock_shown(b, all, inside, s)?, ids_shown(b, all, inside, s)?, joint_shown(b, all, inside, s)?, camera_shown(b, all, inside, s)?] { write_shown(mut w, x)? }
+    w.end_object()
+    w.finish()
+}
+
+/// `demo-columns RERUN_NATIVE SMALL.rrd SMALL.slab WORK OUT.json`
+fn demo_columns(a: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    bench.folder(a[4])?
+    bench.write(a[5], columns(a[1], a[2], a[3], a[4])?)?
+}

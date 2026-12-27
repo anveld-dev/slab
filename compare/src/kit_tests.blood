@@ -1,0 +1,24 @@
+namespace bench
+
+test "numbers as people read them" {
+    assert show(12345.678, 1) == "12,345.7" && show(-1234.0, 0) == "-1,234" && show(0.5, 2) == "0.50" && count(999) == "999" && count(1000000) == "1,000,000"
+    assert median([3.0, 1.0, 2.0]) == 2.0 && median([4.0, 1.0]) == 2.5 && least([3.0, 1.0]) == 1.0 && most([3.0, 1.0]) == 3.0
+    assert right("µs", 4) == "  µs" && left("µs", 4) == "µs  "
+}
+
+test "numbers in what programs say" {
+    assert told("rows=5 rows_s=12", "rows_s")? == 12 && told("lost_rows=5 rows=7", "rows")? == 7
+    assert (try told("rows=x", "rows")).is_err()
+    assert numbers_in("1,000 answered, 25 us, 3") == [1000, 25, 3]
+    assert between("a (b) c", "(", ")") == .Some("b") && between("a", "(", ")").is_none()
+    assert stem("/x/y.z.rrd") == "y.z" && stem("y") == "y"
+    assert title("/data/abc/a.rrd") == "abc-a" && title("/x/drive.rrd") == "drive" && title("a.rrd") == "a"
+}
+
+test "programs that fail say why" {
+    provide { std.sys.SystemProcess } {
+        assert run(["sh", "-c", "echo hi"])?.stdout == "hi\n"
+        let Result.Err(e) = try run(["sh", "-c", "echo no >&2; exit 3"]) else { assert false; return }
+        assert e.why.contains("exit code 3") && e.why.contains("no")
+    }
+}

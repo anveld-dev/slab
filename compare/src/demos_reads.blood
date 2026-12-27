@@ -1,0 +1,168 @@
+/// Which bytes of a file does a question take? Both programs run under strace, and every read of the file counts.
+///
+/// What comes before the first answer is the index, wherever it is. Rerun's reader opens the file by its footer, then gets
+/// whole chunks. A video jump of Rerun's also reads some bytes that say where the whole pictures are.
+namespace bench.demos
+
+/// A question the page asks. `verb` is how: a jump into a `clips`, a single value (`ask`), or a whole field
+/// (`table`). The page shows those that are `drawn`.
+struct Question { name: str, folder: str, verb: str, clock: str, path: str, field: str, at: i64 = LATEST, drawn: bool = true }
+
+/// After everything there is.
+const LATEST: i64 = 0x4000000000000000
+
+fn questions() -> Vec<Question> {
+    [
+        Question { name: "frame", folder: "abc", verb: "clips", clock: "message_log_time", path: "/top-camera", field: "VideoStream:sample", at: 1756844864914351923 },
+        Question { name: "joint", folder: "abc", verb: "table", clock: "message_log_time", path: "/right/arm/state/q", field: "Scalars:scalars" },
+        Question { name: "sweep", folder: "nuscenes", verb: "ask", clock: "timestamp", path: "/world/ego_vehicle/LIDAR_TOP", field: "Points3D:positions" },
+        Question { name: "gyro", folder: "quad_raw", verb: "table", clock: "t", path: "/sensor_combined/0", field: "gyro_rad_0" },
+        Question { name: "photo", folder: "hiw", verb: "ask", clock: "message_log_time", path: "/camera/head/left", field: "EncodedImage:blob" },
+        Question { name: "pose", folder: "nuscenes", verb: "ask", clock: "timestamp", path: "/world/ego_vehicle", field: "Transform3D:translation", drawn: false },
+    ]
+}
+
+/// The ones that were named, or all of them.
+fn chosen(names: Vec<str>) -> Vec<Question> fails { bench.Wrong } {
+    let out: Vec<Question> = questions()
+    if names.is_empty() { return out }
+    for n in names { sure(out.any { q => q.name == n }, "There's no question called $n. There are ${std.text.join([q.name.clone() for q in out], ", ")}")? }
+    out.retain { q => names.contains(q.name) }
+    out
+}
+
+/// The question the way both programs read it. `who` is the app and the recording, with a tab between.
+fn asked(q: Question, who: str) -> str {
+    match q.verb {
+        "ask" => "$who\t${q.path}\t${q.field}\t${q.clock}\t${q.at}",
+        "clips" => "$who\t${q.path}\t${q.clock}\t${q.at}",
+        _ => "$who\t${q.clock}\tgaps\tall\n${std.i64.MIN}\t${std.i64.MAX}\n\n${q.path}\t${q.field}\n",
+    }
+}
+
+/// How one file answered. `reads` are the places and lengths of what was read, up to where the first answer was there.
+struct Answer { how: str, file: str, size: u64, reads: Vec<(u64, u64)> }
+
+fn total(reads: Vec<(u64, u64)>) -> u64 { let n: u64 = 0; for r in reads { n += r.1 }; n }
+
+/// Asks the `.rrd` as recorded, the optimized one, and the `.slab`.
+fn answers(slab: str, native: str, recordings: str, work: str, q: Question) -> Vec<Answer> needs { Hands } fails { bench.Wrong } {
+    let f: str = "$recordings/${q.folder}"
+    let who: str = bench.run([native.clone(), "who", "$f/a.rrd"])?.stdout.trim()
+    let ask: str = "$work/q_${q.name}.txt"
+    bench.write(ask, asked(q, who))?
+    let out: Vec<Answer> = []
+    for (how, file) in [("rrd as recorded", "a.rrd"), ("rrd optimized", "b.rrd"), ("slab", "s.slab")] {
+        // Rerun's jumps need the marks that `rrd optimize` makes.
+        if q.verb == "clips" && file == "a.rrd" { continue }
+        let path: str = "$f/$file"
+        let argv: Vec<str> = if file == "s.slab" { [slab.clone(), q.verb.clone(), ask.clone(), "$work/a_${q.name}", path.clone()] } else { [native.clone(), q.verb.clone(), path.clone(), ask.clone()] }
+        let seen: Vec<Option<(u64, u64)>> = traced(argv, path, "$work/strace_${q.name}_$file")?
+        let reads: Vec<(u64, u64)> = first_go(seen, q.verb == "clips")
+        sure(!reads.is_empty(), "$path was never read")?
+        out.push(Answer { how: how.clone(), size: bench.size(path)?, file: move path, reads: move reads })
+    }
+    remove(ask)
+    remove("$work/a_${q.name}")
+    out
+}
+
+/// Runs a program and gives every read of `file` with a place of its own, and nothing for each time it's opened. It stops
+/// at the first plain read: the timing program goes on to try reading all of it, after going by its index.
+fn traced(argv: Vec<str>, file: str, log: str) -> Vec<Option<(u64, u64)>> needs { Hands } fails { bench.Wrong } {
+    let all: Vec<str> = ["strace", "-f", "-y", "-e", "trace=openat,pread64,read,preadv,readv,mmap", "-o", log.clone()]
+    for x in argv { all.push(x.clone()) }
+    let _ = bench.run(all)?
+    let lines: Vec<str> = of_file(std.text.from_utf8_lossy(bench.read(log)?), real(file)?)
+    remove(log)
+    let out: Vec<Option<(u64, u64)>> = []
+    for l in lines {
+        if l.contains("openat(") { out.push(.None); continue }
+        sure(!l.contains("mmap("), "$file was mapped, and that can't be counted")?
+        let .Some(n) = came_back(l) else { continue }
+        if l.contains("pread64(") { out.push(.Some((place(l)?, n))) } else {
+            sure(l.contains(" read("), "Can't count this: $l")?
+            break
+        }
+    }
+    out
+}
+
+/// The path that strace shows, without links.
+fn real(path: str) -> str needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.resolve(path) catch { _ => fail bench.Wrong { why: "Can't find $path" } } }
+
+/// The lines about one file. When threads get in each other's way, strace splits a line in two. Here they're one again.
+fn of_file(log: str, file: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let open: Map<str, str> = Map.new()
+    for l in log.lines() {
+        let who: str = l.split(" ")[0].clone()
+        if l.ends_with("<unfinished ...>") { open.insert(who, l[0..l.len() - 16].clone()); continue }
+        let whole: str = l.clone()
+        if (try l.find("resumed>")).ok() is .Some(i) {
+            whole = "${open.remove(who) ?? ""}${l[i + 8..l.len()]}"
+        }
+        if whole.contains("<$file>") { out.push(whole) }
+    }
+    out
+}
+
+/// How many bytes a call came back with, or nothing if it failed.
+fn came_back(l: str) -> Option<u64> {
+    let p: Vec<str> = l.split(" = ")
+    (try std.num.parse_u64(p[p.len() - 1])).ok()
+}
+
+/// Where a pread64 read: its last argument.
+fn place(l: str) -> u64 fails { bench.Wrong } {
+    let calls: Vec<str> = l.split(") = ")
+    let before: str = std.text.join(calls.slice(0, calls.len() - 1), ") = ")
+    let args: Vec<str> = before.split(", ")
+    bench.whole(args[args.len() - 1])?
+}
+
+/// One go: what was read up to where the same reads start again. The timing program goes over the whole file too. For a
+/// jump that's before it starts, so that the OS has it, and otherwise it's the next way of asking.
+fn first_go(seen: Vec<Option<(u64, u64)>>, jump: bool) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for s in seen {
+        let .Some(x) = s else { continue }
+        if out.contains(x) { break }
+        if x.1 > 40000000 {
+            if jump { continue }
+            break
+        }
+        out.push(x)
+    }
+    out
+}
+
+/// `demo-reads SLAB RERUN_NATIVE RECORDINGS WORK OUT.json [QUESTION...]`
+fn demo_reads(a: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    bench.folder(a[4])?
+    let w: std.json.Writer = std.json.Writer.new()
+    w.begin_object()
+    for q in chosen(a.slice(6, a.len()))? {
+        w.key(q.name)
+        w.begin_object()
+        for x in answers(a[1], a[2], a[3], a[4], q)? {
+            bench.say("${bench.left(q.name, 6)} ${bench.left(x.how, 16)} file ${bench.right(bench.count(x.size), 12)}  read ${bench.right(bench.count(total(x.reads)), 11)} in ${x.reads.len()}")
+            w.key(x.how)
+            w.begin_object()
+            w.field_u64("size", x.size)
+            w.key("reads")
+            pairs(mut w, x.reads)
+            w.field_u64("bytes", total(x.reads))
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+    bench.write(a[5], w.finish())?
+}
+
+fn pairs(mut w: std.json.Writer, l: Vec<(u64, u64)>) {
+    w.begin_array()
+    for x in l { w.begin_array(); w.u64(x.0); w.u64(x.1); w.end_array() }
+    w.end_array()
+}

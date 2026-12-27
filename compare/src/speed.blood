@@ -1,0 +1,80 @@
+/// `bench speed`: times `slab compare` and pipes against Rerun's own program, taking turns.
+///
+/// Each time covers the whole program. Memory is the most that any one of the programs in a pipe used.
+namespace bench.speed
+
+/// Something to time: its name, what to give a shell, and the exit code it should have.
+struct Job { name: str, line: str, code: i64 }
+
+const USAGE: str = "usage: bench speed compare|pipes [--rounds N] [--busy] FILE.rrd [LATE.rrd]\n       `bench make late` makes a LATE.rrd: the same recording with one late value changed"
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--rounds"], ["--busy"])?
+    let what: str = f.words.get_cloned(0) ?? ""
+    if f.words.len() < 2 || (what != "compare" && what != "pipes") { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let (slab, rerun, file): (str, str, str) = (h.need("slab")?, h.need("rerun")?, f.words[1].clone())
+    bench.folder(h.work())?
+    let ours: str = "${h.work()}/speed.slab"
+    bench.run([slab.clone(), "import", file.clone(), ours.clone()])?
+    let jobs: Vec<Job> = []
+    if what == "pipes" {
+        jobs = pipes(slab, rerun, file, ours)
+    } else {
+        bench.run([slab.clone(), "tidy", ours.clone(), "$ours.tidy"])?
+        jobs = [
+            Job { name: "rerun rrd compare, the same", line: "${q(rerun)} rrd compare ${q(file)} ${q(file)}", code: 0 },
+            Job { name: "slab compare, the same", line: "${q(slab)} compare ${q(ours)} ${q(ours)}", code: 0 },
+            Job { name: "slab compare, tidied", line: "${q(slab)} compare ${q(ours)} ${q("$ours.tidy")}", code: 0 },
+        ]
+        if f.words.get_cloned(2) is .Some(late) {
+            bench.run([slab.clone(), "import", late.clone(), "$ours.late"])?
+            jobs.push(Job { name: "rerun rrd compare, one late change", line: "${q(rerun)} rrd compare ${q(file)} ${q(late)}", code: 1 })
+            jobs.push(Job { name: "slab compare, one late change", line: "${q(slab)} compare ${q(ours)} ${q("$ours.late")}", code: 1 })
+        }
+    }
+    bench.quiet.check(f.has("--busy"))?
+    turns(jobs, f.number("--rounds", 5)?)?
+    0
+}
+
+fn pipes(slab: str, rerun: str, file: str, ours: str) -> Vec<Job> {
+    [
+        Job { name: "rerun rrd filter", line: "cat ${q(file)} | ${q(rerun)} rrd filter --drop-timeline log_tick | cat > /dev/null", code: 0 },
+        Job { name: "slab filter", line: "cat ${q(ours)} | ${q(slab)} filter - --drop-clock log_tick --missing-ok -o - | cat > /dev/null", code: 0 },
+        Job { name: "rerun rrd merge", line: "cat ${q(file)} | ${q(rerun)} rrd merge | cat > /dev/null", code: 0 },
+        Job { name: "slab combine", line: "cat ${q(ours)} | ${q(slab)} combine - -o - | cat > /dev/null", code: 0 },
+    ]
+}
+
+/// A path for a shell.
+fn q(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+fn turns(jobs: Vec<Job>, rounds: u64) needs { bench.World } fails { bench.Wrong } {
+    let took: Vec<Vec<f64>> = [[] for _ in jobs]
+    let memory: Vec<f64> = [0.0 for _ in jobs]
+    for _ in 0..rounds {
+        for i in 0..jobs.len() {
+            let (ms, mb): (f64, f64) = once(jobs[i])?
+            took[i].push(ms)
+            memory[i] = std.f64.max(memory[i], mb)
+        }
+    }
+    bench.say("${bench.left("", 38)}${bench.right("best", 9)}${bench.right("middle", 12)}${bench.right("memory", 11)}")
+    let rerun: f64 = 0.0
+    for i in 0..jobs.len() {
+        let middle: f64 = bench.median(took[i])
+        let ours: bool = jobs[i].name.starts_with("slab")
+        if !ours { rerun = middle }
+        bench.say("${bench.left(jobs[i].name, 38)}${bench.right(bench.show(bench.least(took[i]), 0), 6)} ms${bench.right(bench.show(middle, 0), 9)} ms${bench.right(bench.show(memory[i], 0), 8)} MB${if ours { "   ${bench.show(rerun / middle, 1)}x" } else { "" }}")
+    }
+}
+
+/// Milliseconds, and MB.
+fn once(j: Job) -> (f64, f64) needs { bench.World } fails { bench.Wrong } {
+    let from: u64 = std.sys.Clock.now()
+    let out: std.sys.Output = bench.ran(["/usr/bin/time", "-f", "%M", "bash", "-c", "set -o pipefail; ${j.line} > /dev/null"])?
+    let ms: f64 = (std.sys.Clock.now() - from).to_f64() / 1e6
+    if bench.code(out.status) != j.code { fail bench.Wrong { why: "${j.line}\nended with ${bench.ended(out.status)} instead of ${j.code}: ${bench.tail(out.stderr, 800)}" } }
+    let said: Vec<str> = out.stderr.trim().lines()
+    (ms, bench.num(said[said.len() - 1])? / 1024.0)
+}

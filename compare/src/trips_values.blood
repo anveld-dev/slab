@@ -1,0 +1,95 @@
+/// A chunk as `slab dump` writes it, next to the same chunk as Rerun reads it.
+namespace bench.trips
+
+/// One column: what it's called, what its times count if it's a clock, and a sum of all its values.
+@derive(std.Eq, std.Ord, std.Show)
+pub struct Said { name: str, unit: str, archetype: str, kind: str, sum: Sum }
+
+/// One chunk, with its columns sorted.
+@derive(std.Eq, std.Ord, std.Show)
+pub struct ChunkSaid { layout: bool, app: str, recording: str, path: str, clocks: u64, cols: Vec<Said> }
+
+fn sum_of(b: [u8]) -> Sum {
+    let s: [u8; 32] = std.crypto.sha256(b)
+    Sum { high: std.bytes.load_u64_le(s, 0), low: std.bytes.load_u64_le(s, 8) }
+}
+
+/// Everything in a file made by `slab dump`.
+pub fn our_values(b: [u8]) -> Vec<ChunkSaid> fails { bench.Wrong } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    let out: Vec<ChunkSaid> = []
+    while !r.is_empty() {
+        let layout: bool = byte(mut r)? == 1
+        let app: str = word(mut r)?
+        let recording: str = word(mut r)?
+        let path: str = word(mut r)?
+        let clocks: u64 = count(mut r)?
+        let cols: Vec<Said> = []
+        for _ in 0..count(mut r)? {
+            let name: str = word(mut r)?
+            let unit: str = word(mut r)?
+            let archetype: str = word(mut r)?
+            let kind: str = word(mut r)?
+            let size: u64 = long(mut r)?
+            cols.push(Said { name, unit, archetype, kind, sum: sum_of(some(r.take(size))?) })
+        }
+        cols.sort()
+        out.push(ChunkSaid { layout, app, recording, path, clocks, cols })
+    }
+    out
+}
+
+/// The same from Rerun's reader. Its own store drops empty chunks, and repeats of a chunk it has.
+pub fn their_values(l: Vec<Chunk>) -> Vec<ChunkSaid> {
+    let out: Vec<ChunkSaid> = []
+    let seen: Set<str> = Set.new()
+    for c in l {
+        if c.rows == 0 { continue }
+        let cols: Vec<Said> = []
+        let clocks: u64 = 0
+        let first: str = ""
+        for x in c.cols {
+            let kind: str = kind_of(x.field)
+            // Long chunks come as two with the same ID, so the first row says which one it is.
+            if kind == "control" { cols.append_move(row_ids(x.ids)); first = "${x.ids[0]}"; continue }
+            if kind == "index" { clocks += 1 }
+            cols.push(said_of(x, kind == "index"))
+        }
+        if !seen.insert("${c.layout} ${c.app} ${c.recording} ${note(c.notes, "rerun:id") ?? ""} $first") { continue }
+        cols.sort()
+        out.push(ChunkSaid { layout: c.layout, app: c.app.clone(), recording: c.recording.clone(), path: c.path.clone(), clocks, cols })
+    }
+    out
+}
+
+fn said_of(x: Column, clock: bool) -> Said {
+    let unit: str = if !clock { "" } else if x.field.kind.starts_with("Int") || x.field.kind.starts_with("UInt") { "count" } else if x.field.kind.starts_with("Duration") { "ns" } else { "unix ns" }
+    Said { name: note(x.field.notes, if clock { "rerun:index_name" } else { "rerun:component" }) ?? x.field.name.clone(), unit, archetype: note(x.field.notes, "rerun:archetype") ?? "", kind: note(x.field.notes, "rerun:component_type") ?? "", sum: x.sums[0] }
+}
+
+/// A row's ID is a time and a counter. Slab keeps them as two columns: how many rows, a 1 for each, and the numbers.
+fn row_ids(l: Vec<Sum>) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for name in ["row time", "row count"] {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8 + 9 * l.len())
+        b.push_u64_le(l.len())
+        for _ in l { b.push_byte(1) }
+        for x in l { b.push_u64_le(if name == "row time" { x.high } else { x.low }) }
+        out.push(Said { name: name.clone(), unit: "", archetype: "", kind: "", sum: sum_of(b) })
+    }
+    out
+}
+
+/// Whether both have the same chunks, in any order, with every value the same.
+pub fn same_values(mut r: Report, label: str, theirs: Vec<ChunkSaid>, ours: Vec<ChunkSaid>) {
+    let a: Vec<ChunkSaid> = theirs.clone()
+    let b: Vec<ChunkSaid> = ours.clone()
+    a.sort()
+    b.sort()
+    if a == b { return }
+    let what: str = "$label: ${a.len()} chunks in Rerun's, ${b.len()} in ours"
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { r.bad("$what. The first that differs is ${a[i]} in Rerun's, and ${b[i]} in ours"); return }
+    }
+    r.bad(what)
+}

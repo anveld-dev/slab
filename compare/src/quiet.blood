@@ -1,0 +1,48 @@
+/// How busy the rest of the computer is. Other programs make everything slower, and not every format by as much.
+namespace bench.quiet
+
+/// Ticks of all processors together, the ones spent working, and the ones of this program and what it ran.
+pub struct Ticks { all: u64, working: u64, own: u64 }
+
+pub fn now() -> Ticks needs { std.sys.Fs } fails { bench.Wrong } { ticks(bench.text("/proc/stat")?, bench.text("/proc/self/stat")?)? }
+
+/// From `/proc/stat` and `/proc/self/stat`.
+fn ticks(all: str, own: str) -> Ticks fails { bench.Wrong } {
+    let cpu: Vec<u64> = bench.numbers_in(bench.between(all, "cpu ", "\n") ?? "")
+    if cpu.len() < 8 { fail bench.Wrong { why: "/proc/stat looks different from what it should" } }
+    // user, nice, system, idle, waiting for a disk, interrupts, soft interrupts, stolen. The rest is part of user and nice
+    let sum: u64 = 0
+    for x in cpu[0..8] { sum += x }
+    // The program's name can have anything in it, up to the last bracket
+    let from: u64 = own.rfind(")") catch { NotFound { .. } => fail bench.Wrong { why: "/proc/self/stat looks different from what it should" } }
+    let rest: Vec<str> = own[from + 1..own.len()].trim().split(" ")
+    let mine: u64 = 0
+    for x in rest[11..15] { mine += bench.whole(x)? }
+    Ticks { all: sum, working: sum - cpu[3] - cpu[4], own: mine }
+}
+
+/// How many cores other programs used between two moments.
+pub fn others(a: Ticks, b: Ticks) -> f64 needs { std.sys.Fs } fails { bench.Wrong } { between(a, b, cores()?) }
+
+fn between(a: Ticks, b: Ticks, cores: u64) -> f64 {
+    if b.all <= a.all { return 0.0 }
+    let theirs: f64 = (b.working - a.working).to_f64() - (b.own - a.own).to_f64()
+    std.f64.max(theirs, 0.0) / ((b.all - a.all).to_f64() / cores.to_f64())
+}
+
+fn cores() -> u64 needs { std.sys.Fs } fails { bench.Wrong } {
+    let n: u64 = 0
+    for l in bench.text("/proc/stat")?.lines() { if l.starts_with("cpu") && !l.starts_with("cpu ") { n += 1 } }
+    n
+}
+
+/// Looks for a second. More than one busy core is too much to time next to, unless `busy` says to go on.
+pub fn check(busy: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bench.Wrong } {
+    let a: Ticks = now()?
+    std.sys.Clock.sleep(std.time.millis(1000))
+    let used: f64 = others(a, now()?)?
+    let said: str = "Other programs are using ${bench.show(used, 1)} of ${cores()?} cores."
+    if used <= 1.0 { bench.say("$said Quiet enough."); return }
+    if !busy { fail bench.Wrong { why: "$said Close them, or add --busy to time anyway. The report says how busy it was." } }
+    bench.say("$said Going on anyway.")
+}

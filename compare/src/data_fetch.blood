@@ -1,0 +1,104 @@
+/// `bench fetch`: downloads the recordings and videos.
+namespace bench.data
+
+/// Where a file comes from. `sha` is its SHA-256, because a number only means something for the same recording.
+struct Source { name: str, file: str, url: str, size: u64, sha: str, by: str }
+
+/// Rerun 0.47.0, by its commit, so nobody can change what's there.
+const RERUN: str = "https://media.githubusercontent.com/media/rerun-io/rerun/fd1f6089bfcd1ea92cfe5852a31a0c7a09ec6ea9/tests/assets"
+/// The files behind https://rerun.com/examples.
+const EXAMPLES: str = "https://static.rerun.io/rrd/0.43.1"
+const BUNNY: str = "Big Buck Bunny, © Blender Foundation, CC BY 3.0"
+
+fn sources() -> Vec<Source> {
+    [
+        Source { name: "quad_raw", file: "log.ulg", size: 4_538_572, sha: "ad65137a17065e21cdbd8ac36a75b23c86c6eb6fba60c558cf522594b651a6fb", by: "Nominal, MIT",
+            url: "https://huggingface.co/datasets/nominal-io/px4-ulog-quadrotor/resolve/2ccca30573c776e13dd7bf01e440cdb8380b5370/PX4-quadrotor-example-log.ulg" },
+        Source { name: "px4a_raw", file: "log.ulg", size: 4_053_364, sha: "81952e6059bc095717e7911c010e07f85749d6b04d332a5ffc51575a3fd0a558", by: "PX4's pyulog, BSD 3-Clause",
+            url: "https://raw.githubusercontent.com/PX4/pyulog/820565a897f992cd3701249dc20193437d68286b/test/sample.ulg" },
+        Source { name: "rerobot1", file: "a.rrd", size: 2_072_515, sha: "1018ad4c33939d0019682904e2a163343f3f18bfdeffeea8c0fbc86660f8fae4", by: "Rerun, MIT or Apache 2.0",
+            url: "$RERUN/rrd/rerobot/episode_1.rrd" },
+        Source { name: "libero", file: "a.rrd", size: 14_489_528, sha: "e78ee0b856ed83465cdad461e7a235c6013c59d966480cf6840e904b196ef50a", by: "LIBERO, CC BY 4.0",
+            url: "$EXAMPLES/libero-moka-pot-demo_45_72224e48ccaf9e0b6246f2089c52494a2c672365.rrd" },
+        Source { name: "nuscenes", file: "a.rrd", size: 94_747_752, sha: "8aba1b14372d9c10e0718dce4aa4f2885384acd788e14c86769e25dd087f5d1a", by: "nuScenes by Motional, https://www.nuscenes.org/terms-of-use. For non-commercial use only!",
+            url: "https://app.rerun.io/version/0.47.0/examples/nuscenes_dataset.rrd" },
+        Source { name: "abc", file: "a.rrd", size: 121_466_437, sha: "94b17ee4f051bba0b20ae7f0dcc06712c5e541cf8faceb3a569c7d614170b6ea", by: "ABC-130k by XDOF, Apache 2.0",
+            url: "$EXAMPLES/abc-130k-chess-9e1bf3fa_8516511209038cc78dc8ea7d7a699fe7c6b0030d.rrd" },
+        Source { name: "hiw", file: "a.rrd", size: 117_156_350, sha: "9c2cecd19525724424f1d9d29ea5b9ceae8bcf462db89b1d63305c8b8edb416d", by: "HIW-500 by BitRobot, CC BY 4.0",
+            url: "$EXAMPLES/hiw-500-sweep-floor-episode_0006_cb8e115fe3cc5552093536aadd3438c2e3a267bc.rrd" },
+        film("Sintel_1080_10s_av1", 1_057_741, "95454a407063d32a851baa81539976463a9a38368815fdc88941271c44af4331", "Sintel, © Blender Foundation, CC BY 3.0"),
+        film("Big_Buck_Bunny_1080_10s_av1", 5_251_990, "a52b85edec0edd512e3a7cd14ad1cd265b81fade94119718a28cf138b71e8e8a", BUNNY),
+        film("Big_Buck_Bunny_1080_1s_h264_nobframes", 3_041_430, "bfd3d8e4582d5c7dd3e9ba4beff68aedc8b199a6ffeaeb167490f1491bd9fcff", BUNNY),
+        film("Big_Buck_Bunny_1080_1s_h265_nobframes", 885_291, "d2fe2a9aba04e9aed4c38f49a534e2a376cf61a45f7653d7177ce91678655460", BUNNY),
+        film("Big_Buck_Bunny_1080_1s_vp8", 408_596, "eda7d14a055c11e673c45a590c363221a75ebbff9900f0b8258f77fce110d19e", BUNNY),
+        film("Big_Buck_Bunny_1080_1s_vp9", 2_010_241, "e394e58e2c4f0c227af588a7d6cbaac5c9e9b859ae67df239b6a86ce79f634db", BUNNY),
+    ]
+}
+
+/// Rerun tests its video player with these.
+fn film(name: str, size: u64, sha: str, by: str) -> Source { Source { name: name.clone(), file: "film.mp4", url: "$RERUN/video/$name.mp4", size, sha: sha.clone(), by: by.clone() } }
+
+/// Where a source's file goes. Videos have a folder of their own.
+fn Source.path(s: Source, folder: str) -> str { "$folder/${if s.file == "film.mp4" { "v/" } else { "" }}${s.name}/${s.file}" }
+
+/// Downloads what isn't there yet, a few at a time. No names is everything. Gives back how many it couldn't get.
+pub fn fetch(folder: str, names: Vec<str>) -> u64 needs { bench.World } fails { bench.Wrong } {
+    known(names)?
+    let some: Vec<Source> = []
+    for s in sources() {
+        if !names.is_empty() && !names.contains(s.name) { continue }
+        if right(s.path(folder), s) { bench.say("${s.name}: there already"); continue }
+        bench.say("${s.name}: ${bench.show(s.size.to_f64() / 1e6, 1)} MB, ${s.by}")
+        bench.folder(std.path.parent(s.path(folder)) ?? folder)?
+        some.push(s.clone())
+    }
+    let ended: Vec<Result<bool, bench.Wrong>> = std.tasks.par_map_dynamic(some.view_of(), 1) { s: Source => try { download(s, s.path(folder))?; true } }
+    let bad: u64 = 0
+    for i in 0..some.len() { if ended[i] is .Err(e) { bad += 1; std.sys.Stdio.eprintln("${some[i].name}: ${e.why}\n  It's from ${some[i].url}") } }
+    bench.say(if bad > 0 { "$bad of ${some.len()} files didn't arrive. Run it again to go on where it stopped." } else { "${some.len()} new files, all as they should be" })
+    bad
+}
+
+fn known(names: Vec<str>) fails { bench.Wrong } {
+    let all: Vec<str> = [s.name.clone() for s in sources()]
+    for n in names { if !all.contains(n) { fail bench.Wrong { why: "There's no $n. There is: ${std.text.join(all, " ")}" } } }
+}
+
+/// What curl ends with if a server can't go on from the middle of a file.
+const NO_RANGES: i64 = 33
+
+/// Goes on where the last try stopped, and only gives the file its name once it's right.
+fn download(s: Source, path: str) needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let part: str = "$path.part"
+    let get: Vec<str> = ["curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3", "--connect-timeout", "20", "--output", part.clone()]
+    if (bench.size(part) catch { bench.Wrong { .. } => 0 }) != s.size {
+        let more: Vec<str> = get.clone()
+        more.push("--continue-at")
+        more.push("-")
+        more.push(s.url.clone())
+        let out: std.sys.Output = bench.ran(more)?
+        if bench.code(out.status) == NO_RANGES {
+            remove(part)
+            get.push(s.url.clone())
+            out = bench.ran(get)?
+        }
+        if !bench.ok(out) { fail bench.Wrong { why: out.stderr.trim() } }
+    }
+    if !right(part, s) {
+        let n: u64 = bench.size(part) catch { bench.Wrong { .. } => 0 }
+        remove(part)
+        fail bench.Wrong { why: "What arrived isn't the file we know: ${bench.count(n)} bytes instead of ${bench.count(s.size)}, or other ones" }
+    }
+    rename(part, path)?
+}
+
+/// Whether it's there, and the very same file.
+fn right(path: str, s: Source) -> bool needs { std.sys.Fs } {
+    if (bench.size(path) catch { bench.Wrong { .. } => 0 }) != s.size { return false }
+    let b: Vec<u8> = bench.read(path) catch { bench.Wrong { .. } => return false }
+    std.enc.hex_32(std.crypto.sha256(b)) == s.sha
+}
+
+fn remove(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(path) }
+
+fn rename(from: str, to: str) needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.rename(from, to) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't make $to: $kind" } } }

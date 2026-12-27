@@ -1,5 +1,5 @@
-/// The library, and the program made with it.
+/// The library, the program made with it, and what times and checks them.
 Workspace {
     toolchain: "0.0.23"
-    members: [".", "tool"]
+    members: [".", "tool", "compare"]
 }

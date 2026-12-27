@@ -1,0 +1,142 @@
+/// `kill -9` for the recorder at random moments, and then power cuts, made up, on what it left.
+///
+/// `slab verify` is told what the recorder promised last (bytes that are safe, and the rows in them). It fails unless
+/// exactly those rows are in that part of the file, with the values from the log. To show that this can fail, every try
+/// also damages the promised part on purpose, and expects a complaint.
+namespace bench.tough.crash
+
+pub const USAGE: str = "crash SLAB LOG.bin WORKDIR TRIES SEED"
+
+/// How many recorders run at the same time.
+priv const AT_ONCE: u64 = 4
+
+struct Setup { slab: str, log: str, work: str, seed: u64, stale: Vec<u8> }
+
+/// What one try found. `beyond` is how many rows were there on top of the promised ones.
+struct Outcome { wrong: Vec<str>, early: bool = false, cuts: u64 = 0, damages: u64 = 0, missed: u64 = 0, beyond: Option<u64> = .None }
+
+pub fn command(a: Vec<str>) -> u8 needs { bench.tough.Rough, std.tasks.Tasks } fails { bench.Wrong } {
+    let tries: u64 = bench.whole(a[4])?
+    let s: Setup = Setup { slab: a[1].clone(), log: a[2].clone(), work: a[3].clone(), seed: bench.whole(a[5])?, stale: [] }
+    bench.folder(s.work)?
+    // Another recording, whose blocks turn up as leftovers in the made-up power cuts.
+    let old: str = "${s.work}/old_${s.seed}.slab"
+    let first: std.rand.Rng = bench.tough.chance(s.seed, std.u64.MAX)
+    record(s, old, 2.5, mut first)?
+    s.stale = bench.read(old)?
+    forget(old)?
+    let all: Vec<Outcome> = std.tasks.for_n_bounded(tries, AT_ONCE) { t => one(s, t) }
+    report(s.seed, all)
+}
+
+priv fn report(seed: u64, all: Vec<Outcome>) -> u8 needs { std.sys.Stdio } {
+    let bad: u64 = 0; let early: u64 = 0; let cuts: u64 = 0; let damages: u64 = 0; let missed: u64 = 0
+    let beyond: Vec<u64> = []
+    for o in all {
+        for w in o.wrong { bench.say(w) }
+        bad += o.wrong.len(); cuts += o.cuts; damages += o.damages; missed += o.missed
+        if o.early { early += 1 }
+        if o.beyond is .Some(n) { beyond.push(n) }
+    }
+    beyond.sort()
+    let extra: str = if beyond.is_empty() { "NONE COULD BE CHECKED" } else { "rows beyond the promise after a kill: ${beyond[0]} to ${beyond[beyond.len() - 1]}" }
+    bench.say("seed $seed: ${all.len()} kills ($early before any promise), $cuts made-up power cuts, ${bad - missed} failures; $damages damages on purpose, $missed not noticed; $extra")
+    if bad > 0 || beyond.is_empty() { 1 } else { 0 }
+}
+
+/// Records a log at some speed for so many seconds, and is killed.
+priv fn record(s: Setup, to: str, secs: f64, mut r: std.rand.Rng) needs { std.sys.Clock, std.sys.Process } fails { bench.Wrong } {
+    bench.tough.kill_after([s.slab.clone(), "record", s.log.clone(), to.clone(), "30", bench.tough.pick(mut r, ["1", "10"]), "5", "100", bench.tough.pick(mut r, ["plain", "mixed"])], secs)?
+}
+
+/// A file and the promises next to it.
+priv fn forget(path: str) needs { std.sys.Fs } fails { bench.Wrong } { bench.tough.gone(path)?; bench.tough.gone("$path.saved")? }
+
+priv fn one(s: Setup, t: u64) -> Outcome needs { bench.tough.Rough } {
+    let o: Outcome = Outcome { wrong: [] }
+    let f: str = "${s.work}/crash_${s.seed}_$t.slab"
+    try { kill_and_look(s, t, f, mut o)? } catch { bench.Wrong { why } => o.wrong.push(why) }
+    o.wrong = ["try $t: $w" for w in o.wrong]
+    bench.tough.sweep([f.clone(), "$f.saved", "$f.cut"])
+    o
+}
+
+/// Asks `slab verify` about a part of a file, and gives back its answer and the end of what it said.
+priv fn verify(s: Setup, path: str, to: u64, rows: u64) -> (std.sys.Output, str) needs { std.sys.Process } fails { bench.Wrong } {
+    let out: std.sys.Output = bench.ran([s.slab.clone(), "verify", s.log.clone(), path.clone(), "$to", "$rows"])?
+    let words: str = bench.tail(out.stderr.trim(), 300)
+    (move out, words)
+}
+
+/// Whether every one of these counts is 0 in what it said.
+pub fn none_of(said: str, names: Vec<str>) -> bool fails { bench.Wrong } {
+    for n in names { if bench.told(said, n)? != 0 { return false } }
+    true
+}
+
+/// The last line that's complete is the last promise: bytes, and rows in them. Killed early, there may be none.
+pub fn promise(saved: str) -> Option<(u64, u64)> fails { bench.Wrong } {
+    let end: u64 = saved.len()
+    while end > 0 && saved.byte(end - 1) != '\n' { end -= 1 }
+    let lines: Vec<str> = saved[0..end].trim().lines()
+    if lines.is_empty() || lines[lines.len() - 1].is_empty() { return .None }
+    let w: Vec<str> = lines[lines.len() - 1].split(" ")
+    if w.len() != 2 { fail bench.Wrong { why: "Not a promise: ${lines[lines.len() - 1]}" } }
+    .Some((bench.whole(w[0])?, bench.whole(w[1])?))
+}
+
+priv fn kill_and_look(s: Setup, t: u64, f: str, mut o: Outcome) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let r: std.rand.Rng = bench.tough.chance(s.seed, t)
+    let secs: f64 = if t % 4 == 0 { r.range_f64(0.02, 0.5) } else { r.range_f64(1.2, 4.0) }
+    record(s, f, secs, mut r)?
+    let saved: str = if std.sys.Fs.exists("$f.saved") ?? false { bench.text("$f.saved")? } else { "" }
+    let .Some(p) = promise(saved)? else { o.early = true; return }
+    let to: u64 = p.0
+    let rows: u64 = p.1
+    let d: Vec<u8> = bench.read(f)?
+    if to > d.len() { o.wrong.push("PROMISED MORE THAN WAS WRITTEN: $to of ${d.len()}"); return }
+    let (out, words) = verify(s, f, to, rows)?
+    if bench.ok(out) && none_of(out.stderr, ["refused_columns", "lost_blocks", "bad_index"])? { o.beyond = .Some(bench.told(out.stderr, "rows")? - rows) } else { o.wrong.push("KILL FAIL, $to bytes, $rows rows: $words") }
+    for v in 0..6 { power_cut(s, d, to, rows, v, "$f.cut", mut r, mut o)? }
+    if rows > 0 { on_purpose(s, d, to, rows, "$f.cut", mut r, mut o)? }
+}
+
+/// Disks write in sectors, in any order. After the promised part, each may be new, old, zero or noise.
+priv fn power_cut(s: Setup, d: Vec<u8>, to: u64, rows: u64, v: u64, path: str, mut r: std.rand.Rng, mut o: Outcome) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let b: Vec<u8> = d.clone()
+    scramble(mut b, to, s.stale, mut r)
+    if v % 3 == 1 { b.truncate(to + r.below(b.len() - to + 1)) }
+    if v % 3 == 2 && s.stale.len() > b.len() { b.append_copy(s.stale.slice(b.len(), s.stale.len())) }
+    bench.write(path, b)?
+    let (out, words) = verify(s, path, to, rows)?
+    o.cuts += 1
+    if !bench.ok(out) { o.wrong.push("CUT FAIL, kind $v, $to bytes, $rows rows: $words") }
+}
+
+pub fn scramble(mut b: Vec<u8>, from: u64, stale: [u8], mut r: std.rand.Rng) {
+    let unit: u64 = if r.below(2) == 0 { 512 } else { 4096 }
+    let at: u64 = from
+    while at < b.len() {
+        let end: u64 = std.num.min(at + unit, b.len())
+        let k: f64 = r.unit()
+        if k < 0.2 { for i in at..end { b[i] = 0 } }
+        else if k < 0.3 { for i in at..end { b[i] = r.below(256).to_u8() } }
+        else if k < 0.5 { for i in at..std.num.min(end, stale.len()) { b[i] = stale[i] } }
+        at = end
+    }
+}
+
+/// Wipes a sector of the promised part, after the start of the file and the schemas. That has to be noticed.
+priv fn on_purpose(s: Setup, d: Vec<u8>, to: u64, rows: u64, path: str, mut r: std.rand.Rng, mut o: Outcome) needs { bench.tough.Rough } fails { bench.Wrong } {
+    let at: u64 = if to > 60_512 { 60_000 + r.below(to - 60_512) } else { std.num.min(60_000, to) }
+    let h: Vec<u8> = d.slice(0, to)
+    let changed: bool = false
+    for i in at..at + 512 { if i >= h.len() { h.push(0); changed = true } else if h[i] != 0 { h[i] = 0; changed = true } }
+    bench.write(path, h)?
+    let (out, words) = verify(s, path, to, rows)?
+    o.damages += 1
+    if changed && bench.ok(out) && none_of(out.stderr, ["refused_columns", "lost_blocks", "lost_bytes", "bad_index"])? {
+        o.missed += 1
+        o.wrong.push("DAMAGE NOT NOTICED at $at: $words")
+    }
+}

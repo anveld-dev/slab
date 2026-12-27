@@ -1,0 +1,179 @@
+/// Where everything is in both files, a letter for each dot, with the reads from `demos_reads.blood` on top.
+///
+/// `c` is a camera's pictures or video, `l` lidar and radar, `n` numbers, `i` the index and descriptions, `o` anything
+/// else. Both files of a question are drawn at the same number of bytes a dot. A dot gets the letter that most of its
+/// bytes have.
+namespace bench.demos
+
+const LETTERS: [str; 5] = ["n", "c", "l", "i", "o"]
+const NUMBERS: u64 = 0
+const CAMERA: u64 = 1
+const LIDAR: u64 = 2
+const LISTING: u64 = 3
+const OTHER: u64 = 4
+/// How many dots the .rrd gets, at most.
+const DOTS: u64 = 3600
+
+@derive(Copy)
+struct Span { from: u64, to: u64, letter: u64 }
+
+/// What a chunk or a block is, going by its path and its size.
+fn letter(path: str, size: u64) -> u64 {
+    let p: str = path.lower()
+    if p.is_empty() { return OTHER }
+    for x in ["/__", "/view", "/container", "/blueprint", "/viewport"] { if p.starts_with(x) { return OTHER } }
+    if size < 20000 { return NUMBERS }
+    if p.contains("lidar") || p.contains("radar") { return LIDAR }
+    if p.contains("cam") { CAMERA } else { NUMBERS }
+}
+
+fn spans_of_rrd(native: str, b: [u8], work: str) -> Vec<Span> needs { Hands } fails { bench.Wrong } {
+    let all: Vec<Message> = messages(b)?
+    let inside: Vec<Chunk> = chunks(native, b, all, work)?
+    let next: u64 = 0
+    let out: Vec<Span> = []
+    for m in all {
+        let l: u64 = LISTING
+        if m.kind == ARROW { l = letter(inside[next].path, m.end() - m.at); next += 1 }
+        out.push(Span { from: m.at, to: m.end(), letter: l })
+    }
+    out
+}
+
+/// A finished file. A large column gets the letter of the block it was in, and all small ones are numbers.
+fn spans_of_slab(s: Slab) -> Vec<Span> fails { bench.Wrong } {
+    let .Some(front) = s.front else { fail bench.Wrong { why: "This needs a file from `slab tidy`" } }
+    let blocks: Vec<Span> = []
+    for m in s.blocks {
+        let c: Cursor = cursor_at(s.b, m.at + HEAD)
+        let id: u64 = c.u32()?
+        let .Some(x) = s.schemas.get_view(id) else { fail bench.Wrong { why: "A block is for channel $id, which there isn't" } }
+        blocks.push(Span { from: m.at, to: m.end(), letter: letter(x.path, m.end() - m.at) })
+    }
+    let out: Vec<Span> = [Span { from: 0, to: front.catalog.index, letter: LISTING }, Span { from: front.spare, to: s.size, letter: LISTING }]
+    for p in front.catalog.packs { out.push(Span { from: p.at, to: p.at + p.len, letter: NUMBERS }) }
+    let j: u64 = 0
+    // They're in order of where they were.
+    for b in front.bodies {
+        while blocks[j].to <= b.lo { j += 1 }
+        let i: u64 = j
+        while i < blocks.len() && blocks[i].from < b.lo + b.len {
+            let x: Span = blocks[i]
+            out.push(Span { from: b.at + std.num.max(x.from, b.lo) - b.lo, to: b.at + std.num.min(x.to, b.lo + b.len) - b.lo, letter: x.letter })
+            i += 1
+        }
+    }
+    out
+}
+
+/// A letter for each dot, and how often it comes in a row: `i1n35c12`.
+fn dots(size: u64, spans: Vec<Span>, per: u64) -> (str, u64) {
+    let n: u64 = (size + per - 1) / per
+    let sums: Vec<u64> = Vec.filled(n * 5, 0)
+    for s in spans {
+        if s.to <= s.from { continue }
+        for d in s.from / per..(s.to - 1) / per + 1 { sums[d * 5 + s.letter] += std.num.min(s.to, (d + 1) * per) - std.num.max(s.from, d * per) }
+    }
+    let out: str = ""
+    let (last, run) = (5u64, 0u64)
+    for d in 0..n {
+        let best: u64 = 0
+        for k in 1..5u64 { if sums[d * 5 + k] > sums[d * 5 + best] { best = k } }
+        if best != last && run > 0 { out.push("${LETTERS[last]}$run"); run = 0 }
+        last = best
+        run += 1
+    }
+    if run > 0 { out.push("${LETTERS[last]}$run") }
+    (move out, n)
+}
+
+/// A file as the page draws it. `open` is what was read to open it, and `answer` the rest.
+struct Drawn { size: u64, dots: str, open: Vec<(u64, u64)>, answer: Vec<(u64, u64)>, kinds: Vec<u64> }
+
+struct Layout { name: str, per: u64, rrd: Drawn, slab: Drawn }
+
+fn drawn(size: u64, spans: Vec<Span>, x: Answer, per: u64, opening: u64) -> Drawn fails { bench.Wrong } {
+    sure(size == x.size, "${x.file} changed while we looked at it")?
+    let kinds: Vec<u64> = Vec.filled(5, 0)
+    for s in spans { kinds[s.letter] += s.to - s.from }
+    let n: u64 = std.num.min(opening, x.reads.len())
+    Drawn { size, dots: dots(size, spans, per).0, open: x.reads.slice(0, n), answer: x.reads.slice(n, x.reads.len()), kinds: move kinds }
+}
+
+/// The question's answers, on a map of the `.slab` and of whichever `.rrd` took fewer bytes.
+fn layout(slab: str, native: str, recordings: str, work: str, q: Question) -> Layout needs { Hands } fails { bench.Wrong } {
+    let all: Vec<Answer> = answers(slab, native, recordings, work, q)?
+    let mine: Answer = all[all.len() - 1].clone()
+    let best: Answer = all[0].clone()
+    if all.len() == 3 && total(all[1].reads) < total(best.reads) { best = all[1].clone() }
+    let per: u64 = (best.size + DOTS - 1) / DOTS
+    let theirs: Vec<u8> = bench.read(best.file)?
+    // An .rrd takes three reads to open. Slab's index is at the front, and mostly comes with the first read.
+    let rrd: Drawn = drawn(theirs.len(), spans_of_rrd(native, theirs, work)?, best, per, 3)?
+    let s: Slab = open_slab(bench.read(mine.file)?)?
+    let spans: Vec<Span> = spans_of_slab(s)?
+    let .Some(front) = s.front else { fail bench.Wrong { why: "${mine.file} isn't finished" } }
+    let opening: u64 = 0
+    for r in mine.reads { if r.0 < front.catalog.index { opening += 1 } }
+    let ours: Drawn = drawn(s.size, spans, mine, per, opening)?
+    tell(q.name, best.how, rrd)
+    tell(q.name, "slab", ours)
+    Layout { name: q.name.clone(), per, rrd: move rrd, slab: move ours }
+}
+
+fn tell(name: str, how: str, d: Drawn) needs { std.sys.Stdio } {
+    bench.say("${bench.left(name, 6)} ${bench.left(how, 16)} ${bench.right(bench.count(d.size), 12)} bytes, ${bench.right(bench.count(total(d.open)), 9)} to open, ${bench.right(bench.count(total(d.answer)), 10)} for the answer")
+}
+
+fn write_layouts(mut w: std.json.Writer, all: Vec<Layout>) {
+    w.begin_object()
+    for l in all {
+        w.key(l.name)
+        w.begin_object()
+        w.field_u64("per", l.per)
+        w.key("rrd")
+        write_drawn(mut w, l.rrd)
+        w.key("slab")
+        write_drawn(mut w, l.slab)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+fn write_drawn(mut w: std.json.Writer, d: Drawn) {
+    w.begin_object()
+    w.field_u64("size", d.size)
+    w.field_str("dots", d.dots)
+    w.key("open")
+    pairs(mut w, d.open)
+    w.key("answer")
+    pairs(mut w, d.answer)
+    w.field_u64("opened", total(d.open))
+    w.field_u64("answered", total(d.answer))
+    w.key("kinds")
+    w.begin_object()
+    for i in 0..5u64 { w.field_u64(LETTERS[i], d.kinds[i]) }
+    w.end_object()
+    w.end_object()
+}
+
+/// All of them, a few at a time.
+fn layouts(slab: str, native: str, recordings: str, work: str, all: Vec<Question>) -> Vec<Layout> needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    let shown: Vec<Question> = [q.clone() for q in all if q.drawn]
+    every(std.tasks.par_map_dynamic(shown, 1) { q => try layout(slab, native, recordings, work, q) })?
+}
+
+/// What parallel work came to, or the first thing that went wrong.
+fn every<T>(move all: Vec<Result<T, bench.Wrong>>) -> Vec<T> fails { bench.Wrong } {
+    let out: Vec<T> = []
+    for r in move all { match move r { .Ok(x) => { out.push(move x) }, .Err(e) => { fail e } } }
+    out
+}
+
+/// `demo-layout SLAB RERUN_NATIVE RECORDINGS WORK OUT.json [QUESTION...]`
+fn demo_layout(a: Vec<str>) needs { bench.World } fails { bench.Wrong } {
+    let w: std.json.Writer = std.json.Writer.new()
+    write_layouts(mut w, layouts(a[1], a[2], a[3], a[4], chosen(a.slice(6, a.len()))?)?)
+    bench.write(a[5], w.finish())?
+}

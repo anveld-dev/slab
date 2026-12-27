@@ -1,0 +1,103 @@
+/// The outer layer of an `.rrd`: frames, and the protobuf messages in them. Written from the format, not from Slab's code.
+namespace bench.trips
+
+/// What a frame holds.
+const END: u64 = 0
+const ABOUT: u64 = 1
+const TABLE: u64 = 2
+const SHOW: u64 = 3
+
+/// The magic, the version and how it's packed, 4 bytes each.
+const HEAD: u64 = 12
+
+pub struct Frame { kind: u64, body: Vec<u8> }
+
+/// One field of a message. `wire` is how protobuf wrote it: 0 for a number, 1 for 8 bytes, 2 for any bytes, 5 for 4 bytes.
+@derive(std.Eq, std.Ord)
+pub struct Part { id: u64, wire: u64, number: u64, bytes: Vec<u8> }
+
+/// Every frame up to the first end. A last one that's cut off is left out.
+pub fn frames(file: [u8]) -> Vec<Frame> fails { bench.Wrong } {
+    if file.len() < HEAD || file[0..4] != b"RRF2"[..] { fail bench.Wrong { why: "Not an .rrd of version 2" } }
+    let out: Vec<Frame> = []
+    let at: u64 = HEAD
+    while at + 16 <= file.len() {
+        let kind: u64 = std.bytes.load_u64_le(file, at)
+        let size: u64 = std.bytes.load_u64_le(file, at + 8)
+        if kind == END || kind > SHOW || size > file.len() - at - 16 { break }
+        out.push(Frame { kind, body: file[at + 16..at + 16 + size].to_vec() })
+        at += 16 + size
+    }
+    out
+}
+
+pub fn parts(b: [u8]) -> Vec<Part> fails { bench.Wrong } {
+    let out: Vec<Part> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let tag: u64 = varint(b, mut at)?
+        let wire: u64 = tag & 7
+        let p: Part = Part { id: tag >> 3, wire, number: 0, bytes: [] }
+        if wire == 0 {
+            p.number = varint(b, mut at)?
+        } else {
+            let n: u64 = match wire { 1 => 8, 2 => varint(b, mut at)?, 5 => 4, _ => fail bench.Wrong { why: "A protobuf field of kind $wire" } }
+            if n > b.len() - at { fail bench.Wrong { why: "A protobuf message is cut off" } }
+            p.bytes = b[at..at + n].to_vec()
+            at += n
+        }
+        out.push(move p)
+    }
+    out
+}
+
+fn varint(b: [u8], mut at: u64) -> u64 fails { bench.Wrong } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() && shift < 64 {
+        let x: u64 = b[at].to_u64()
+        at += 1
+        v |= (x & 127) << shift
+        if x < 128 { return v }
+        shift += 7
+    }
+    fail bench.Wrong { why: "A protobuf number is cut off" }
+}
+
+/// The bytes of a field, or none. The last one counts, as protobuf says.
+pub fn bytes_of(l: Vec<Part>, id: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in l { if p.id == id { out = p.bytes.clone() } }
+    out
+}
+
+// ---- Writing ----
+
+fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let rest: u64 = v
+    while rest >= 128 { out.push_byte((rest & 127).to_u8() | 128); rest >>= 7 }
+    out.push_byte(rest.to_u8())
+}
+
+pub fn number(id: u64, v: u64) -> Part { Part { id, wire: 0, number: v, bytes: [] } }
+
+pub fn bytes(id: u64, move b: Vec<u8>) -> Part { Part { id, wire: 2, number: 0, bytes: move b } }
+
+pub fn pack(l: Vec<Part>) -> Vec<u8> {
+    let room: u64 = 0
+    for p in l { room += p.bytes.len() + 20 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(room)
+    for p in l {
+        put_varint(mut out, p.id << 3 | p.wire)
+        if p.wire == 0 { put_varint(mut out, p.number) }
+        if p.wire == 2 { put_varint(mut out, p.bytes.len()) }
+        out.push_bytes(p.bytes)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn put_frame(mut out: std.bytes.Bytes, kind: u64, body: [u8]) {
+    out.push_u64_le(kind)
+    out.push_u64_le(body.len())
+    out.push_bytes(body)
+}

@@ -1,0 +1,32 @@
+namespace bench.run_tests
+
+test "numbers next to words" {
+    let s: str = "z\t1\t101163 rows\t2129369 rows/s\t467 ns of processor time a row\tpeak 15 MB, 11 before\t4.19 MB on disk\ta call: half under 80 ns, 99% under 580, worst 9039998"
+    assert bench.before(s, " rows/s")? == 2129369.0
+    assert bench.before(s, " MB on disk")? == 4.19
+    assert bench.after(s, "\tpeak ")? == 15.0
+    assert bench.after(s, "99% under ")? == 580.0
+    assert bench.before("1,000 answered", " answered")? == 1000.0
+    assert (try bench.before("none answered", " answered")).is_err()
+    assert (try bench.after("99% under", "99% under ")).is_err()
+}
+
+test "flags" {
+    let f: bench.Flags = bench.Flags.of(["files", "--rounds", "3", "--busy", "--against", "new=/tmp/a=b"], ["--rounds", "--against"], ["--busy"])?
+    assert f.words == ["files"] && f.has("--busy") && f.number("--rounds", 7)? == 3
+    let (label, path): (str, str) = f.builds()?[0]
+    assert label == "new" && path == "/tmp/a=b"
+    assert (try bench.Flags.of(["--rounds"], ["--rounds"], [])).is_err()
+    assert (try bench.Flags.of(["--fast"], ["--rounds"], [])).is_err()
+}
+
+fn stat(user: u64, idle: u64) -> str { "cpu  $user 0 0 $idle 0 0 0 0 0 0\ncpu0 1 1\n" }
+
+fn own(ticks: u64) -> str { "77 (a b) c) S 1 2 3 4 5 6 7 8 9 10 $ticks 0 0 0 20 0" }
+
+test "what other programs use is everything but us" {
+    let a: bench.quiet.Ticks = bench.quiet.ticks(stat(1000, 1000), own(100))?
+    let b: bench.quiet.Ticks = bench.quiet.ticks(stat(1800, 1800), own(300))?
+    // 1,600 ticks on 16 cores is 100 for each. Of the 800 that worked, 200 were ours
+    assert bench.quiet.between(a, b, 16) == 6.0
+}

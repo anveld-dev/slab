@@ -1,0 +1,100 @@
+/// The recordings and videos of the benchmark, and the files with what was measured.
+namespace bench.rounds
+
+/// A recording: how to find the one field that gets read, and what the page says about it.
+pub struct Case { folder: str, app: str, recording: str, path: str, field: str, clock: str, name: str, about: str, reads: str }
+
+/// A video, and what the page calls it.
+pub struct Film { folder: str, name: str }
+
+/// Every number of one or more runs, as `times[key][who]` with one for each round. A key is `measure|recording`, or only the
+/// measure for what gets recorded. Who is `slab`, `rrd optimized`, `mcap zstd` and so on.
+/// `frames` counts the frames each reader gave for a video, and `busy` how many cores other programs used in each round.
+pub struct Rounds { times: Map<str, Map<str, Vec<f64>>>, frames: Map<str, Map<str, u64>>, busy: Vec<f64> }
+
+pub fn cases() -> Vec<Case> {
+    [
+        Case {
+            folder: "quad_raw", app: "bench", recording: "6f7766020b7f4598849aa6acbd5d1ea7", path: "/sensor_combined/0", field: "gyro_rad_0", clock: "t",
+            name: "drone", about: "Two minutes of quadcopter flight data from 51 sensors and programs. Numbers only.", reads: "one gyroscope axis",
+        },
+        Case {
+            folder: "px4a_raw", app: "bench", recording: "655e3a3d574044c49e3ae2fd593291c3", path: "/sensor_combined/0", field: "gyro_rad_0", clock: "t",
+            name: "PX4 log", about: "A sample log from PX4, software that flies drones. Numbers only.", reads: "one gyroscope axis",
+        },
+        Case {
+            folder: "rerobot1", app: "rerun_example_rerobot", recording: "episode_1", path: "/gripper/grip", field: "Scalars:scalars", clock: "robot_time",
+            name: "small arm", about: "A small arm from Rerun’s examples. Joint angles and positions, no images.", reads: "gripper readings",
+        },
+        Case {
+            folder: "libero", app: "libero", recording: "libero_10/KITCHEN_SCENE3_turn_on_the_stove_and_put_the_moka_pot_on_it__demo_45", path: "/demo", field: "actions", clock: "sim_time",
+            name: "simulated arm", about: "A simulated arm turns on a stove and sets a pot on it. Two cameras capture small, uncompressed images.", reads: "every arm command",
+        },
+        Case {
+            folder: "nuscenes", app: "rerun_example_nuscenes", recording: "7ed9493f86b141e69141dffe442b88dd", path: "/world/ego_vehicle/RADAR_FRONT_RIGHT", field: "Points3D:positions", clock: "timestamp",
+            name: "car", about: "A car in traffic with six JPEG cameras, five radars and one lidar.", reads: "points from one radar",
+        },
+        Case {
+            folder: "abc", app: "abc_130k", recording: "set_up_the_chess_pieces_on_the_board__9e1bf3fa-e355-492a-a957-d1f3836c5fcc", path: "/right/arm/state/q", field: "Scalars:scalars", clock: "message_log_time",
+            name: "two arms", about: "Three cameras film two arms setting up chess pieces. H.264 video fills almost the entire file.", reads: "one arm’s joint angles",
+        },
+        Case {
+            folder: "hiw", app: "hiw_500", recording: "Sweep-Floor__episode_2026-05-19_14-35-04__episode_0006", path: "/camera/head/left", field: "EncodedImage:blob", clock: "message_log_time",
+            name: "humanoid", about: "A humanoid sweeps the floor. Most of the file is JPEGs from its head and wrist cameras.", reads: "every photo from one camera",
+        },
+    ]
+}
+
+pub fn films() -> Vec<Film> {
+    [
+        Film { folder: "abc", name: "two arms" },
+        Film { folder: "Sintel_1080_10s_av1", name: "Sintel 10 s AV1" },
+        Film { folder: "Big_Buck_Bunny_1080_10s_av1", name: "Bunny 10 s AV1" },
+        Film { folder: "Big_Buck_Bunny_1080_1s_h264_nobframes", name: "Bunny 1 s H.264" },
+        Film { folder: "Big_Buck_Bunny_1080_1s_h265_nobframes", name: "Bunny 1 s H.265" },
+        Film { folder: "Big_Buck_Bunny_1080_1s_vp8", name: "Bunny 1 s VP8" },
+        Film { folder: "Big_Buck_Bunny_1080_1s_vp9", name: "Bunny 1 s VP9" },
+    ]
+}
+
+/// Whether more is better. It is for rows a second, and for nothing else.
+pub fn more(measure: str) -> bool { measure.ends_with("rows/s") }
+
+pub fn new() -> Rounds { Rounds { times: Map.new(), frames: Map.new(), busy: [] } }
+
+pub fn put(mut r: Rounds, key: str, who: str, x: f64) {
+    let i: u64 = r.times.ensure(key.clone(), Map.new())
+    r.times.with_value_mut(i) { t => t.push_entry(who.clone(), x) }
+}
+
+/// Puts a file with rounds on top of what's there.
+pub fn load(mut r: Rounds, path: str) needs { std.sys.Fs } fails { bench.Wrong } {
+    let b: Vec<u8> = bench.read(path)?
+    parse(mut r, b) catch { bad => fail bench.Wrong { why: "$path isn't a file with rounds: ${bad.format()}" } }
+}
+
+fn parse(mut r: Rounds, b: [u8]) fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(b)
+    while c.next_field()? is .Some(f) {
+        let key: str = f.key_str()?
+        if key == "frames" {
+            let all: Map<str, Map<str, u64>> = f.value.decode()?
+            for (k, v) in all.into_entries() { r.frames.insert(k.clone(), v.clone()) }
+        } else if key == "busy" {
+            let all: Vec<f64> = f.value.decode()?
+            for x in all { r.busy.push(x) }
+        } else {
+            let all: Map<str, Vec<f64>> = f.value.decode()?
+            for (who, v) in all.into_entries() { for x in v { put(mut r, key, who, x) } }
+        }
+    }
+}
+
+pub fn save(r: Rounds, path: str) needs { std.sys.Fs } fails { bench.Wrong } {
+    let parts: Vec<str> = []
+    r.times.for_each { k, v => parts.push("${std.json.encode(k)}:${std.json.encode(v)}") }
+    if !r.frames.is_empty() { parts.push("\"frames\":${std.json.encode(r.frames)}") }
+    if !r.busy.is_empty() { parts.push("\"busy\":${std.json.encode(r.busy)}") }
+    let all: str = "{${std.text.join(parts, ",\n")}}\n"
+    bench.write(path, std.bytes.of_str(all))?
+}

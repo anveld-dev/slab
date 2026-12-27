@@ -1,0 +1,227 @@
+/// `messages`: MCAP files into Slab and back. Is every message, definition, attachment and note still the same?
+///
+/// DAMAGED is how many broken copies of each file to try as well, or 0. A broken copy may lose messages, but must never make one
+/// up. That can only hold if the MCAP has check values, and many don't, so wrong messages only count as wrong for those that do.
+namespace bench.trips
+
+@derive(std.Eq, std.Ord)
+pub struct Schema { name: str, encoding: str, data: Vec<u8> }
+
+@derive(std.Eq, std.Ord)
+pub struct Channel { topic: str, encoding: str, notes: Vec<Note>, schema: Option<Schema> }
+
+/// `channel` counts from 0 in `Heard.channels`. `data` is only there for messages that were asked for.
+pub struct Message { channel: u64, sequence: u64, logged: u64, published: u64, sum: Sum, data: Vec<u8> }
+
+@derive(std.Eq, std.Ord, std.Show)
+pub enum Extra {
+    Attachment { logged: u64, created: u64, name: str, kind: str, size: u64, sum: Sum }
+    Said { name: str, notes: Vec<Note> }
+}
+
+/// Whether every chunk has a check value.
+@derive(Copy, std.Eq)
+pub enum Checked { NoChunks, All, NotAll }
+
+/// Everything in an MCAP, in the order it's in the file.
+pub struct Heard { channels: Vec<Channel>, messages: Vec<Message>, extras: Vec<Extra>, checked: Checked }
+
+/// What there is to know about a message, without what its channel says.
+@derive(std.Eq, std.Hash)
+struct Told { topic: str, sequence: u64, logged: u64, published: u64, sum: Sum }
+
+/// Reads an MCAP with the `mcap` crate, with the data of every `every`th message, or of none if it's 0.
+pub fn hear(native: str, file: str, facts: str, every: u64) -> Heard needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let _ = bench.run([native.clone(), "trips-mcap", file.clone(), facts.clone(), "$every"])?
+    let b: Vec<u8> = bench.read(facts)?
+    gone(facts)?
+    read_heard(b)?
+}
+
+pub fn read_heard(b: [u8]) -> Heard fails { bench.Wrong } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    let out: Heard = Heard { channels: [], messages: [], extras: [], checked: .NoChunks }
+    let places: Map<u64, u64> = Map.new()
+    while !r.is_empty() {
+        match byte(mut r)? {
+            1 => { places.insert(count(mut r)?, out.channels.len()); out.channels.push(read_channel(mut r)?) },
+            2 => {
+                let channel: u64 = places.lookup(count(mut r)?) ?? fail bench.Wrong { why: "A message of an unknown channel" }
+                out.messages.push(read_message(mut r, channel)?)
+            },
+            3 => {
+                let logged: u64 = long(mut r)?
+                let created: u64 = long(mut r)?
+                let name: str = word(mut r)?
+                let kind: str = word(mut r)?
+                let size: u64 = long(mut r)?
+                out.extras.push(.Attachment { logged, created, name, kind, size, sum: read_sum(mut r)? })
+            },
+            4 => { let name: str = word(mut r)?; out.extras.push(.Said { name, notes: read_notes(mut r)? }) },
+            5 => { let has: bool = count(mut r)? != 0; out.checked = if has && out.checked != .NotAll { .All } else { .NotAll } },
+            k => fail bench.Wrong { why: "trips-mcap wrote something of kind $k" },
+        }
+    }
+    out
+}
+
+fn read_sum(mut r: std.bytes.Reader) -> Sum fails { bench.Wrong } { let high: u64 = long(mut r)?; Sum { high, low: long(mut r)? } }
+
+fn read_channel(mut r: std.bytes.Reader) -> Channel fails { bench.Wrong } {
+    let topic: str = word(mut r)?
+    let encoding: str = word(mut r)?
+    let notes: Vec<Note> = read_notes(mut r)?
+    if byte(mut r)? == 0 { return Channel { topic, encoding, notes, schema: .None } }
+    let name: str = word(mut r)?
+    let kind: str = word(mut r)?
+    Channel { topic, encoding, notes, schema: .Some(Schema { name, encoding: kind, data: piece(mut r)? }) }
+}
+
+fn read_message(mut r: std.bytes.Reader, channel: u64) -> Message fails { bench.Wrong } {
+    let sequence: u64 = count(mut r)?
+    let logged: u64 = long(mut r)?
+    let published: u64 = long(mut r)?
+    let sum: Sum = read_sum(mut r)?
+    Message { channel, sequence, logged, published, sum, data: piece(mut r)? }
+}
+
+// ---- There and back ----
+
+pub fn messages(p: Programs, work: str, damaged: u64, files: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    bench.folder(work)?
+    // Broken copies of one file are already done side by side.
+    ending(each(files.len(), if damaged > 0 { 1 } else { AT_ONCE }) { i => try message_trip(p, work, i, damaged, files[i]) }, files.len())
+}
+
+fn message_trip(p: Programs, work: str, i: u64, damaged: u64, file: str) -> Report needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { bench.Wrong } {
+    let name: str = bench.title(file)
+    let dir: str = room(work, i, name)?
+    let ours: str = "$dir/$name.slab"
+    let back: str = "$dir/$name.back.mcap"
+    let _ = bench.run([p.slab.clone(), "mcap-import", file.clone(), ours.clone()])?
+    let _ = bench.run([p.slab.clone(), "mcap-export", ours.clone(), back.clone()])?
+    let a: Heard = hear(p.native, file, "$dir/before", 0)?
+    let b: Heard = hear(p.native, back, "$dir/after", 0)?
+    let r: Report = Report.new()
+    let (different, of): (u64, u64) = same_messages_in(mut r, a, b)
+    let extras: bool = same_extras(mut r, a.extras, b.extras)
+    r.say("$name: ${a.messages.len()} messages, $different of $of channels different, ${a.extras.len()} attachments and notes ${if extras { "the same" } else { "DIFFERENT" }}, ${bench.count(bench.size(file)?)} -> ${bench.count(bench.size(ours)?)} bytes")
+    if damaged > 0 { try_broken(mut r, p, dir, bench.read(file)?, a, damaged)? }
+    if r.wrong == 0 { clear(dir)? }
+    r
+}
+
+/// Compares the messages of every channel in order, and gives back how many channels are different and how many there were.
+/// Channels that say all the same count as one.
+pub fn same_messages_in(mut r: Report, a: Heard, b: Heard) -> (u64, u64) {
+    let x: Vec<(Channel, Vec<Message>)> = by_channel(a)
+    let y: Vec<(Channel, Vec<Message>)> = by_channel(b)
+    let before: u64 = r.wrong
+    for (c, l) in x {
+        match y.find_index({ d => d.0 == c }) {
+            .None => r.bad("nothing says the same as ${c.topic} anymore"),
+            .Some(k) => if !same_list(l, y[k].1) { r.bad("${c.topic} had ${l.len()} messages, and its ${y[k].1.len()} now are different") },
+        }
+    }
+    for (d, _) in y { if x.find_index({ c => c.0 == d }).is_none() { r.bad("${d.topic} is new, or says something else") } }
+    (r.wrong - before, x.len())
+}
+
+fn by_channel(h: Heard) -> Vec<(Channel, Vec<Message>)> {
+    let out: Vec<(Channel, Vec<Message>)> = []
+    // Where each channel's messages go.
+    let places: Vec<u64> = []
+    for c in h.channels {
+        match out.find_index({ d => d.0 == c }) {
+            .Some(k) => places.push(k),
+            .None => { places.push(out.len()); out.push((c.clone(), [])) },
+        }
+    }
+    for m in h.messages { out[places[m.channel]].1.push(m.clone()) }
+    out
+}
+
+fn same_list(a: Vec<Message>, b: Vec<Message>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].sequence != b[i].sequence || a[i].logged != b[i].logged || a[i].published != b[i].published || a[i].sum != b[i].sum { return false }
+    }
+    true
+}
+
+pub fn same_extras(mut r: Report, a: Vec<Extra>, b: Vec<Extra>) -> bool {
+    let x: Vec<Extra> = a.clone()
+    let y: Vec<Extra> = b.clone()
+    x.sort()
+    y.sort()
+    if x == y { return true }
+    r.bad("the attachments and notes were $x, now $y")
+    false
+}
+
+// ---- Broken copies ----
+
+const WAYS: [str; 4] = ["one bit", "cut short", "20 bytes", "a gap"]
+
+fn try_broken(mut r: Report, p: Programs, dir: str, file: Vec<u8>, a: Heard, n: u64) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { bench.Wrong } {
+    let want: Set<Told> = told_in(a)
+    let done: Vec<std.Result<str, bench.Wrong>> = std.tasks.for_n_bounded(n, AT_ONCE) { i => try broken(p, "$dir/broken$i", break_it(file, i), want) }
+    let counts: std.OrderedMap<str, u64> = std.OrderedMap.new()
+    for i in 0..n {
+        let said: str = match done[i] { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
+        if said == "CRASHED" || (said == "WRONG messages" && a.checked == .All) { r.bad("broken copy $i, ${WAYS[i % 4]}: $said") }
+        let key: str = "${WAYS[i % 4]}: $said"
+        counts.insert(key.clone(), (counts.get_cloned(key) ?? 0) + 1)
+    }
+    r.say(match a.checked { .All => "  every chunk has a check value", .NotAll => "  some chunks have NO check value", .NoChunks => "  no chunks, so only the whole file can have a check value" })
+    let lines: Vec<str> = []
+    counts.for_each { k, v => lines.push("  $k, $v") }
+    lines.sort()
+    for l in lines { r.say(l) }
+}
+
+/// A copy with one kind of damage. The same number always does the same.
+pub fn break_it(file: Vec<u8>, i: u64) -> Vec<u8> {
+    let r: std.rand.Rng = std.rand.seeded(i)
+    let b: Vec<u8> = file.clone()
+    match i % 4 {
+        0 => { let at: u64 = r.below(b.len()); b[at] = b[at] ^ (1 << r.below(8).to_u8()) },
+        1 => b.truncate(r.below(b.len())),
+        2 => for _ in 0..20 { let at: u64 = r.below(b.len()); b[at] = r.below(256).to_u8() },
+        _ => {
+            let from: u64 = r.below(b.len())
+            let to: u64 = std.num.min(b.len(), from + 1 + r.below(1999))
+            let rest: Vec<u8> = b[to..b.len()].to_vec()
+            b.truncate(from)
+            b.push_bytes(rest)
+        },
+    }
+    b
+}
+
+/// What came of importing a broken file, in a few words.
+fn broken(p: Programs, at: str, file: Vec<u8>, want: Set<Told>) -> str needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    bench.write("$at.mcap", file)?
+    let done: std.sys.Output = bench.ran([p.slab.clone(), "mcap-import", "$at.mcap", "$at.slab"])?
+    let said: str = match done.status {
+        .Code(0) => {
+            let _ = bench.run([p.slab.clone(), "mcap-export", "$at.slab", "$at.back.mcap"])?
+            compared(told_in(hear(p.native, "$at.back.mcap", "$at.heard", 0)?), want)
+        },
+        .Code(_) => "refused",
+        _ => "CRASHED",
+    }
+    for e in [".mcap", ".slab", ".back.mcap"] { if std.sys.Fs.exists("$at$e") ?? false { gone("$at$e")? } }
+    said
+}
+
+fn compared(got: Set<Told>, want: Set<Told>) -> str {
+    for m in got.items_view() { if !want.contains(m) { return "WRONG messages" } }
+    if got.len() < want.len() { "some missing" } else { "all there" }
+}
+
+fn told_in(h: Heard) -> Set<Told> {
+    let out: Set<Told> = Set.new()
+    for m in h.messages { let _ = out.insert(Told { topic: h.channels[m.channel].topic.clone(), sequence: m.sequence, logged: m.logged, published: m.published, sum: m.sum }) }
+    out
+}

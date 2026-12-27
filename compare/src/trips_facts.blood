@@ -1,0 +1,164 @@
+/// What's in an `.rrd` or an MCAP, as `rerun-native trips-chunks` and `trips-mcap` write it down. See `ask_trips.rs` for the form.
+namespace bench.trips
+
+/// 16 bytes: half a SHA-256, or the ID of a row, whose first half is a time.
+@derive(Copy, std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Sum { high: u64, low: u64 }
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Note { name: str, value: str }
+
+/// A column's name and type, all the way down. `kind` is the type without what's inside it, and `repeats` the type that counts
+/// repeated values if they were stored once in a list on the side.
+@derive(std.Eq)
+pub struct Field { name: str, kind: str, repeats: str, nullable: bool, notes: Vec<Note>, kids: Vec<Field> }
+
+/// `there` has a byte for every row, 1 if it has a value. `sums` has one for every row, or only one for all of them.
+/// `ids` is only filled for rows' IDs, and `times` for clocks.
+pub struct Column { field: Field, there: Vec<u8>, sums: Vec<Sum>, ids: Vec<Sum>, times: Vec<i64> }
+
+/// `store` is the recording's ID as it was stored, and the three after it what that says.
+pub struct Chunk { store: Vec<u8>, layout: bool, app: str, recording: str, path: str, still: u64, rows: u64, notes: Vec<Note>, cols: Vec<Column> }
+
+/// What the end of a file says about one recording: a fingerprint of its columns, those columns, and a table with a row per chunk.
+pub struct Index { store: Vec<u8>, print: Vec<u8>, columns: Vec<Field>, table: Vec<Column> }
+
+pub struct Contents { chunks: Vec<Chunk>, indexes: Vec<Index> }
+
+// ---- Asking ----
+
+/// Everything in an `.rrd`. `how` is `rows`, `whole` or `reader`.
+pub fn contents(native: str, file: str, how: str) -> Contents needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let facts: str = "$file.facts"
+    let _ = bench.run([native.clone(), "trips-chunks", file.clone(), facts.clone(), how.clone()])?
+    let b: Vec<u8> = bench.read(facts)?
+    gone(facts)?
+    read_contents(b, how == "rows")?
+}
+
+pub fn read_contents(b: [u8], by_row: bool) -> Contents fails { bench.Wrong } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(b)
+    let out: Contents = Contents { chunks: [], indexes: [] }
+    while !r.is_empty() {
+        match byte(mut r)? {
+            1 => out.chunks.push(read_chunk(mut r, by_row)?),
+            2 => out.indexes.push(read_index(mut r)?),
+            k => fail bench.Wrong { why: "trips-chunks wrote something of kind $k" },
+        }
+    }
+    out
+}
+
+fn read_chunk(mut r: std.bytes.Reader, by_row: bool) -> Chunk fails { bench.Wrong } {
+    let store: Vec<u8> = piece(mut r)?
+    let layout: bool = byte(mut r)? == 1
+    let app: str = word(mut r)?
+    let recording: str = word(mut r)?
+    let path: str = word(mut r)?
+    let still: u64 = long(mut r)?
+    let rows: u64 = long(mut r)?
+    let notes: Vec<Note> = read_notes(mut r)?
+    let cols: Vec<Column> = read_columns(mut r, rows, by_row)?
+    Chunk { store, layout, app, recording, path, still, rows, notes, cols }
+}
+
+fn read_index(mut r: std.bytes.Reader) -> Index fails { bench.Wrong } {
+    let store: Vec<u8> = piece(mut r)?
+    let print: Vec<u8> = piece(mut r)?
+    let columns: Vec<Field> = []
+    for _ in 0..count(mut r)? { columns.push(read_field(mut r)?) }
+    let rows: u64 = long(mut r)?
+    let table: Vec<Column> = read_columns(mut r, rows, false)?
+    Index { store, print, columns, table }
+}
+
+fn read_columns(mut r: std.bytes.Reader, rows: u64, by_row: bool) -> Vec<Column> fails { bench.Wrong } {
+    let out: Vec<Column> = []
+    for _ in 0..count(mut r)? {
+        let field: Field = read_field(mut r)?
+        let there: Vec<u8> = some(r.take(rows))?.to_vec()
+        let sums: Vec<Sum> = []
+        for _ in 0..(if by_row { rows } else { 1 }) {
+            let high: u64 = long(mut r)?
+            sums.push(Sum { high, low: long(mut r)? })
+        }
+        let c: Column = Column { field: move field, there: move there, sums: move sums, ids: [], times: [] }
+        match byte(mut r)? {
+            0 => {},
+            8 => { for _ in 0..rows { c.times.push(long(mut r)?.to_i64()) } },
+            16 => { for _ in 0..rows { let high: u64 = some(r.u64_be())?; c.ids.push(Sum { high, low: some(r.u64_be())? }) } },
+            w => fail bench.Wrong { why: "trips-chunks wrote a column $w bytes wide" },
+        }
+        out.push(move c)
+    }
+    out
+}
+
+fn read_field(mut r: std.bytes.Reader) -> Field fails { bench.Wrong } {
+    let name: str = word(mut r)?
+    let kind: str = word(mut r)?
+    let repeats: str = word(mut r)?
+    let nullable: bool = byte(mut r)? == 1
+    let notes: Vec<Note> = read_notes(mut r)?
+    let kids: Vec<Field> = []
+    for _ in 0..count(mut r)? { kids.push(read_field(mut r)?) }
+    Field { name, kind, repeats, nullable, notes, kids }
+}
+
+fn read_notes(mut r: std.bytes.Reader) -> Vec<Note> fails { bench.Wrong } {
+    let out: Vec<Note> = []
+    for _ in 0..count(mut r)? {
+        let name: str = word(mut r)?
+        out.push(Note { name, value: word(mut r)? })
+    }
+    out
+}
+
+// ---- Pieces ----
+
+fn some<T>(move x: Option<T>) -> T fails { bench.Wrong } { match move x { .Some(v) => v, .None => fail bench.Wrong { why: "The facts are cut short" } } }
+
+fn byte(mut r: std.bytes.Reader) -> u8 fails { bench.Wrong } { some(r.u8())? }
+
+fn count(mut r: std.bytes.Reader) -> u64 fails { bench.Wrong } { some(r.u32_le())?.to_u64() }
+
+fn long(mut r: std.bytes.Reader) -> u64 fails { bench.Wrong } { some(r.u64_le())? }
+
+fn piece(mut r: std.bytes.Reader) -> Vec<u8> fails { bench.Wrong } { let n: u64 = count(mut r)?; some(r.take(n))?.to_vec() }
+
+fn word(mut r: std.bytes.Reader) -> str fails { bench.Wrong } {
+    let b: Vec<u8> = piece(mut r)?
+    std.text.from_utf8(b) catch { std.Malformed { .. } => fail bench.Wrong { why: "The facts have a name that isn't text" } }
+}
+
+fn gone(path: str) needs { std.sys.Fs } fails { bench.Wrong } { std.sys.Fs.remove(path) catch { std.sys.IoError { kind, .. } => fail bench.Wrong { why: "Can't remove $path: $kind" } } }
+
+// ---- What fields say ----
+
+/// What a note says, or nothing.
+pub fn note(l: Vec<Note>, name: str) -> Option<str> {
+    for n in l { if n.name == name { return .Some(n.value.clone()) } }
+    .None
+}
+
+/// Notes that have to survive a trip. Not the ones about how this copy was stored: a chunk's own ID, whether a column is marked
+/// as sorted, and how long it took to arrive.
+pub fn kept(l: Vec<Note>) -> Vec<Note> { l.filter { n => n.name != "rerun:id" && n.name != "rerun:is_sorted" && !n.name.starts_with("rerun:latency") } }
+
+/// A field with only what has to survive. Repeated values may be stored either way.
+pub fn look(f: Field) -> Field {
+    let kids: Vec<Field> = [look(k) for k in f.kids]
+    Field { name: f.name.clone(), kind: f.kind.clone(), repeats: "", nullable: f.nullable, notes: kept(f.notes), kids }
+}
+
+/// The type alone, with the names inside it.
+pub fn show_type(f: Field) -> str {
+    let inside: Vec<str> = ["${k.name}: ${show_type(k)}${if k.nullable { "" } else { " not null" }}" for k in f.kids]
+    let t: str = if inside.is_empty() { f.kind.clone() } else { "${f.kind}<${std.text.join(inside, ", ")}>" }
+    if f.repeats.is_empty() { t } else { "$t in a list by ${f.repeats}" }
+}
+
+pub fn show_field(f: Field) -> str {
+    let notes: Vec<str> = ["${n.name}=${n.value}" for n in f.notes]
+    "${f.name}: ${show_type(f)}${if f.nullable { "" } else { " not null" }} {${std.text.join(notes, ", ")}}"
+}

@@ -1,0 +1,322 @@
+/// Takes a `.slab` apart: the finished layout, its catalog and indexes, and every block. It checks every checksum itself.
+/// It was written from the format alone and shares nothing with Slab, so it also shows that files are what we say they are.
+namespace bench.demos
+
+const KINDS: [str; 18] = ["i64", "f64", "f32", "i32", "i16", "i8", "u64", "u32", "u16", "u8", "bool", "text", "bytes", "f16", "list", "fixed", "struct", "union"]
+const WIDTHS: [u64; 18] = [8, 8, 4, 4, 2, 1, 8, 4, 2, 1, 1, 0, 0, 2, 0, 0, 0, 0]
+const TEXT: u64 = 11
+const BYTES: u64 = 12
+const LIST: u64 = 14
+const FIXED: u64 = 15
+const STRUCT: u64 = 16
+
+const BLOCK_MAGIC: u64 = 0xA7B10C5F
+const END_MAGIC: u64 = 0x52415053
+/// How long a file's header is, and a block's.
+const FILE_HEAD: u64 = 32
+const HEAD: u64 = 40
+/// Small columns are kept together and packed this much at a time.
+const PACK: u64 = 65536
+
+const DATA: u64 = 1
+const INDEX: u64 = 2
+const SCHEMA: u64 = 4
+
+struct Field { kind: u64, name: str, size: u64, kids: Vec<Field> }
+
+/// What a channel holds. `clocks` is how many of its first fields are times.
+struct Schema { channel: u64, path: str, clocks: u64, fields: Vec<Field> }
+
+/// Where a block is: its header, a directory of `dir` bytes, then `body` bytes. `rows` and `first` come from the index.
+@derive(Copy)
+struct Block { at: u64, kind: u64, seq: u64, dir: u64, body: u64, rows: u64 = 0, first: i64 = 0 }
+
+fn Block.end(m: Block) -> u64 { m.at + HEAD + m.dir + m.body }
+
+/// A channel as the catalog has it. `len` is the size of its index, unpacked.
+struct Told { path: str, blocks: u64, rows: u64, len: u64 }
+
+/// Small columns, packed together.
+@derive(Copy)
+struct Pack { at: u64, len: u64, packed: bool, crc: u32 }
+
+/// The indexes of `count` channels, starting with number `from`.
+@derive(Copy)
+struct Frame { at: u64, len: u64, crc: u32, from: u64, count: u64 }
+
+/// What a finished file starts with. The indexes end at `index`, the packs at `end`, and the large columns at `stop`.
+/// `soft` is how much the packs come to, unpacked.
+struct Catalog { index: u64, end: u64, stop: u64, soft: u64, packs: Vec<Pack>, frames: Vec<Frame>, channels: Vec<Told> }
+
+/// A stretch of the blocks as they were before the file was finished, `lo` to `hi`, and where it is now.
+@derive(Copy)
+struct Piece { lo: u64, hi: u64, at: u64 }
+
+/// A large column in a finished file: where it is, how long, and where it was.
+@derive(Copy)
+struct Body { at: u64, len: u64, lo: u64 }
+
+/// Where everything in a finished file went. After `spare` there's only a second copy of the catalog and indexes.
+struct Front { catalog: Catalog, bodies: Vec<Body>, spare: u64 }
+
+/// A file, with its blocks one after the other whether or not it's finished. `front` is only there if it is.
+struct Slab { size: u64, b: Vec<u8>, front: Option<Front>, blocks: Vec<Block>, schemas: Map<u64, Schema> }
+
+fn crc_at(b: [u8], at: u64) -> u32 fails { bench.Wrong } { std.bytes.load_u32_le(part(b, at, at + 4)?, 0) }
+
+/// Opens a file and checks its header, catalog, indexes, packs, and the header and directory of every block. `column_dir`
+/// checks the columns.
+fn open_slab(f: [u8]) -> Slab fails { bench.Wrong } {
+    sure(std.hash.crc32c(part(f, 0, 28)?) == crc_at(f, 28)?, "The header doesn't match its checksum")?
+    let schemas: Map<u64, Schema> = Map.new()
+    if crc_at(f, 12)? & 1 == 0 {
+        let b: Vec<u8> = f.to_vec()
+        let blocks: Vec<Block> = one_after_another(b)?
+        for m in blocks {
+            if m.kind != SCHEMA { continue }
+            let c: Cursor = cursor(part(b, m.at + HEAD, m.end())?)
+            let s: Schema = schema(mut c)?
+            schemas.insert(s.channel, move s)
+        }
+        return Slab { size: f.len(), b: move b, front: .None, blocks: move blocks, schemas: move schemas }
+    }
+    let c: Catalog = catalog(f)?
+    let pieces: Vec<Piece> = []
+    let found: Vec<Block> = []
+    indexes(f, c, mut schemas, mut found, mut pieces)?
+    let (b, bodies) = put_back(f, c, found, pieces)?
+    ends_well(f, c)?
+    let blocks: Vec<Block> = [as_indexed(b, m)? for m in found]
+    Slab { size: f.len(), b: move b, front: .Some(Front { spare: c.stop, catalog: move c, bodies: move bodies }), blocks: move blocks, schemas: move schemas }
+}
+
+fn catalog(f: [u8]) -> Catalog fails { bench.Wrong } {
+    let h: Cursor = cursor_at(f, FILE_HEAD)
+    let want: u64 = h.u32()?
+    let long: u64 = h.u32()?
+    let full: u64 = h.u32()?
+    let end: u64 = h.pos() + long
+    let raw: Vec<u8> = part(f, 0, 28)?.to_vec()
+    raw.append_move(part(f, FILE_HEAD + 4, end)?.to_vec())
+    sure(std.hash.crc32c(raw).to_u64() == want, "The catalog doesn't match its checksum")?
+    let all: Vec<u8> = unzstd(f[h.pos()..end])?
+    sure(all.len() == full, "The catalog is the wrong size")?
+    let b: Cursor = cursor(all)
+    let recordings: u64 = b.var()?
+    for _ in 0..recordings { let n: u64 = b.var()?; b.skip(n)? }
+    let channels: Vec<Told> = []
+    let many: u64 = b.var()?
+    for _ in 0..many { channels.push(told(mut b)?) }
+    let at: u64 = end
+    let frames: Vec<Frame> = []
+    let from: u64 = 0
+    let groups: u64 = b.var()?
+    for _ in 0..groups {
+        let count: u64 = b.var()?
+        let len: u64 = b.var()?
+        frames.push(Frame { at, len, crc: b.u32()?.to_u32(), from, count })
+        at += len
+        from += count
+    }
+    sure(from == many, "The indexes aren't for all channels")?
+    let index: u64 = at
+    let soft: u64 = b.var()?
+    let packs: Vec<Pack> = []
+    for _ in 0..(soft + PACK - 1) / PACK {
+        let x: u64 = b.u32()?
+        packs.push(Pack { at, len: x & 0x7fffffff, packed: x >> 31 == 1, crc: b.u32()?.to_u32() })
+        at += x & 0x7fffffff
+    }
+    let bulk: u64 = b.var()?
+    sure(b.done(), "There's more in the catalog than there should be")?
+    Catalog { index, end: at, stop: at + bulk, soft, packs: move packs, frames: move frames, channels: move channels }
+}
+
+fn told(mut b: Cursor) -> Told fails { bench.Wrong } {
+    let n: u64 = b.var()?
+    let path: str = utf8(b.take(n)?)?
+    // Its recording, its role and how it ends, then six numbers: counts, blocks, rows, first, span, len.
+    let _ = b.var()?
+    b.skip(2)?
+    let v: Vec<u64> = b.vars(6)?
+    Told { path: move path, blocks: v[1], rows: v[2], len: v[5] }
+}
+
+/// Every channel's index: its fields, its blocks, and where the pieces of those went.
+fn indexes(f: [u8], c: Catalog, mut schemas: Map<u64, Schema>, mut found: Vec<Block>, mut pieces: Vec<Piece>) fails { bench.Wrong } {
+    for x in c.frames {
+        let z: [u8] = part(f, x.at, x.at + x.len)?
+        sure(std.hash.crc32c(z) == x.crc, "An index doesn't match its checksum")?
+        let raw: Vec<u8> = unzstd(z)?
+        let all: Cursor = cursor(raw)
+        for k in x.from..x.from + x.count {
+            let s: Schema = channel(all.take(c.channels[k].len)?, c.channels[k], mut found, mut pieces)?
+            sure(s.channel == k, "An index is for another channel")?
+            schemas.insert(k, move s)
+        }
+        sure(all.done(), "An index is longer than it should be")?
+    }
+    found.sort_by { (a: Block, b: Block) -> Ordering => a.at.cmp(b.at) }
+    pieces.sort_by { (a: Piece, b: Piece) -> Ordering => a.lo.cmp(b.lo) }
+}
+
+fn channel(raw: [u8], told: Told, mut found: Vec<Block>, mut pieces: Vec<Piece>) -> Schema fails { bench.Wrong } {
+    let b: Cursor = cursor(raw)
+    let long: u64 = b.var()?
+    let inner: Cursor = cursor(b.take(long)?)
+    let s: Schema = schema(mut inner)?
+    let n: u64 = told.blocks
+    let seqs: Vec<u64> = b.vars(n)?
+    let rows: Vec<u64> = b.vars(n)?
+    let dirs: Vec<u64> = b.vars(n)?
+    let bodies: Vec<u64> = b.vars(n)?
+    let _ = b.vars(n)?
+    let gaps: Vec<u64> = b.vars(n)?
+    let firsts: Vec<u64> = b.vars(n)?
+    let spans: Vec<u64> = b.vars(n)?
+    let (seq, at, t, sum) = (0u64, 0u64, 0i64, 0u64)
+    for i in 0..n {
+        seq += seqs[i]
+        at += gaps[i]
+        t = t.wrapping_add(zag(firsts[i]))
+        let m: Block = Block { at, kind: DATA, seq, dir: dirs[i], body: bodies[i], rows: rows[i], first: t }
+        found.push(m)
+        at = m.end()
+        t = t.wrapping_add(spans[i].to_i64())
+        sum += rows[i]
+    }
+    // How each column is packed, and the smallest and largest value of those that have them.
+    let wide: Vec<u64> = [WIDTHS[plots(x)] for x in s.fields]
+    let codes: Vec<u8> = b.take(n * wide.len())?.to_vec()
+    for i in 0..codes.len() {
+        let w: u64 = wide[i % wide.len()]
+        if codes[i] & 128 != 0 && (i % wide.len() > 0 || s.clocks == 0) { b.skip(2 * w)? }
+    }
+    where_pieces_are(mut b, mut pieces)?
+    sure(b.done() && s.path == told.path && sum == told.rows, "The index of ${told.path} doesn't match the catalog")?
+    s
+}
+
+fn where_pieces_are(mut b: Cursor, mut pieces: Vec<Piece>) fails { bench.Wrong } {
+    let m: u64 = b.var()?
+    let gaps: Vec<u64> = b.vars(m)?
+    let lens: Vec<u64> = b.vars(m)?
+    let jumps: Vec<u64> = b.vars(m)?
+    let (lo, at) = (0u64, 0i64)
+    for i in 0..m {
+        lo += gaps[i]
+        at += zag(jumps[i])
+        pieces.push(Piece { lo, hi: lo + lens[i], at: at.to_u64() })
+        lo += lens[i]
+        at += lens[i].to_i64()
+    }
+}
+
+/// The blocks as they were, and the large columns that they came from. A piece is in the packs if its place is below
+/// `soft`, and otherwise in the file itself.
+fn put_back(f: [u8], c: Catalog, found: Vec<Block>, pieces: Vec<Piece>) -> (Vec<u8>, Vec<Body>) fails { bench.Wrong } {
+    let mem: Vec<u8> = []
+    for i in 0..c.packs.len() {
+        let p: Pack = c.packs[i]
+        let raw: [u8] = part(f, p.at, p.at + p.len)?
+        sure(std.hash.crc32c(raw) == p.crc, "Some small columns don't match their checksum")?
+        mem.append_move(if p.packed { unlz4(raw, std.num.min(PACK, c.soft - i * PACK))? } else { raw.to_vec() })
+    }
+    let out: Vec<u8> = Vec.filled(if found.is_empty() { FILE_HEAD } else { found[found.len() - 1].end() }, 0)
+    out.copy_from_slice(0, f, 0, FILE_HEAD)
+    let bodies: Vec<Body> = []
+    let (large, sum) = (0u64, 0u64)
+    for p in pieces {
+        let n: u64 = p.hi - p.lo
+        let _ = part(out, p.lo, p.hi)?
+        if p.at < c.soft {
+            out.copy_from_slice(p.lo, part(mem, p.at, p.at + n)?, 0, n)
+        } else {
+            let at: u64 = p.at - c.soft + c.end
+            out.copy_from_slice(p.lo, part(f, at, at + n)?, 0, n)
+            bodies.push(Body { at, len: n, lo: p.lo })
+            large += n
+        }
+        sum += n
+    }
+    let blocks: u64 = 0
+    for m in found { blocks += m.end() - m.at }
+    sure(large == c.stop - c.end && sum == blocks, "Some of the file is missing")?
+    (move out, move bodies)
+}
+
+/// Checks the second copy of the catalog and indexes, which is the last thing in the file.
+fn ends_well(f: [u8], c: Catalog) fails { bench.Wrong } {
+    let foot: Cursor = cursor_at(f, f.len() - 12)
+    let n: u64 = foot.u32()?
+    let want: u64 = foot.u32()?
+    sure(foot.u32()? == END_MAGIC && c.stop + n + 12 == f.len(), "The end of the file isn't what it should be")?
+    let copy: [u8] = part(f, c.stop, f.len() - 8)?
+    sure(std.hash.crc32c(copy).to_u64() == want, "The end of the file doesn't match its checksum")?
+    sure(copy[0..n].eq(f[0..c.index]), "The second copy of the index is different")?
+}
+
+/// Reads a block's header, and checks it and the directory.
+fn block(b: [u8], at: u64, id: u64) -> Block fails { bench.Wrong } {
+    let c: Cursor = cursor_at(b, at)
+    let magic: u64 = c.u32()?
+    let kind: u64 = c.u8()?
+    c.skip(3)?
+    let (whose, pos) = (c.u64()?, c.u64()?)
+    let (seq, dir, body, want) = (c.u32()?, c.u32()?, c.u32()?, c.u32()?)
+    sure(magic == BLOCK_MAGIC && whose == id && pos == at && std.hash.crc32c(part(b, at, at + 36)?).to_u64() == want, "The block at $at is damaged")?
+    sure(kind >= 1 && kind <= 6, "The block at $at is of no known kind")?
+    let d: [u8] = c.take(dir)?
+    sure(dir >= 4 && std.hash.crc32c(d[0..dir - 4]) == crc_at(d, dir - 4)?, "The directory of the block at $at is damaged")?
+    c.skip(body)?
+    Block { at, kind, seq, dir, body }
+}
+
+fn file_id(b: [u8]) -> u64 fails { bench.Wrong } { let c: Cursor = cursor_at(b, 16); c.u64()? }
+
+fn as_indexed(b: [u8], m: Block) -> Block fails { bench.Wrong } {
+    let x: Block = block(b, m.at, file_id(b)?)?
+    sure(x.seq == m.seq && x.dir == m.dir && x.body == m.body, "The block at ${m.at} isn't what the index says")?
+    x
+}
+
+/// Every block of a file that isn't finished.
+fn one_after_another(b: [u8]) -> Vec<Block> fails { bench.Wrong } {
+    let id: u64 = file_id(b)?
+    let out: Vec<Block> = []
+    let at: u64 = FILE_HEAD
+    while at + HEAD <= b.len() {
+        let m: Block = block(b, at, id)?
+        at = m.end()
+        out.push(m)
+    }
+    out
+}
+
+fn schema(mut c: Cursor) -> Schema fails { bench.Wrong } {
+    let channel: u64 = c.u32()?
+    let _ = c.u32()?
+    let clocks: u64 = c.u32()?
+    c.skip(1)?
+    let path: str = c.text()?
+    let n: u64 = c.u32()?
+    let fields: Vec<Field> = []
+    for _ in 0..n { fields.push(field(mut c)?) }
+    Schema { channel, path: move path, clocks, fields: move fields }
+}
+
+fn field(mut c: Cursor) -> Field fails { bench.Wrong } {
+    let kind: u64 = c.u8()?
+    sure(kind < 18, "A field is of no known kind")?
+    let name: str = c.text()?
+    let _ = c.text()?
+    let notes: u64 = c.u32()?
+    for _ in 0..2 * notes { let _ = c.text()? }
+    let size: u64 = if kind == FIXED { c.u32()? } else { 0 }
+    let kids: Vec<Field> = []
+    if kind >= LIST { let n: u64 = c.u16()?; for _ in 0..n { kids.push(field(mut c)?) } }
+    Field { kind, name: move name, size, kids: move kids }
+}
+
+/// The kind of the numbers in a field, for one that can be drawn: lists are looked into.
+fn plots(f: Field) -> u64 { if (f.kind == LIST || f.kind == FIXED) && !f.kids.is_empty() { plots(f.kids[0]) } else { f.kind } }

@@ -1,0 +1,165 @@
+namespace bench.data
+
+test "the same random numbers as Python" {
+    let t: Twister = Twister.seeded(7)
+    assert [t.next() for _ in 0..4] == [1_390_851_128, 4_071_050_724, 647_892_279, 1_695_753_998]
+    let u: Twister = Twister.seeded(7)
+    let below: Vec<u64> = [10, 1000, 1 << 40, 1 << 63, 1]
+    assert [u.below(n) for n in below] == [5, 970, 868_231_286_071, 890_727_360_438_182_992, 0]
+    assert u.sample(51, 5) == [34, 6, 23, 37, 3]
+    assert u.sample(51, 12) == [32, 13, 2, 5, 27, 26, 4, 15, 47, 35, 46, 3]
+    assert u.sample(200, 12) == [144, 31, 57, 161, 160, 149, 15, 147, 101, 12, 56, 11]
+    assert u.sample(12, 12) == [8, 2, 4, 6, 10, 9, 0, 11, 7, 3, 5, 1]
+    let l: Vec<str> = "a b c d e f g h".split(" ")
+    u.shuffle(mut l)
+    assert std.text.join(l, "") == "bhgfeacd"
+}
+
+/// A message: its length, its kind, then itself.
+fn message(mut b: std.bytes.Bytes, kind: u8, body: [u8]) { b.push_u16_le(body.len().to_u16()); b.push_byte(kind); b.push_bytes(body) }
+
+fn topic(mut b: std.bytes.Bytes, id: u16, copy: u8, name: str) {
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    m.push_byte(copy)
+    m.push_u16_le(id)
+    m.push_str(name)
+    message(mut b, 'A', m)
+}
+
+fn row(mut b: std.bytes.Bytes, id: u16, time: u64, rest: [u8]) {
+    let m: std.bytes.Bytes = std.bytes.Bytes.new()
+    m.push_u16_le(id)
+    m.push_u64_le(time)
+    m.push_bytes(rest)
+    message(mut b, 'D', m)
+}
+
+/// Two topics with one inside the other, padding, and a setting to skip. The second comes first by name.
+fn flight() -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(MAGIC)
+    b.push_byte(1)
+    b.push_u64_le(0)
+    message(mut b, 'F', std.bytes.of_str("spot:uint8_t[2] xy;"))
+    message(mut b, 'F', std.bytes.of_str("wind:uint64_t timestamp;spot at;bool on;uint8_t[5] _padding0;"))
+    message(mut b, 'F', std.bytes.of_str("air:uint64_t timestamp;int16_t t;"))
+    message(mut b, 'P', [1, 2, 3])
+    topic(mut b, 4, 0, "wind")
+    topic(mut b, 9, 1, "air")
+    topic(mut b, 3, 0, "never")
+    b
+}
+
+test "a flight log with a topic it never describes" {
+    assert (try log_bin(flight())).is_err()          // nothing says what's in "never"
+}
+
+test "topics come out in order, without padding, in nanoseconds" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(flight().view_of()[0..flight().len() - 11])
+    row(mut b, 4, 5, [1, 2, 1, 0, 0, 0, 0, 0])
+    row(mut b, 4, 6, [3, 4, 0])
+    row(mut b, 9, 7, [0xFE, 0xFF])
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_str("LOG2")
+    want.push_u32_le(2)
+    want.push_u32_le(2)
+    want.push_u32_le(1)
+    put_text(mut want, "air/1")
+    want.push_byte(0)
+    put_text(mut want, "time")
+    want.push_byte(4)
+    put_text(mut want, "t")
+    want.push_u64_le(7000)
+    want.push_bytes([0xFE, 0xFF])
+    want.push_u32_le(4)
+    want.push_u32_le(2)
+    put_text(mut want, "wind/0")
+    want.push_byte(0)
+    put_text(mut want, "time")
+    want.push_byte(9)
+    put_text(mut want, "at.xy[0]")
+    want.push_byte(9)
+    put_text(mut want, "at.xy[1]")
+    want.push_byte(5)
+    put_text(mut want, "on")
+    want.push_u64_le(5000)
+    want.push_u64_le(6000)
+    want.push_bytes([1, 3, 2, 4, 1, 0])
+    assert log_bin(b)?.view_of().eq(want.view_of())
+    // Cut off in the middle of the last message, it loses only that one.
+    assert log_bin(b.view_of()[0..b.len() - 1])?.byte(4) == 1
+    row(mut b, 4, 8, [1])
+    assert (try log_bin(b)).is_err()
+    assert (try log_bin([1, 2, 3])).is_err()
+}
+
+/// One stray early row in `/__p` stretches the clock `t`, and `/a` starts long after it.
+const SAID: str = "recording\tapp\tid\nclock\tt\t-5\t1000000\t9\nclock\tu\t0\t9\t2\nfield\t/__p\tx\tt\t-5\nfield\t/a\tx\tt\t400000\tu\t0\nfield\t/b\ty\tu\t3\nfield\t/c\tz\nempty\t/a\tw\nvideo\t/v\tt\t1\t2\t3\n"
+
+test "single values only ask for what's there, once it's there" {
+    let l: Vec<str> = values(contents(SAID)?, "t")?.lines()
+    assert l.len() == ASKS
+    for x in l {
+        let w: Vec<str> = x.split("\t")
+        assert w.slice(0, 5) == ["app", "id", "/a", "x", "t"] && whole(w[5])? >= 400_000 && whole(w[5])? <= 1_000_000
+    }
+    assert (try values(contents(SAID)?, "other")).is_err()
+}
+
+test "tables have whole paths, and jumps go to frames" {
+    let t: Vec<str> = tables(contents(SAID)?, "t")?
+    assert t.len() == 3 && t[0].starts_with("app\tid\tt\tgaps\tall\n-9223372036854775808\t9223372036854775807\n\n") && t[0].contains("/a\tw\n/a\tx\n") && !t[0].contains("/__p")
+    let at: Vec<str> = t[2].lines()[1].split("\t")
+    assert at.len() == ASKS + 1 && at[1] == "400000" && at[ASKS] == "1000000"
+    assert spread(0, 3) == "at\t0\t1\t2\t3" && spread(4, 4) == "at\t4"
+    let j: Vec<str> = jumps(contents(SAID)?)?.lines()
+    assert j.len() == ASKS && j[0].starts_with("app\tid\t/v\tt\t")
+}
+
+test "finds how many answers each program had" {
+    assert answers_in(.Fourth, "0.12\t3.4\t8.1\t429\nmore\n", "") == .Some("429")
+    assert answers_in(.Fourth, "0.12\t3.4\n", "") == .None
+    assert answers_in(.Second, "1.0\t11043\tx\n2.0\t8054\tx\n3.0\t1000\tx\n", "") == .Some("11043, 8054, 1000")
+    assert answers_in(.Second, "1.0\t11043\n2.0\t8054\n", "") == .None                      // one table short
+    assert answers_in(.Before { told: true }, "", "open 5 us; 1000 questions, 429 answered, total 9 us") == .Some("429")
+    assert answers_in(.Before { told: false }, "", "1000 clips (3 the slow way), 21204 frames, half under 9 us") == .Some("21204")
+    assert answers_in(.Before { told: false }, "", "bad number") == .None
+}
+
+test "a video has to say where it can start" {
+    let film: str = "recording\tfilm\tx\nclock\ttime\t0\t9\t3\nvideo\t/video\ttime\t0\t4\t9\nfield\t/video\tVideoStream:sample\ttime\t0\n"
+    assert !contents(film)?.marked()
+    assert !contents("${film}empty\t/video\tVideoStream:is_keyframe\n")?.marked()
+    assert !contents("${film}field\t/other\tVideoStream:is_keyframe\ttime\t0\n")?.marked()
+    assert contents("${film}field\t/video\tVideoStream:is_keyframe\ttime\t0\n")?.marked()
+}
+
+fn said(c: bench.rounds.Case, id: str, clock: str) -> str { "recording\t${c.app}\t$id\nclock\t$clock\t0\t9\t1\nfield\t${c.path}\t${c.field}\t$clock\t0\n" }
+
+test "notices another recording than the one that gets timed" {
+    let c: bench.rounds.Case = bench.rounds.cases()[0].clone()
+    assert (try fits(contents(said(c, c.recording, c.clock))?, c)).is_ok()
+    assert (try fits(contents(said(c, "another", c.clock))?, c)).is_err()
+    assert (try fits(contents(said(c, c.recording, "log_time"))?, c)).is_err()
+}
+
+test "every recording and video of the page can be downloaded, and nothing else" {
+    let ours: Vec<str> = [s.name.clone() for s in sources()]
+    for c in bench.rounds.cases() { assert ours.contains(c.folder) }
+    for f in bench.rounds.films() { assert ours.contains(f.folder) }
+    assert ours.len() == bench.rounds.cases().len() + bench.rounds.films().len() - 1          // "abc" is both
+    for s in sources() { assert s.sha.len() == 64 && s.url.starts_with("https://") }
+}
+
+test "the clock with the most rows" {
+    assert contents("clock\ta\t0\t9\t3\nclock\tb\t0\t9\t8\nclock\tc\t0\t9\t8\n")?.busiest()? == "b"
+    assert (try contents("recording\tx\ty\n")?.busiest()).is_err()
+}
+
+test "the third table starts once half of its fields have a value" {
+    let c: Contents = contents("recording\ta\ti\nclock\tt\t0\t900\t9\nfield\t/a\tx\tt\t0\nfield\t/b\tx\tt\t500\nfield\t/c\tx\tt\t501\nfield\t/d\tx\tt\t800\n")?
+    assert half_begun(c.fields, "t") == .Some(500) && half_begun(c.fields, "u") == .None
+    assert tables(c, "t")?[2].lines()[1].starts_with("at\t500\t501\t")
+    assert (try contents("field\t/a\tx\tt\n")).is_err()                // a clock without its first time
+}

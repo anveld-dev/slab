@@ -1,0 +1,273 @@
+namespace bench.trips
+
+fn sum(n: u64) -> Sum { Sum { high: n, low: 0 } }
+
+fn field(name: str, kind: str, notes: Vec<Note>) -> Field { Field { name: name.clone(), kind: kind.clone(), repeats: "", nullable: true, notes: notes.clone(), kids: [] } }
+
+fn said(name: str, value: str) -> Note { Note { name: name.clone(), value: value.clone() } }
+
+fn ids(l: Vec<u64>) -> Column {
+    Column { field: field("id", "FixedSizeBinary(16)", [said("rerun:kind", "control")]), there: Vec.filled(l.len(), 1), sums: [sum(i) for i in l], ids: [sum(i) for i in l], times: [] }
+}
+
+fn clock(l: Vec<i64>) -> Column {
+    Column { field: field("tick", "Int64", [said("rerun:kind", "index"), said("rerun:index_name", "tick")]), there: Vec.filled(l.len(), 1), sums: [sum(t.to_u64()) for t in l], ids: [], times: l.clone() }
+}
+
+/// A component's values. A 0 is a row without one.
+fn values(name: str, l: Vec<u64>) -> Column {
+    Column { field: field(name, "List", [said("rerun:kind", "data"), said("rerun:component", name)]), there: [if v == 0 { 0u8 } else { 1u8 } for v in l], sums: [sum(v) for v in l], ids: [], times: [] }
+}
+
+fn chunk(path: str, rows: u64, move cols: Vec<Column>) -> Chunk { Chunk { store: [1], layout: false, app: "app", recording: "rec", path: path.clone(), still: 1, rows, notes: [], cols: move cols } }
+
+/// Three rows at the times 10, 20 and 30.
+fn three() -> Chunk { chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 30]), values("x", [7, 0, 9])]) }
+
+// How much each comparison finds wrong.
+
+fn chunks_wrong(a: Vec<Chunk>, b: Vec<Chunk>) -> u64 { let r: Report = Report.new(); same_chunks(mut r, a, b); r.wrong }
+
+fn index_wrong(a: Vec<Index>, b: Vec<Index>) -> u64 { let r: Report = Report.new(); let _ = same_indexes(mut r, a, b); r.wrong }
+
+fn channels_wrong(a: Vec<Chunk>, b: Vec<Chunk>) -> u64 { let r: Report = Report.new(); let _ = same_channels(mut r, a, b); r.wrong }
+
+fn messages_wrong(a: Heard, b: Heard) -> u64 { let r: Report = Report.new(); let _ = same_messages_in(mut r, a, b); r.wrong }
+
+fn extras_wrong(a: Vec<Extra>, b: Vec<Extra>) -> u64 { let r: Report = Report.new(); let _ = same_extras(mut r, a, b); r.wrong }
+
+fn dump_wrong(a: Vec<ChunkSaid>, b: Vec<ChunkSaid>) -> u64 { let r: Report = Report.new(); same_values(mut r, "test", a, b); r.wrong }
+
+fn refused<T>(x: std.Result<T, bench.Wrong>, words: str) -> bool { match x { .Err(e) => e.why.contains(words), .Ok(_) => false } }
+
+// ---- Frames ----
+
+test "messages come back as they were packed" {
+    let l: Vec<Part> = [number(1, 0), number(2, 127), number(3, 128), number(40, std.u64.MAX), bytes(5, []), bytes(6, [1, 2, 3])]
+    assert parts(pack(l))? == l
+    assert pack([number(1, 300)]) == [8, 172, 2]
+    assert bytes_of([bytes(1, [1]), bytes(2, [2]), bytes(1, [3])], 1) == [3] && bytes_of([], 1).is_empty()
+}
+
+test "messages that are cut off are refused" {
+    let odd: Vec<Vec<u8>> = [[8], [8, 128], [18, 3, 1, 2], [9, 1, 2, 3], [11]]
+    for bad in odd { assert (try parts(bad)).is_err() }
+}
+
+test "frames end where the file does" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec([82, 82, 70, 50, 0, 0, 0, 0, 0, 0, 0, 0])
+    put_frame(mut b, ABOUT, [1])
+    put_frame(mut b, TABLE, [2, 3])
+    let whole: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    assert frames(whole)?.len() == 2 && frames(whole)?[1].body == [2, 3]
+    assert frames(whole[0..whole.len() - 1])?.len() == 1
+    whole[0] = 0
+    assert refused(try frames(whole), "Not an .rrd") && refused(try frames([82, 82, 70, 50]), "Not an .rrd")
+}
+
+// ---- What may differ, and what not ----
+
+test "only notes about how a copy was stored may differ" {
+    let l: Vec<Note> = [said("rerun:id", "1"), said("rerun:is_sorted", "true"), said("rerun:latency:x", "2"), said("rerun:kind", "data"), said("mine", "3")]
+    assert kept(l) == [said("rerun:kind", "data"), said("mine", "3")]
+    let f: Field = field("x", "List", l)
+    f.repeats = "Int32"
+    f.kids = [f.clone()]
+    assert look(f).repeats == "" && look(f).kids[0].repeats == "" && look(f).kids[0].notes.len() == 2
+}
+
+test "every change to a chunk is noticed" {
+    let a: Chunk = three()
+    assert chunk_differs(a, three()).is_none()
+    let words: Vec<str> = ["recording", "now at", "rows", "no times", "notes", "columns", "is now", "is now", "is now", "is now", "other values in x"]
+    for i in 0..words.len() {
+        let b: Chunk = changed(i)
+        assert chunk_differs(a, b) is .Some(what) && what.contains(words[i])
+        assert chunks_wrong([three()], [move b]) > 0
+    }
+}
+
+/// The three rows with one thing changed.
+fn changed(i: u64) -> Chunk {
+    let c: Chunk = three()
+    match i {
+        0 => c.store = [2],
+        1 => c.path = "/b",
+        2 => c.rows = 4,
+        3 => c.still = 2,
+        4 => c.notes = [said("a", "b")],
+        5 => c.cols.truncate(2),
+        6 => c.cols[2].field.nullable = false,
+        7 => c.cols[2].field.kind = "Int8",
+        8 => c.cols[2].field.name = "y",
+        9 => c.cols[2].field.notes.push(said("a", "b")),
+        _ => c.cols[2].sums[1] = sum(5),
+    }
+    c
+}
+
+
+test "chunks are paired up in any order, and none may be missing or extra" {
+    let other: Chunk = chunk("/b", 1, [ids([9])])
+    assert chunks_wrong([three(), other.clone()], [other.clone(), three()]) == 0
+    assert chunks_wrong([three(), other.clone()], [three()]) == 1
+    assert chunks_wrong([three()], [three(), three()]) == 1
+}
+
+fn index(name: str, v: u64) -> Index { Index { store: [1], print: [], columns: [field("c", "Int8", [])], table: [values(name, [v])] } }
+
+test "an index has to say the same, but for where chunks are" {
+    assert index_wrong([index("rows", 1)], [index("rows", 1)]) == 0
+    assert index_wrong([index("chunk_byte_size", 1)], [index("chunk_byte_size", 2)]) == 0
+    assert index_wrong([index("rows", 1)], [index("rows", 2)]) == 1
+    assert index_wrong([index("rows", 1)], [index("lines", 1)]) == 2
+    assert index_wrong([index("rows", 1)], []) == 1
+    let odd: Index = index("rows", 1)
+    odd.columns[0].kind = "Int16"
+    assert index_wrong([index("rows", 1)], [odd.clone()]) == 1
+}
+
+// ---- Channels and schemas ----
+
+test "the chunks of a channel are joined before they're compared" {
+    let halves: Vec<Chunk> = [chunk("/a", 1, [ids([1]), clock([10]), values("x", [7])]), chunk("/a", 2, [ids([2, 3]), clock([20, 30]), values("x", [0, 9])])]
+    assert channels_wrong([three()], halves) == 0
+    let turned: Vec<Chunk> = halves.clone()
+    turned.reverse()
+    assert channels_wrong([three()], turned) == 1
+    // Gone under one path, and new under the other.
+    assert channels_wrong([three()], [chunk("/b", 1, [ids([1])])]) == 2
+}
+
+fn unfit(v: str, schema: str) -> u64 fails { bench.Wrong } {
+    let odd: Vec<str> = []
+    fits(json(std.bytes.of_str(v), "v")?, json(std.bytes.of_str(schema), "schema")?, mut odd)?
+    odd.len()
+}
+
+/// A schema for one type.
+fn of(t: str) -> str { "{\"type\":\"$t\"}" }
+
+test "values have to fit their schema" {
+    let object: str = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}}}"
+    assert unfit("{\"a\":[1,null,-3]}", object)? == 0 && unfit("{}", object)? == 0
+    assert unfit("{\"a\":[1,2.0,\"x\"]}", object)? == 2 && unfit("{\"b\":1,\"a\":1}", object)? == 2 && unfit("[]", object)? == 1
+    for (v, t) in [("1.5", "number"), ("1e5", "number"), ("\"NaN\"", "number"), ("\"NaN:7ff8\"", "number"), ("\"-Infinity\"", "number"), ("true", "boolean"), ("\"x\"", "string"), ("null", "string")] { assert unfit(v, of(t))? == 0 }
+    for (v, t) in [("1", "number"), ("\"1.5\"", "number"), ("1.0", "integer"), ("1", "boolean"), ("1", "string")] { assert unfit(v, of(t))? == 1 }
+    assert refused(try unfit("1", of("float")), "has the type float") && refused(try unfit("{}", of("object")), "no properties") && refused(try unfit("[]", of("array")), "no items")
+}
+
+// ---- MCAP messages ----
+
+fn heard_of(l: Vec<(u64, u64)>, checked: Checked) -> Heard {
+    let c: Channel = Channel { topic: "/t", encoding: "json", notes: [], schema: .None }
+    Heard { channels: [c.clone(), Channel { topic: "/u", encoding: "json", notes: [], schema: .None }, c], messages: [Message { channel: m.0, sequence: 0, logged: m.1, published: m.1, sum: sum(m.1), data: [] } for m in l], extras: [], checked }
+}
+
+test "messages are compared by what their channel says" {
+    let a: Heard = heard_of([(0, 1), (1, 2), (2, 3)], .All)
+    // The first and last channel say the same.
+    assert messages_wrong(a, heard_of([(2, 1), (0, 3), (1, 2)], .All)) == 0
+    let others: Vec<Vec<(u64, u64)>> = [[(0, 3), (1, 2), (2, 1)], [(0, 1), (1, 2)], [(0, 1), (1, 2), (2, 3), (2, 3)], [(0, 1), (1, 9), (2, 3)]]
+    for l in others { assert messages_wrong(a, heard_of(l, .All)) == 1 }
+    let b: Heard = heard_of([(0, 1), (1, 2), (2, 3)], .All)
+    b.channels[1].notes.push(said("a", "b"))
+    assert messages_wrong(a, b) == 2
+    assert extras_wrong([.Said { name: "a", notes: [] }, .Said { name: "b", notes: [] }], [.Said { name: "b", notes: [] }, .Said { name: "a", notes: [] }]) == 0
+    assert extras_wrong([.Said { name: "a", notes: [] }], []) == 1
+}
+
+test "a broken copy may lose messages but not make them up" {
+    let want: Set<Told> = told_in(heard_of([(0, 1), (1, 2)], .All))
+    assert compared(told_in(heard_of([(1, 2), (0, 1)], .All)), want) == "all there"
+    assert compared(told_in(heard_of([(0, 1)], .All)), want) == "some missing"
+    assert compared(told_in(heard_of([(0, 1), (0, 2)], .All)), want) == "WRONG messages"
+}
+
+test "check values only count if every chunk has one" {
+    assert read_heard([])?.checked == .NoChunks
+    assert read_heard([5, 1, 0, 0, 0, 5, 2, 0, 0, 0])?.checked == .All
+    assert read_heard([5, 1, 0, 0, 0, 5, 0, 0, 0, 0])?.checked == .NotAll && read_heard([5, 0, 0, 0, 0, 5, 1, 0, 0, 0])?.checked == .NotAll
+    assert refused(try read_heard([5, 1]), "cut short") && refused(try read_heard([9]), "kind 9")
+}
+
+test "every way of breaking a file breaks it, the same each time" {
+    let file: Vec<u8> = Vec.from_fn(5000) { i => (i % 251).to_u8() }
+    for i in 0..40 {
+        let b: Vec<u8> = break_it(file, i)
+        assert b != file && b == break_it(file, i)
+        assert if i % 2 == 0 { b.len() == file.len() } else { b.len() < file.len() }
+    }
+}
+
+// ---- Rows ----
+
+fn at_a(l: Vec<Chunk>) -> Rows fails { bench.Wrong } {
+    let all: Map<Place, Rows> = gather(l)?.values()[0].clone()
+    match all.get_view(Place { path: "/a", timed: true }) { .Some(r) => r.to_owned(), .None => fail bench.Wrong { why: "Nothing at /a" } }
+}
+
+test "rows are put together from all their chunks" {
+    let halves: Vec<Chunk> = [chunk("/a", 2, [ids([2, 3]), clock([20, 30]), values("y", [4, 5])]), chunk("/a", 1, [ids([1]), clock([10]), values("x", [7])])]
+    let r: Rows = at_a(halves)?
+    assert r.order == [2, 0, 1] && r.cols.len() == 3
+    assert r.cols.get_view(Named { clock: false, name: "x" }) is .Some(x) && x.there == [false, false, true]
+    assert r.cols.get_view(Named { clock: false, name: "y" }) is .Some(y) && y.there == [true, true, false]
+    let odd: Vec<Chunk> = [three(), three()]
+    odd[1].cols[2].field.kind = "Int8"
+    assert refused(try gather(odd), "more than one type") && refused(try gather([chunk("/a", 1, [clock([1])])]), "no IDs")
+}
+
+test "the last value before a start" {
+    let r: Rows = at_a([three()])?
+    assert r.last_of("tick", 25).lookup("x") == .Some(Last { at: 10, sum: sum(7) })
+    // There's a new one right at it.
+    assert r.last_of("tick", 30).is_empty() && r.last_of("tick", 5).is_empty() && r.last_of("other", 25).is_empty()
+    // Of two at the same time, the later row wins.
+    assert at_a([chunk("/a", 2, [ids([5, 4]), clock([10, 10]), values("x", [1, 2])])])?.last_of("tick", 11).lookup("x") == .Some(Last { at: 10, sum: sum(1) })
+}
+
+fn unlike(b: Chunk, how: Match) -> u64 fails { bench.Wrong } {
+    let x: Map<Place, Rows> = gather([three()])?.values()[0].clone()
+    let y: Map<Place, Rows> = gather([b.clone()])?.values()[0].clone()
+    let r: Report = Report.new()
+    alike(mut r, "test", x, y, how, { _, l => every(l) }, { _, l => every(l) })
+    r.wrong
+}
+
+test "rows are the same by ID, time, value and type" {
+    assert unlike(three(), Match {})? == 0
+    assert unlike(chunk("/a", 3, [ids([3, 1, 2]), clock([30, 10, 20]), values("x", [9, 7, 0])]), Match {})? == 0
+    for b in [
+        chunk("/a", 3, [ids([1, 2, 4]), clock([10, 20, 30]), values("x", [7, 0, 9])]), chunk("/a", 2, [ids([1, 2]), clock([10, 20]), values("x", [7, 0])]),
+        chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 31]), values("x", [7, 0, 9])]), chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 30]), values("x", [7, 0, 8])]),
+        chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 30]), values("x", [7, 8, 9])]), chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 30])]),
+    ] { assert unlike(b, Match {})? == 1 }
+    assert unlike(chunk("/b", 3, [ids([1, 2, 3]), clock([10, 20, 30]), values("x", [7, 0, 9])]), Match {})? == 2
+    let b: Chunk = three()
+    b.cols[2].field.notes.push(said("a", "b"))
+    assert unlike(b, Match {})? == 1 && unlike(b, Match { types: false })? == 0
+    assert unlike(chunk("/a", 3, [ids([1, 2, 3]), clock([10, 20, 31]), values("x", [7, 0, 9])]), Match { clocks: .Some([]) })? == 0
+}
+
+// ---- What `slab dump` writes ----
+
+test "a dump says the same as Rerun, or not" {
+    let theirs: Vec<ChunkSaid> = their_values([three(), three()])
+    // A chunk that comes twice counts once.
+    assert theirs.len() == 1 && theirs[0].clocks == 1 && theirs[0].cols.len() == 4
+    let other: Vec<ChunkSaid> = theirs.clone()
+    other[0].cols[3].sum = sum(1)
+    assert dump_wrong(theirs, theirs) == 0 && dump_wrong(theirs, other) == 1 && dump_wrong(theirs, []) == 1
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0)
+    for w in ["app", "rec", "/a"] { b.push_u32_le(w.len().to_u32()); b.push_str(w) }
+    b.push_u32_le(1)
+    b.push_u32_le(1)
+    for w in ["x", "", "", ""] { b.push_u32_le(w.len().to_u32()); b.push_str(w) }
+    b.push_u64_le(2)
+    b.push_bytes([1, 2])
+    let dump: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    assert our_values(dump)? == [ChunkSaid { layout: false, app: "app", recording: "rec", path: "/a", clocks: 1, cols: [Said { name: "x", unit: "", archetype: "", kind: "", sum: sum_of([1, 2]) }] }]
+    assert refused(try our_values(dump[0..dump.len() - 1]), "cut short")
+}

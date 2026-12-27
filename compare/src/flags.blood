@@ -1,0 +1,46 @@
+/// The arguments of a command: plain words, and flags with or without a value.
+namespace bench
+
+pub struct Flags { words: Vec<str>, values: Map<str, Vec<str>> }
+
+/// `valued` flags take the next argument, `plain` ones don't. Anything else that starts with `--` is a mistake.
+pub fn Flags.of(a: Vec<str>, valued: Vec<str>, plain: Vec<str>) -> Flags fails { Wrong } {
+    let f: Flags = Flags { words: [], values: Map.new() }
+    let i: u64 = 0
+    while i < a.len() {
+        let x: str = a[i].clone()
+        if valued.contains(x) {
+            i += 1
+            if i == a.len() { fail Wrong { why: "$x needs a value" } }
+            f.values.push_entry(x, a[i].clone())
+        } else if plain.contains(x) {
+            f.values.push_entry(x, "")
+        } else if x.starts_with("--") {
+            fail Wrong { why: "There's no $x here. Known are: ${std.text.join(valued, " ")} ${std.text.join(plain, " ")}" }
+        } else {
+            f.words.push(x)
+        }
+        i += 1
+    }
+    f
+}
+
+pub fn Flags.has(f: Flags, name: str) -> bool { f.values.contains(name) }
+
+/// Every value a flag was given, in order.
+pub fn Flags.all(f: Flags, name: str) -> Vec<str> { f.values.get_cloned(name) ?? [] }
+
+pub fn Flags.number(f: Flags, name: str, otherwise: u64) -> u64 fails { Wrong } {
+    let l: Vec<str> = f.all(name)
+    if l.is_empty() { otherwise } else { whole(l[l.len() - 1])? }
+}
+
+/// `--against new=/tmp/slab` compares another build of Slab: its label and its path.
+pub fn Flags.builds(f: Flags) -> Vec<(str, str)> fails { Wrong } {
+    let out: Vec<(str, str)> = []
+    for x in f.all("--against") {
+        let i: u64 = x.find("=") catch { NotFound { .. } => fail Wrong { why: "--against should look like new=/tmp/slab" } }
+        out.push((x[0..i].clone(), x[i + 1..x.len()].clone()))
+    }
+    out
+}

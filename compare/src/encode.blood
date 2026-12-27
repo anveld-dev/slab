@@ -1,0 +1,61 @@
+/// `bench encode`: how fast recordings are packed, on one thread, from memory to memory, in turns with Rerun's own Rust code.
+///
+/// "live" is how recordings are packed while they're made, and "small" is how imports and `tidy` do it. It prints the best
+/// and the middle go in milliseconds, how many MB of unpacked values that is a second, and the size it came to.
+namespace bench.encode
+
+struct Way { name: str, program: str, file: str, depth: str }
+
+struct Went { raw: f64, size: f64, took: Vec<f64> }
+
+pub fn command(h: bench.Home, a: Vec<str>) -> u8 needs { bench.World } fails { bench.Wrong } {
+    let f: bench.Flags = bench.Flags.of(a, ["--rounds", "--against"], ["--busy"])?
+    let ways: Vec<Way> = ways(h, f.builds()?)?
+    bench.quiet.check(f.has("--busy"))?
+    let names: Vec<str> = if f.words.is_empty() { [c.folder.clone() for c in bench.rounds.cases()] } else { f.words.clone() }
+    let head: str = "${bench.left("", 12)}${bench.right("MB in", 8)}"
+    for w in ways { head.push(" | ${bench.left(w.name, 38)}") }
+    bench.say(head)
+    for n in names { bench.say(row(h, n, ways, f.number("--rounds", 5)?)?) }
+    0
+}
+
+fn ways(h: bench.Home, others: Vec<(str, str)>) -> Vec<Way> needs { std.sys.Fs } fails { bench.Wrong } {
+    let out: Vec<Way> = [Way { name: "rerun", program: h.need("rerun-native")?, file: "a.rrd", depth: "" }]
+    let builds: Vec<(str, str)> = [("slab", h.need("slab")?)]
+    for (label, path) in others { builds.push((label.clone(), path.clone())) }
+    for (label, path) in builds {
+        out.push(Way { name: "$label, live", program: path.clone(), file: "i.slab", depth: "1" })
+        out.push(Way { name: "$label, small", program: path.clone(), file: "i.slab", depth: "64" })
+    }
+    out
+}
+
+fn row(h: bench.Home, name: str, ways: Vec<Way>, rounds: u64) -> str needs { bench.World } fails { bench.Wrong } {
+    let went: Vec<Went> = [Went { raw: 0.0, size: 0.0, took: [] } for _ in ways]
+    for _ in 0..rounds {
+        for i in bench.shuffled(ways.len()) {
+            let g: Went = once(ways[i], "${h.data()}/$name/${ways[i].file}")?
+            went[i].raw = g.raw
+            went[i].size = g.size
+            for t in g.took { went[i].took.push(t) }
+        }
+    }
+    // Only Slab says how much it unpacked, and it's the same for everyone
+    let raw: f64 = bench.most([g.raw for g in went])
+    let line: str = "${bench.left(name, 12)}${bench.right(bench.show(raw / 1e6, 1), 8)}"
+    for g in went {
+        let best: f64 = bench.least(g.took)
+        line.push(" | ${bench.right(bench.show(best, 1), 7)}${bench.right(bench.show(bench.median(g.took), 1), 8)} ms${bench.right(bench.show(raw / 1e3 / best, 0), 7)} MB/s${bench.right(bench.show(g.size / 1e6, 2), 6)} MB")
+    }
+    line
+}
+
+fn once(w: Way, file: str) -> Went needs { std.sys.Process } fails { bench.Wrong } {
+    let argv: Vec<str> = [w.program.clone(), "encode", file.clone(), if w.depth == "64" { "3" } else { "8" }]
+    if w.depth != "" { argv.push(w.depth.clone()) }
+    let v: Vec<f64> = bench.nums(bench.run(argv)?.stdout.trim())?
+    // Slab says how much it unpacked first. Then come the size, a go to warm up, and the ones that count
+    let i: u64 = if w.depth == "" { 0 } else { 1 }
+    Went { raw: if i == 1 { v[0] } else { 0.0 }, size: v[i], took: v.slice(i + 2, v.len()) }
+}

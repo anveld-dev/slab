@@ -1,0 +1,220 @@
+/// The rows of a recording, put together from all its chunks: what `tools` compares.
+namespace bench.trips
+
+/// Which recording, or which saved screen layout.
+@derive(std.Eq, std.Hash, std.Show)
+pub struct Which { layout: bool, app: str, recording: str }
+
+/// A path, with its rows on clocks or with the ones that are true the whole time.
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Place { path: str, timed: bool }
+
+/// A clock or a component.
+@derive(std.Eq, std.Ord, std.Hash, std.Show)
+pub struct Named { clock: bool, name: str }
+
+/// One column of all rows. `what` is every way its chunks describe it, and `times` is only for clocks.
+/// Each has a place for every row, and `there` says whether the row has a value.
+pub struct Series { what: Vec<Field>, there: Vec<bool>, sums: Vec<Sum>, times: Vec<i64> }
+
+/// `early` says which rows were carried from before the start of a part. `order` is the rows sorted by ID.
+pub struct Rows { ids: Vec<Sum>, early: Vec<bool>, cols: Map<Named, Series>, order: Vec<u64> }
+
+/// The note on a chunk or column of rows that `split` carried from before a part's start.
+const BEFORE: str = "slab:before"
+
+pub fn load(native: str, file: str, facts: str) -> Map<Which, Map<Place, Rows>> needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
+    let _ = bench.run([native.clone(), "trips-chunks", file.clone(), facts.clone(), "rows"])?
+    let b: Vec<u8> = bench.read(facts)?
+    gone(facts)?
+    gather(read_contents(b, true)?.chunks)?
+}
+
+pub fn gather(l: Vec<Chunk>) -> Map<Which, Map<Place, Rows>> fails { bench.Wrong } {
+    let out: Map<Which, Map<Place, Rows>> = Map.new()
+    for c in l {
+        if c.rows == 0 { continue }
+        let which: Which = Which { layout: c.layout, app: c.app.clone(), recording: c.recording.clone() }
+        let place: Place = Place { path: c.path.clone(), timed: c.cols.view_of().any({ x => is_clock(x.field) }) }
+        let at: u64 = out.ensure(move which, Map.new())
+        let all: [Map<Place, Rows>] = out.values_view_mut()
+        let k: u64 = all[at].ensure(move place, Rows { ids: [], early: [], cols: Map.new(), order: [] })
+        let rows: [Rows] = all[at].values_view_mut()
+        rows[k].add(c)?
+    }
+    let (before, after): (u64, u64) = (0, 0)
+    for c in l { before += c.rows }
+    out.for_each { _, rec => rec.for_each { _, rows => after += rows.ids.len() } }
+    // Two files that both lost the same rows would look alike.
+    if before != after { fail bench.Wrong { why: "$before rows went in, and $after came out" } }
+    out.for_each_mut { _, rec => rec.for_each_mut { _, rows => rows.finish() } }
+    out
+}
+
+fn kind_of(f: Field) -> str { note(f.notes, "rerun:kind") ?? "" }
+
+fn is_clock(f: Field) -> bool { kind_of(f) == "index" }
+
+fn Rows.add(mut r: Rows, c: Chunk) fails { bench.Wrong } {
+    let at: u64 = r.ids.len()
+    let early: bool = note(c.notes, BEFORE).is_some() || c.cols.view_of().any({ x => note(x.field.notes, BEFORE).is_some() })
+    for _ in 0..c.rows { r.early.push(early) }
+    for x in c.cols {
+        if kind_of(x.field) == "control" { r.ids.append_copy(x.ids); continue }
+        let clock: bool = is_clock(x.field)
+        let key: Named = Named { clock, name: note(x.field.notes, if clock { "rerun:index_name" } else { "rerun:component" }) ?? x.field.name.clone() }
+        let k: u64 = r.cols.ensure(key.clone(), Series { what: [], there: [], sums: [], times: [] })
+        let all: [Series] = r.cols.values_view_mut()
+        all[k].add(x, at, "${c.path} ${key.name}")?
+    }
+    if r.ids.len() != at + c.rows { fail bench.Wrong { why: "A chunk of ${c.path} has no IDs for its rows" } }
+}
+
+/// Adds a chunk's column, from row `at` on.
+fn Series.add(mut s: Series, c: Column, at: u64, whose: str) fails { bench.Wrong } {
+    s.fill(at)
+    let what: Field = look(c.field)
+    if !s.what.is_empty() && !same_type(s.what[0], what) { fail bench.Wrong { why: "$whose has more than one type: ${show_type(s.what[0])} and ${show_type(what)}" } }
+    if !s.what.contains(what) { s.what.push(move what) }
+    for t in c.there { s.there.push(t == 1) }
+    s.sums.append_copy(c.sums)
+    if c.times.is_empty() { for _ in c.there { s.times.push(0) } } else { s.times.append_copy(c.times) }
+}
+
+/// Rows that a chunk had no such column for.
+fn Series.fill(mut s: Series, n: u64) {
+    while s.there.len() < n { s.there.push(false); s.sums.push(Sum { high: 0, low: 0 }); s.times.push(0) }
+}
+
+fn Rows.finish(mut r: Rows) {
+    let n: u64 = r.ids.len()
+    r.cols.for_each_mut { _, s => s.fill(n) }
+    let order: Vec<u64> = Vec.from_fn(n) { i => i }
+    // By ID, and rows with the same one as they were.
+    order.sort_by { a, b => if r.ids[a] == r.ids[b] { a.cmp(b) } else { r.ids[a].cmp(r.ids[b]) } }
+    r.order = move order
+}
+
+/// Whether two types are the same but for the notes on them.
+fn same_type(a: Field, b: Field) -> bool {
+    if a.kind != b.kind || a.kids.len() != b.kids.len() { return false }
+    for i in 0..a.kids.len() {
+        if a.kids[i].name != b.kids[i].name || a.kids[i].nullable != b.kids[i].nullable || !same_type(a.kids[i], b.kids[i]) { return false }
+    }
+    true
+}
+
+// ---- Asking about rows ----
+
+pub fn every(r: Rows) -> Vec<bool> { Vec.filled(r.ids.len(), true) }
+
+/// The time of a row on a clock, or nothing if it isn't on it.
+pub struct Times { there: Vec<bool>, at: Vec<i64> }
+
+pub fn Rows.clock(r: Rows, name: str) -> Times {
+    match r.cols.get_view(Named { clock: true, name: name.clone() }) {
+        .Some(s) => Times { there: s.there.clone(), at: s.times.clone() },
+        .None => Times { there: Vec.filled(r.ids.len(), false), at: Vec.filled(r.ids.len(), 0) },
+    }
+}
+
+/// What a component last said, as its time and a sum.
+@derive(Copy, std.Eq)
+pub struct Last { at: i64, sum: Sum }
+
+fn show_last(l: Option<Last>) -> str { if l is .Some(x) { "from ${x.at} with the sum ${x.sum.high}" } else { "nothing" } }
+
+/// What every component last said before `start`. Not if there's a new value right at it.
+pub fn Rows.last_of(r: Rows, clock: str, start: i64) -> Map<str, Last> {
+    let t: Times = r.clock(clock)
+    let out: Map<str, Last> = Map.new()
+    r.cols.for_each { name, s =>
+        if name.clock { return }
+        let best: Option<u64> = .None
+        // By ID, so of two rows at the same time the later one wins.
+        for i in r.order {
+            if !s.there[i] || !t.there[i] || t.at[i] > start { continue }
+            if best is .Some(b) && t.at[i] < t.at[b] { continue }
+            best = .Some(i)
+        }
+        if best is .Some(b) && t.at[b] != start { out.insert(name.name.clone(), Last { at: t.at[b], sum: s.sums[b] }) }
+    }
+    out
+}
+
+/// The video frames from before `start`, by time.
+pub fn Rows.frames_before(r: Rows, clock: str, start: i64) -> Vec<Last> {
+    let t: Times = r.clock(clock)
+    let .Some(s) = r.cols.get_view(Named { clock: false, name: "VideoStream:sample" }) else { return [] }
+    let out: Vec<Last> = []
+    for i in 0..r.ids.len() { if s.there[i] && t.there[i] && t.at[i] < start { out.push(Last { at: t.at[i], sum: s.sums[i] }) } }
+    out.sort_by { a, b => a.at.cmp(b.at) }
+    out
+}
+
+// ---- Holding two against each other ----
+
+/// Two recordings hold the same rows. `pick` and `pack` say which rows of each to look at, `clocks` which clocks, if not all, and
+/// `types` whether types and notes have to be the same too.
+pub struct Match { clocks: Option<Vec<str>> = .None, types: bool = true }
+
+pub fn alike(mut r: Report, what: str, a: Map<Place, Rows>, b: Map<Place, Rows>, how: Match, pick: (Place, Rows) -> Vec<bool>, pack: (Place, Rows) -> Vec<bool>) {
+    let one: Map<Place, Vec<bool>> = picked(a, pick)
+    let two: Map<Place, Vec<bool>> = picked(b, pack)
+    for p in one.keys_view() { if !two.contains(p) { r.bad("$what: ${show_place(p)} isn't there") } }
+    for p in two.keys_view() { if !one.contains(p) { r.bad("$what: ${show_place(p)} shouldn't be there") } }
+    for p in one.keys_view() {
+        if a.get_view(p) is .Some(x) && b.get_view(p) is .Some(y) && one.get_view(p) is .Some(m) && two.get_view(p) is .Some(n) { alike_at(mut r, "$what: ${show_place(p)}", x, y, how, m, n) }
+    }
+}
+
+pub fn show_place(p: Place) -> str { if p.timed { p.path.clone() } else { "${p.path} (always true)" } }
+
+/// Which rows of each path to look at, without the paths that have none.
+fn picked(l: Map<Place, Rows>, pick: (Place, Rows) -> Vec<bool>) -> Map<Place, Vec<bool>> {
+    let out: Map<Place, Vec<bool>> = Map.new()
+    l.for_each { p, rows => let m: Vec<bool> = pick(p, rows); if m.contains(true) { out.insert(p.clone(), move m) } }
+    out
+}
+
+fn alike_at(mut r: Report, what: str, x: Rows, y: Rows, how: Match, m: Vec<bool>, n: Vec<bool>) {
+    let (a, b): (Vec<u64>, Vec<u64>) = (chosen(x, m), chosen(y, n))
+    if !same_ids(x, a, y, b) { r.bad("$what has different rows: ${a.len()} and ${b.len()}"); return }
+    for c in union_of(x, y) {
+        if c.clock && (how.clocks is .Some(l)) && !l.contains(c.name) { continue }
+        let (u, v): (Vec<u64>, Vec<u64>) = (having(x, c, a), having(y, c, b))
+        r.looked += u.len() + v.len()
+        if !same_ids(x, u, y, v) { r.bad("$what ${c.name} has values in different rows: ${u.len()} and ${v.len()}"); continue }
+        if u.is_empty() { continue }
+        if x.cols.get_view(c) is .Some(s) && y.cols.get_view(c) is .Some(t) {
+            if !same_sums(s, u, t, v) { r.bad("$what ${c.name} has different values") } else if how.types && !same_set(s.what, t.what) { r.bad("$what ${c.name} has another type or notes: ${show_all(s.what)} and ${show_all(t.what)}") }
+        }
+    }
+}
+
+fn show_all(l: Vec<Field>) -> str { std.text.join([show_field(f) for f in l], " or ") }
+
+fn same_set(a: Vec<Field>, b: Vec<Field>) -> bool { a.len() == b.len() && !a.view_of().any({ f => !b.contains(f) }) }
+
+/// The rows to look at, by ID.
+fn chosen(r: Rows, m: Vec<bool>) -> Vec<u64> { r.order.filter { i => m[i] } }
+
+/// Those of them that have a value in a column.
+fn having(r: Rows, c: Named, l: Vec<u64>) -> Vec<u64> { match r.cols.get_view(c) { .Some(s) => l.filter { i => s.there[i] }, .None => [] } }
+
+fn same_ids(x: Rows, a: Vec<u64>, y: Rows, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if x.ids[a[i]] != y.ids[b[i]] { return false } }
+    true
+}
+
+fn same_sums(s: Series, a: Vec<u64>, t: Series, b: Vec<u64>) -> bool {
+    for i in 0..a.len() { if s.sums[a[i]] != t.sums[b[i]] { return false } }
+    true
+}
+
+fn union_of(x: Rows, y: Rows) -> Vec<Named> {
+    let out: Vec<Named> = x.cols.keys()
+    for k in y.cols.keys() { if !x.cols.contains(k) { out.push(k.clone()) } }
+    out
+}

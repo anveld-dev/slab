@@ -1,0 +1,103 @@
+namespace bench.tough
+
+test "the last promise is the last whole line" {
+    assert bench.tough.crash.promise("100 5\n250 9\n")? == .Some((250, 9))
+    assert bench.tough.crash.promise("100 5\n250 9\n300 1")? == .Some((250, 9))
+    assert bench.tough.crash.promise("100")?.is_none() && bench.tough.crash.promise("")?.is_none()
+    assert (try bench.tough.crash.promise("a b c\n")).is_err()
+}
+
+test "every count has to be there, and be 0" {
+    let said: str = "rows=5 lost_blocks=0 bad_index=0 lost_bytes=12"
+    assert bench.tough.crash.none_of(said, ["lost_blocks", "bad_index"])? && !bench.tough.crash.none_of(said, ["lost_blocks", "lost_bytes"])?
+    assert (try bench.tough.crash.none_of(said, ["refused_columns"])).is_err()
+}
+
+test "a power cut only changes what wasn't promised" {
+    let stale: Vec<u8> = Vec.filled(30_000, 7u8)
+    let touched: bool = false
+    for seed in 0..20 {
+        let r: std.rand.Rng = chance(seed, 0)
+        let b: Vec<u8> = Vec.filled(40_000, 1u8)
+        bench.tough.crash.scramble(mut b, 10_000, stale, mut r)
+        assert b.len() == 40_000 && b.slice(0, 10_000) == Vec.filled(10_000, 1u8)
+        if b != Vec.filled(40_000, 1u8) { touched = true }
+    }
+    assert touched
+}
+
+test "a spoiled byte is never what it was" {
+    let r: std.rand.Rng = chance(1, 2)
+    for _ in 0..2000 {
+        let b: Vec<u8> = [0, 100, 255]
+        let at: u64 = spoil(mut b, mut r)
+        assert b[at] != [0u8, 100, 255][at]
+    }
+}
+
+test "things are counted in the order they came up" {
+    let t: Tally = Tally.new()
+    for x in ["old", "new", "old"] { t.add(x) }
+    assert t.words() == "2 old, 1 new" && t.of("old") == 2 && t.of("BROKEN") == 0
+    assert Tally.join([t.clone(), t.clone()]).words() == "4 old, 2 new"
+}
+
+test "a variable is changed or added, and the others stay" {
+    assert with_var(["A=1", "TMPDIR=/x", "TMPDIR2=/y"], "TMPDIR", "/z") == ["A=1", "TMPDIR2=/y", "TMPDIR=/z"]
+}
+
+test "words for a shell" { assert bench.tough.pipes.quoted("it's $$A") == "'it'\\''s $$A'" }
+
+test "a program that's fed says what it got, and one that stops reading is no trouble" {
+    provide { std.sys.SystemProcess } {
+        let lot: Vec<u8> = Vec.filled(1_000_000, 200u8)
+        let all: Said = talk(["cat"], [], lot)?
+        assert all.good() && all.out == lot
+        assert talk(["sh", "-c", "exit 3"], [], lot)?.code() == 3
+        assert talk(["sh", "-c", "kill -9 $$$$"], [], [])?.code() == 0 - 9
+        assert talk(["sh", "-c", "echo $$A >&2"], ["A=5", "PATH=/usr/bin:/bin"], [])?.err == "5\n"
+    }
+}
+
+test "with little room a program is told, and not ended by the signal" {
+    provide { std.sys.SystemProcess } {
+        // Bash counts in 1,024 bytes.
+        let s: Said = talk(cramped(["bash", "-c", "ulimit -f; kill -XFSZ $$$$; echo alive"], 102_400), [], [])?
+        assert s.good() && s.out == std.bytes.of_str("100\nalive\n")
+    }
+}
+
+test "where the chunks of an .rrd end" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(b"RRF2\x00\x00\x00\x00\x00\x00\x00\x00")
+    for m in [(1u64, 3u64), (2, 5), (2, 0), (3, 1), (0, 2)] {
+        b.push_u64_le(m.0)
+        b.push_u64_le(m.1)
+        for _ in 0..m.1 { b.push_byte(9) }
+    }
+    let all: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    assert bench.tough.cut.chunk_ends(all)? == [52, 68]
+    // One that's cut off isn't finished.
+    assert bench.tough.cut.chunk_ends(all[0..51])? == [] && bench.tough.cut.chunk_ends(all[0..52])? == [52]
+    assert (try bench.tough.cut.chunk_ends(b"nope")).is_err()
+}
+
+test "what damage did" {
+    let good: bench.tough.damage.Read = bench.tough.damage.Read { chunks: 3, values: [1, 2, 3] }
+    assert bench.tough.damage.verdict(.None, good) == "refused the whole file"
+    assert bench.tough.damage.verdict(.Some(good.clone()), good) == "no harm done"
+    assert bench.tough.damage.verdict(.Some(bench.tough.damage.Read { chunks: 2, values: [1, 2] }), good) == "chunks missing, unnoticed"
+    assert bench.tough.damage.verdict(.Some(bench.tough.damage.Read { chunks: 3, values: [1, 2, 4] }), good) == "wrong values, unnoticed"
+}
+
+test "changes, tests and copies for breaking the code" {
+    let l: Vec<bench.tough.mutants.Change> = bench.tough.mutants.changes()
+    assert l.len() == 54 && bench.tough.mutants.chosen(l, "pipe", [])?.len() == 16 && bench.tough.mutants.chosen(l, "", [])?.len() == 54
+    assert bench.tough.mutants.chosen(l, "compare", ["types are not compared"])?.len() == 1
+    assert (try bench.tough.mutants.chosen(l, "pipe", ["types are not compared"])).is_err()
+    let t: bench.tough.mutants.Tests = bench.tough.mutants.tests_in("test \"a\" { x }\ntest \"b\" { long_values(true)? }\n  test \"no\"\ntest \"c\" { agree_on_any(1)? }\ntest \"messages and more\" {")
+    assert t.quick == ["slab.a"] && t.long == ["slab.b"] && t.random == ["slab.c", "slab.messages and more"]
+    assert bench.tough.mutants.without_us("members: [\".\", \"tool\", \"compare\"]")? == "members: [\".\", \"tool\"]"
+    assert (try bench.tough.mutants.without_us("members: [\".\"]")).is_err()
+    assert bench.tough.mutants.wrongs("WRONG a\n    more\n3 wrong, 5 s") == ["WRONG a"]
+}
