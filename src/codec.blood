@@ -824,23 +824,22 @@ priv const HEAT: u64 = 4096
     true
 }
 
-fn finalists(kind: Kind, xs: [u8], n: u64, depth: u64, mut sc: PackScratch) -> Vec<Hint> {
+fn finalists(kind: Kind, xs: [u8], n: u64, depth: u64, mut sc: PackScratch) -> Vec<u8> {
     let w: u64 = kind.width()
     let from: u64 = (n - HEAT) / 2
     let some: [u8] = xs[from * w..(from + HEAT) * w]
     let raw: u64 = HEAT * w
-    let found: Vec<(u64, Hint)> = []
+    let found: Vec<(u64, u8)> = []
     let low: u64 = raw
     for t in EVERY_WAY {
         if !can_beat(t, raw, low) { continue }
         if attempt(kind, some, HEAT, Hint { tag: t, keep: 0 }, depth, mut sc) is .Some(e) {
             let x: u64 = cost(e, HEAT, w)
-            let h: Hint = e.hint()
             if x < low { low = x }
-            found.push((x, Hint { tag: t, keep: h.keep, far: h.far }))
+            found.push((x, t))
         }
     }
-    found.sort_by { a, b => if a.0 == b.0 { a.1.tag.cmp(b.1.tag) } else { a.0.cmp(b.0) } }
+    found.sort()
     [x.1 for x in found[0..std.num.min(found.len(), 2)]]
 }
 
@@ -873,12 +872,11 @@ fn encode_slice(kind: Kind, xs: [u8], n: u64, hint: Hint, depth: u64, mut sc: Pa
     }
     let best: Option<Encoded> = .None
     let low: u64 = raw
-    let ways: Vec<Hint> = if depth >= 64 && n > 2 * HEAT { finalists(kind, xs, n, eff_depth, mut sc) } else { [Hint { tag: t, keep: 0 } for t in EVERY_WAY] }
-    for h in ways {
+    for t in if depth >= 64 && n > 2 * HEAT { finalists(kind, xs, n, eff_depth, mut sc) } else { EVERY_WAY.to_vec() } {
         // While recording, trying these takes too long.
-        if (h.tag == BACK || h.tag == CLOCK) && depth < 64 { continue }
-        if !can_beat(h.tag, raw, low) { continue }
-        if attempt(kind, xs, n, h, eff_depth, mut sc) is .Some(e) { let x: u64 = cost(e, n, w); if x < low { best = .Some(move e); low = x } }
+        if (t == BACK || t == CLOCK) && depth < 64 { continue }
+        if !can_beat(t, raw, low) { continue }
+        if attempt(kind, xs, n, Hint { tag: t, keep: 0 }, eff_depth, mut sc) is .Some(e) { let x: u64 = cost(e, n, w); if x < low { best = .Some(move e); low = x } }
     }
     match move best {
         .Some(e) => e,
