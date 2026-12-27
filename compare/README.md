@@ -93,11 +93,6 @@ blood build bench.main -o /tmp/bench       # in Slab's own folder
 
 To choose the files yourself, put them after the name. `bench check NAME -` says how. It exits with 1 if anything is wrong, and then leaves its files in `compare/out/work`.
 
-**Two checks find something in the build of 27 December 2026:**
-
-- `rrd-killed`: an import or export that's killed while it syncs the new file can leave an `out.NUMBER.part` file behind. The file that was there before is never harmed.
-- `pipes`: a finished file has its index twice. If one of the two is damaged, `filter`, `combine`, `split` and `tidy` still copy every row and mark the copy as incomplete, but they don't say so.
-
 | `bench check` | What it checks |
 |---|---|
 | `same` | Every value against Rerun's reader |

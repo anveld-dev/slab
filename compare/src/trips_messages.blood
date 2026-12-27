@@ -169,7 +169,7 @@ fn try_broken(mut r: Report, p: Programs, dir: str, file: Vec<u8>, a: Heard, n: 
     let counts: std.OrderedMap<str, u64> = std.OrderedMap.new()
     for i in 0..n {
         let said: str = match done[i] { .Ok(s) => s.clone(), .Err(e) => fail e.clone() }
-        if said == "CRASHED" || (said == "WRONG messages" && a.checked == .All) { r.bad("broken copy $i, ${WAYS[i % 4]}: $said") }
+        if said.starts_with("CRASHED") || said.starts_with("NOT SAID") || (said.starts_with("WRONG messages") && a.checked == .All) { r.bad("broken copy $i, ${WAYS[i % 4]}: $said") }
         let key: str = "${WAYS[i % 4]}: $said"
         counts.insert(key.clone(), (counts.get_cloned(key) ?? 0) + 1)
     }
@@ -199,16 +199,18 @@ pub fn break_it(file: Vec<u8>, i: u64) -> Vec<u8> {
     b
 }
 
-/// What came of importing a broken file, in a few words.
+/// What came of importing a broken file, in a few words. With damage it's an error, and what's good is there all the same. If
+/// something is missing, the recording has to say so itself.
 fn broken(p: Programs, at: str, file: Vec<u8>, want: Set<Told>) -> str needs { std.sys.Fs, std.sys.Process } fails { bench.Wrong } {
     bench.write("$at.mcap", file)?
     let done: std.sys.Output = bench.ran([p.slab.clone(), "mcap-import", "$at.mcap", "$at.slab"])?
     let said: str = match done.status {
-        .Code(0) => {
+        .Code(c) => if std.sys.Fs.exists("$at.slab") ?? false {
             let _ = bench.run([p.slab.clone(), "mcap-export", "$at.slab", "$at.back.mcap"])?
-            compared(told_in(hear(p.native, "$at.back.mcap", "$at.heard", 0)?), want)
-        },
-        .Code(_) => "refused",
+            let how: str = compared(told_in(hear(p.native, "$at.back.mcap", "$at.heard", 0)?), want)
+            let marked: bool = bench.run([p.slab.clone(), "check", "$at.slab"])?.stderr.contains("marked incomplete")
+            "${if how != "all there" && !marked { "NOT SAID, " } else { "" }}$how, exit code $c"
+        } else { "refused" },
         _ => "CRASHED",
     }
     for e in [".mcap", ".slab", ".back.mcap"] { if std.sys.Fs.exists("$at$e") ?? false { gone("$at$e")? } }

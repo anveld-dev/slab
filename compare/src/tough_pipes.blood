@@ -177,7 +177,11 @@ priv fn killed(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fail
     if left.is_empty() { bench.tough.gone(d)? }
 }
 
-/// Damage in the middle is found before anything goes out, or while it does. Either way it isn't a success.
+/// All that may be different about a copy of a file that couldn't be fully verified. It's how `slab compare` says it.
+priv const MARKED: str = "Described differently (1):\n    The note `autopsy:source_loss` of the recording is \"slab:incomplete\" in A, and nothing in B\n"
+
+/// Damage in the middle is found before anything goes out, or while it does. Either way it isn't a success. Damage to one
+/// of the two indexes loses nothing, but then the copy is marked and that's said.
 priv fn damage(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fails { bench.Wrong } {
     let g: std.rand.Rng = bench.tough.chance(4, seed)
     let bad: Vec<u8> = b.recs[2].tidy.clone()
@@ -189,7 +193,9 @@ priv fn damage(b: Bed, seed: u64, mut j: Judge) needs { bench.tough.Rough } fail
     let p: str = b.put("damaged$seed", s.out)?
     if s.good() {
         let same: std.sys.Output = b.same(p, b.path("quad_raw.tidy.slab"), [])?
-        j.ok("damage $seed", bench.ok(same), "at $at: ${s.words()} ${same.stdout}")
+        let told: bool = s.err.contains("couldn't be fully verified")
+        let right: bool = if told { same.status == .Code(1) && same.stdout.ends_with(".\n$MARKED") && same.stdout.split("\n").len() == 4 } else { bench.ok(same) }
+        j.ok("damage $seed", right, "at $at: ${s.words()} ${same.stdout}")
     } else { j.ok("damage $seed looks whole", !b.run(["check", p.clone()], [])?.good(), "at $at: ${s.words()}") }
     bench.tough.gone(p)?
 }

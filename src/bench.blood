@@ -666,7 +666,7 @@ fn look_at(a: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, s
     if a[0] == "table" || a[0] == "flat" { table(a)?; return 0 }
     if a[0] == "tables" { tables(a)?; return 0 }
     if slab.bench.held.command(a)? { return 0 }
-    if slab.bench.extra.command(a)? { return 0 }
+    if slab.bench.extra.command(a)? is .Some(code) { return code }
     if a[0] == "clips" || a[0] == "clips1" { clips(a)?; return 0 }
     if a[0] == "first" { first(a)?; return 0 }
     if slab.bench.whole.command(a)? is .Some(code) { return code }
