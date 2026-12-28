@@ -5,19 +5,19 @@
 <circle cx="38" cy="18" r="5.5" fill="#d1d9e0"/>
 <circle cx="56" cy="18" r="5.5" fill="#d1d9e0"/>
 <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="13" xml:space="preserve">
-<text x="20.0" y="57" fill="#dc1f3a" textLength="7.8" font-weight="600">$</text>
+<text x="20.0" y="57" fill="#2646d6" textLength="7.8" font-weight="600">$</text>
 <text x="35.7" y="57" fill="#1f2328" textLength="266.4" font-weight="600">slab import flight.rrd flight.slab</text>
 <text x="20.0" y="76" fill="#59636e" textLength="642.4">71 chunks, 101164 rows, 0 empty chunks, 0 repeats skipped, 1 streams, 52 channels,</text>
-<text x="670.3" y="76" fill="#dc1f3a" textLength="54.8" font-weight="600">4099431</text>
+<text x="670.3" y="76" fill="#2646d6" textLength="54.8" font-weight="600">4099431</text>
 <text x="20.0" y="95" fill="#59636e" textLength="62.7">bytes -&gt;</text>
-<text x="90.5" y="95" fill="#dc1f3a" textLength="101.8" font-weight="600">1523466 bytes</text>
+<text x="90.5" y="95" fill="#2646d6" textLength="101.8" font-weight="600">1523466 bytes</text>
 <text x="200.2" y="95" fill="#59636e" textLength="62.7">in 32 ms</text>
-<text x="20.0" y="133" fill="#dc1f3a" textLength="7.8" font-weight="600">$</text>
+<text x="20.0" y="133" fill="#2646d6" textLength="7.8" font-weight="600">$</text>
 <text x="35.7" y="133" fill="#1f2328" textLength="618.9" font-weight="600">slab filter flight.slab -o gyro.slab --keep-field /sensor_combined/0:gyro_rad_0</text>
 <text x="20.0" y="152" fill="#59636e" textLength="313.4">Wrote gyro.slab: 29,535 of 101,164 rows,</text>
-<text x="341.2" y="152" fill="#dc1f3a" textLength="62.7" font-weight="600">131.2 KB</text>
+<text x="341.2" y="152" fill="#2646d6" textLength="62.7" font-weight="600">131.2 KB</text>
 <text x="403.9" y="152" fill="#59636e" textLength="7.8">.</text>
-<text x="20.0" y="190" fill="#dc1f3a" textLength="7.8" font-weight="600">$</text>
+<text x="20.0" y="190" fill="#2646d6" textLength="7.8" font-weight="600">$</text>
 <text x="35.7" y="190" fill="#1f2328" textLength="391.7" font-weight="600">slab split flight.slab -o parts --at 2m --at 2m30s</text>
 <text x="20.0" y="209" fill="#59636e" textLength="266.4">Cut flight.slab into 3 parts by t:</text>
 <text x="35.7" y="228" fill="#59636e" textLength="148.9">parts/flight_1.slab</text>
@@ -36,14 +36,14 @@
 <text x="474.4" y="266" fill="#59636e" textLength="86.2">55,648 rows</text>
 <text x="576.2" y="266" fill="#59636e" textLength="62.7">848.1 KB</text>
 <text x="20.0" y="285" fill="#59636e" textLength="665.9">100 of those rows are from before the part starts, for what was already true by then.</text>
-<text x="20.0" y="323" fill="#dc1f3a" textLength="7.8" font-weight="600">$</text>
+<text x="20.0" y="323" fill="#2646d6" textLength="7.8" font-weight="600">$</text>
 <text x="35.7" y="323" fill="#1f2328" textLength="305.5" font-weight="600">slab combine parts/*.slab -o whole.slab</text>
 <text x="20.0" y="342" fill="#59636e" textLength="258.5">Combined 3 files into whole.slab:</text>
-<text x="286.4" y="342" fill="#dc1f3a" textLength="195.9" font-weight="600">1 recording, 101,164 rows</text>
+<text x="286.4" y="342" fill="#2646d6" textLength="195.9" font-weight="600">1 recording, 101,164 rows</text>
 <text x="482.2" y="342" fill="#59636e" textLength="70.5">, 1.5 MB.</text>
 <text x="20.0" y="361" fill="#59636e" textLength="454.4">What was in more than one of them went in once (102 rows).</text>
-<text x="20.0" y="399" fill="#dc1f3a" textLength="7.8" font-weight="600">$</text>
+<text x="20.0" y="399" fill="#2646d6" textLength="7.8" font-weight="600">$</text>
 <text x="35.7" y="399" fill="#1f2328" textLength="274.2" font-weight="600">slab compare flight.slab whole.slab</text>
-<text x="20.0" y="418" fill="#dc1f3a" textLength="70.5" font-weight="600">The same:</text>
+<text x="20.0" y="418" fill="#2646d6" textLength="70.5" font-weight="600">The same:</text>
 <text x="98.3" y="418" fill="#59636e" textLength="195.9">101,164 rows on 52 paths.</text>
 </g></svg>

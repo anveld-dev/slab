@@ -94,7 +94,10 @@ function recorder(box, d) {
   $('.disk', box).replaceChildren(el('b', {}, 'Power-safe'), ' forces rows to disk every 100 ms. It’s what Slab does unless you turn it off. The other bars leave that to the operating system.')
 }
 
+// Beside the name: how long one field takes, over all the recordings together
+function quick(box, d) { const all = Object.keys(d.recordings).map(n => four(d, 'one field', n)); bars(box, [0, 1, 2].map(i => { const v = all.reduce((a, f) => a + f[i][2], 0); return [...all[0][i].slice(0, 2), v, value('one field', v)] })) }
+
 export async function bench() {
   const d = await (await fetch(new URL('../data/results.json', import.meta.url))).json()
-  score($('#score'), d); recordings($('#bars'), d); recorder($('#write'), d)
+  quick($('.quick .shares'), d); score($('#score'), d); recordings($('#bars'), d); recorder($('#write'), d)
 }

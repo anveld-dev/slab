@@ -1,13 +1,13 @@
 // The four things to poke at. All of them show real files, measured by the scripts in ../bench.
-import { Field, when, calm, BAYER, BG, FAINT, DIM, MID, INK, DARK, RED, HOT, PALE, PAL } from './dots.js'
+import { Field, when, stamp, BAYER, PAPER, INK, BLUE, DOT, HOLLOW, FULL, CROSS, SPECK, READ } from './dots.js'
 import { el, tabs, hold, bars, parts, size, count } from './bars.js'
 const $ = (q, e = document) => e.querySelector(q), $$ = (q, e = document) => [...e.querySelectorAll(q)]
 const words = (head, text) => [el('b', {}, ...[head].flat()), el('span', {}, ...[text].flat())], say = (box, head, text) => ($('.say .now', box) ?? $('.say', box)).replaceChildren(...words(head, text))
-const dot = (c, s, whole = 7) => { const k = el('canvas', { width: whole, height: whole, style: 'width:14px;height:14px;image-rendering:pixelated' }), x = k.getContext('2d'), n = Math.max(1, Math.round(whole * s)); x.fillStyle = PAL[c]; x.fillRect(whole - n >> 1, whole - n >> 1, n, n); return k }
+const dot = (c, s, whole = 7) => { const k = el('canvas', { width: whole, height: whole, style: 'width:14px;height:14px;image-rendering:pixelated' }); stamp(k.getContext('2d'), 0, 0, whole, 0, c, s); return k }
 const dots = (ul, list) => ul.replaceChildren(...list.map(([c, s, t]) => el('li', {}, dot(c, s), t)))
 
 // --- ask for one thing
-const LOOK = { c: [DIM, .5], l: [MID, .5], n: [INK, .72], i: [PALE, 1], o: [FAINT, .5] }, KIND = { c: 'camera', l: 'lidar and radar', n: 'numbers and small items', i: 'index' }
+const LOOK = { c: [SPECK, 1], l: [DOT, .5], n: [HOLLOW, .9], i: [HOLLOW, .9], o: [SPECK, 1] }, KIND = { c: 'camera', l: 'lidar and radar', n: 'numbers and small items', i: 'index' }
 const ASK = [
   ['frame', 'video frame', 'Three cameras film two arms setting up chess pieces. Get one camera’s frame at 31 seconds.', 'Both readers need 166 frames, back to the last full picture. Slab reads just those. The .rrd reader gets the whole group (a chunk). Over 100 random jumps, .rrd averaged 2.97 MB and Slab 1.46 MB.'],
   ['photo', 'photo', 'A robot sweeps the floor. Its cameras save individual JPEGs. Get one photo.', 'The .rrd reader fetches a whole chunk of photos at once. Slab reads and checks 16 KB at a time, so you can skip the other photos.'],
@@ -26,7 +26,7 @@ function ask(box, reads) {
     for (const f of $$('figure', box)) { const it = reads[q][f.dataset.who]; $('.size', f).textContent = size(it.size); $('.big', f).replaceChildren(`reads ${size(it.answered)}`, el('small', {}, `+ ${size(it.opened)} to open`)); $(':scope > canvas', f).setAttribute('aria-label', `Dots show a ${size(it.size)} file. The reader fetches ${size(it.answered)} for the answer.`) }
     // Kinds that aren't in this recording keep their place, or the text below would move
     const kind = k => [...LOOK[k], KIND[k]], all = [...'cln'], here = all.filter(k => kinds.has(k)), gone = all.filter(k => !kinds.has(k))
-    dots($('.key', box), [[RED, 1, 'for the answer'], [HOT, 1, 'to open the file'], ...here.map(kind), ...gone.map(kind)]); [...$('.key', box).children].slice(2 + here.length).forEach(li => li.style.visibility = 'hidden')
+    dots($('.key', box), [[READ, 1, 'for the answer'], [CROSS, 1, 'to open the file'], ...here.map(kind), ...gone.map(kind)]); [...$('.key', box).children].slice(2 + here.length).forEach(li => li.style.visibility = 'hidden')
     $('.key', box).children[1 + here.length].after(el('li', {}, `${size(reads[q].per)} per dot`)); about.textContent = row[2]; say(box, result(q), row[3])
   }
   const draw = q => {
@@ -34,7 +34,7 @@ function ask(box, reads) {
       const who = f.dataset.who, it = reads[q][who], per = reads[q].per, F = field[who], color = new Uint8Array(F.n), big = new Float32Array(F.n).fill(1); let i = 0
       for (const [, k, n] of it.dots.matchAll(/([a-z])(\d+)/g)) { for (let e = Math.min(F.n, i + +n); i < e; i++) { color[i] = LOOK[k][0]; big[i] = LOOK[k][1] } }
       const mark = (list, c) => { for (const [at, n] of list) for (let d = Math.floor(at / per); d <= Math.floor((at + n - 1) / per) && d < F.n; d++) { color[d] = c; big[d] = 1 } }
-      mark(it.open, HOT); mark(it.answer, RED); F.to(color, big, 520)
+      mark(it.open, CROSS); mark(it.answer, READ); F.to(color, big, 520)
     }
   }
   for (const v of Object.values(reads)) v.per = v.per ?? v.rrd.per
@@ -49,7 +49,7 @@ const PACK = {
   camera: ['video', 'It’s video.', 'Neither format shrinks video the camera already compressed. That’s why files that are mostly video barely shrink.'],
 }
 function pack(box, columns) {
-  const field = {}; for (const f of $$('figure', box)) field[f.dataset.who] = new Field($(':scope > canvas', f), 64, 64, 1)
+  const field = {}; for (const f of $$('figure', box)) field[f.dataset.who] = new Field($(':scope > canvas', f), 64, 64, 1, f.dataset.who === 'slab' ? BLUE : INK)
   // How much smaller Slab's column is than the one in the .rrd, and why
   const gain = q => { const r = columns[q].rrd / columns[q].slab; return words(r > 1.1 ? ['Slab’s column is ', el('mark', {}, `${r < 9.95 ? r.toFixed(1) : count(r)}x`), ' smaller.'] : 'a draw.', `${PACK[q][1]} ${PACK[q][2]}`) }
   hold($('.say', box), Object.keys(PACK).map(gain)); let shown = false, now
@@ -64,9 +64,9 @@ function pack(box, columns) {
       // Highest bit first, and numbers are stored lowest byte first, so each group of 8 bytes is turned round. IDs and video are drawn as they come.
       const flipped = q === 'clock' || q === 'joint', where = (i, k) => (i >> 3) * 64 + (flipped ? 7 - (i & 7) : i & 7) * 8 + 7 - k
       if (q === 'clock' && who === 'slab') {
-        c.codes.forEach((v, r) => { for (let k = 0; k < c.wide; k++) out[r * 64 + 63 - k] = Math.floor(v / 2 ** k) % 2 ? RED : DARK })
-      } else for (let i = 0; i < 512; i++) for (let k = 0; k < 8; k++) if (!share || BAYER[i >> 3 & 7][(k + (i & 7) * 3) & 7] * 8 < share[i]) out[where(i, k)] = bit(i, k) ? who === 'slab' ? RED : INK : who === 'slab' ? DARK : DIM
-      if (q === 'ids' && who === 'slab') for (let k = 0; k < 240; k++) out[k] = c.how && (k * 7 + (k >> 3)) % 3 ? RED : DARK      // the 30 bytes, for all the rows
+        c.codes.forEach((v, r) => { for (let k = 0; k < c.wide; k++) out[r * 64 + 63 - k] = Math.floor(v / 2 ** k) % 2 ? DOT : SPECK })
+      } else for (let i = 0; i < 512; i++) for (let k = 0; k < 8; k++) if (!share || BAYER[i >> 3 & 7][(k + (i & 7) * 3) & 7] * 8 < share[i]) out[where(i, k)] = bit(i, k) ? DOT : SPECK
+      if (q === 'ids' && who === 'slab') for (let k = 0; k < 240; k++) out[k] = c.how && (k * 7 + (k >> 3)) % 3 ? DOT : SPECK      // the 30 bytes, for all the rows
       field[who].to(out, null, 520)
     }
   }
@@ -74,7 +74,7 @@ function pack(box, columns) {
 }
 
 // --- break one bit
-const [WRONG, GONE, CAUGHT, FINE] = [0, 1, 2, 3], HOW = [[RED, 1], [RED, 1], [MID, .72], [DIM, .36]]
+const [WRONG, GONE, CAUGHT, FINE] = [0, 1, 2, 3], HOW = [[FULL, 1], [FULL, 1], [DOT, .56], [SPECK, 1]]
 function differ(a, b) { if (typeof a === 'number' && typeof b !== 'number') return [`−${+a.toPrecision(4)}`.replace('−-', '−').replace(/^−(?=\d)/, a < 0 ? '−' : ''), b === '[]' ? 'nothing' : 'a list of numbers']; if (typeof a !== 'number' || typeof b !== 'number') return [String(a), String(b)]; for (let p = 4; p <= 12; p++) { const x = +a.toPrecision(p), y = +b.toPrecision(p); if (x !== y) return [x, y].map(v => { const s = Math.abs(v) >= 1e7 || v && Math.abs(v) < 1e-4 ? v.toExponential(2) : String(v); return s.replace('-', '−') }) } return [String(+a.toPrecision(6)).replace('-', '−'), 'a tiny bit different'] }
 function flip(box, flips) {
   const COLS = 50, ROWS = Math.ceil(Math.max(flips.rrd.rows.length, flips.slab.rows.length) / COLS), all = {}, wipe = {}; let shown = false
@@ -82,26 +82,26 @@ function flip(box, flips) {
   for (const f of $$('figure', box)) {
     const who = f.dataset.who, { rows, said } = flips[who], c = $(':scope > canvas', f), F = new Field(c, COLS, ROWS), color = new Uint8Array(F.n), big = new Float32Array(F.n).fill(1), order = new Float32Array(F.n); let on = -1
     rows.forEach((r, i) => { [color[i], big[i]] = HOW[r[1]]; order[i] = i / rows.length * .9 }); $('.size', f).textContent = `${count(rows.length)} tests`
-    F.to(new Uint8Array(F.n).map((_, i) => i < rows.length ? FAINT : 0), new Float32Array(F.n).fill(.72), 0)
-    F.mark = () => { if (on >= 0) { const x = on % COLS * F.cell, y = (on / COLS | 0) * F.cell, w = F.cell - F.hole; F.ctx.strokeStyle = PAL[PALE]; F.ctx.lineWidth = Math.max(1, F.hole); F.ctx.strokeRect(x - .5, y - .5, w + 1, w + 1) } }
-    wipe[who] = () => { const was = on; on = -1; if (was >= 0) for (const k of [-COLS - 1, -COLS, -COLS + 1, -1, 0, 1, COLS - 1, COLS, COLS + 1]) if (was + k >= 0 && was + k < F.n) F.one(was + k) }
+    F.to(new Uint8Array(F.n).map((_, i) => i < rows.length ? SPECK : 0), new Float32Array(F.n).fill(.72), 0)
+    F.mark = () => { if (on >= 0) { const c = F.cell, b = Math.max(1, Math.round(c / 5)), x = on % COLS * c, y = (on / COLS | 0) * c; F.ctx.fillStyle = INK; F.ctx.fillRect(x - 3 * b, y - 3 * b, c + 6 * b, c + 6 * b); F.ctx.fillStyle = PAPER; F.ctx.fillRect(x - 2 * b, y - 2 * b, c + 4 * b, c + 4 * b); stamp(F.ctx, x, y, c, F.hole, F.now[on], F.size[on]) } }
+    wipe[who] = () => { const was = on; on = -1; if (was >= 0) for (const k of [-1, 0, 1].flatMap(a => [-1, 0, 1].map(b => a * COLS + b))) if (was + k >= 0 && was + k < F.n) F.one(was + k) }
     const pick = i => {
       if (i < 0 || i >= rows.length || !shown) return; for (const w of Object.values(wipe)) w(); on = i; F.mark()
       const [at, kind, s, row, n, a, b] = rows[i], place = `Byte ${count(at)} in the ${who === 'rrd' ? '.rrd' : 'Slab'} file.`, [path, column] = said[s].split(' ')
       if (who === 'slab') return tell(kind === FINE ? 'values intact.' : 'read stopped.', `${place} ${kind === FINE ? 'That byte was unused. The full check still caught the flip.' : 'The checksum didn’t match. You got an error and no numbers.'}`)
-      if (kind === GONE) return tell(b ? [`${a} is now `, el('span', { class: 'torn', style: 'display:inline-block;color:var(--bg)' }, b.replaceAll('\\', '')), '.'] : `${a} is gone.`, `${place} No error.`)
+      if (kind === GONE) return tell(b ? [`${a} is now `, el('span', { class: 'torn' }, b.replaceAll('\\', '')), '.'] : `${a} is gone.`, `${place} No error.`)
       if (kind === CAUGHT) return tell('read stopped.', `${place} The reader gave this error. “${said[s]}”`)
       if (kind === FINE) return tell('no damage to the data.', `${place} Every value matched.`)
       const more = n > 1 ? ` ${count(n)} rows changed.` : ''
       if (/sample/.test(column)) return tell('damaged video, no error.', `${place} Bytes changed in a frame from ${path}.`)
       const [x, y] = differ(a, b); if (/RowId/.test(column)) return tell('a row ID changed.', `${place} ${path}, row ${count(row)}.${more} No error.`)
-      tell([`${x} became `, el('span', { class: 'torn', style: 'display:inline-block;color:var(--bg)' }, y)], `${place} ${/time/.test(column) ? 'Timestamp for ' : ''}${path}, row ${count(row)}.${more} No error.`)
+      tell([`${x} became `, el('span', { class: 'torn' }, y)], `${place} ${/time/.test(column) ? 'Timestamp for ' : ''}${path}, row ${count(row)}.${more} No error.`)
     }
     c.addEventListener('pointerdown', e => pick(F.at(e))); c.style.cursor = 'crosshair'
     c.addEventListener('keydown', e => { const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -COLS, ArrowDown: COLS }[e.key]; if (by) { e.preventDefault(); e.stopPropagation(); pick(Math.max(0, Math.min(rows.length - 1, on + by))) } })
     all[who] = () => F.to(color, big, 2600, order); all[`${who} pick`] = pick
   }
-  dots($('.key', box), [[RED, 1, 'wrong value, no error'], [MID, .72, 'stopped with an error'], [DIM, .36, 'values intact']])
+  dots($('.key', box), [[FULL, 1, 'wrong value, no error'], [DOT, .56, 'stopped with an error'], [SPECK, 1, 'values intact']])
   const n = (who, ...k) => flips[who].rows.filter(r => k.includes(r[1])).length, share = (name, w, c, f) => parts($('.shares', box), name, [['wrong', w], ['caught', c], ['fine', f]], w ? `${Math.round(w / (w + c + f) * 100)}% wrong` : 'none wrong'), M = flips.mcap
   share('.rrd', n('rrd', WRONG, GONE), n('rrd', CAUGHT), n('rrd', FINE)); const m = k => [M[k]['wrong values'] + M[k]['rows missing'], M[k].refused, M[k]['no harm']]
   share('MCAP, front to back', ...m('front to back')); share('MCAP, checks on', ...m('front to back, told to check')); share('Slab', 0, n('slab', CAUGHT), n('slab', FINE))
@@ -118,9 +118,10 @@ function plug(box, data) {
   const all = S.map(s => s[1]), mean = size(all.reduce((a, b) => a + b, 0) / all.length), [least, top] = [Math.min(...all), Math.max(...all)].map(b => (b / 1e6).toFixed(1))
   const draw = k => {
     c.width = W; c.height = H; c.style.width = '100%'; c.style.imageRendering = 'pixelated'; const y = b => Math.round(b / most * (H - 6))
-    for (let i = 0; i < W; i++) { const q = (i / W) * 48, h = y(per('rrd') * q), m = y(per('mcap') * q); for (let j = 0; j < h; j++) { const lit = q <= k, t = BAYER[j & 7][i & 7]; if (j > h - 2 ? true : j === m ? true : t < (lit ? .3 : .07)) { x.fillStyle = PAL[j >= h - 2 ? lit ? INK : DIM : lit ? MID : DIM]; x.fillRect(i, H - 1 - j, 1, 1) } } }
-    S.forEach(([, read], i) => { const l = Math.round((i + 1) / 48 * W) - 4, h = Math.max(1, y(read)); x.fillStyle = PAL[BG]; x.fillRect(l - 1, H - h - 1, 8, h + 1); x.fillStyle = PAL[i + 1 <= k ? RED : DARK]; x.fillRect(l, H - h, 6, h) })
-    const l = Math.round(k / 48 * W); x.fillStyle = PAL[HOT]; for (let j = 0; j < H; j += 4) x.fillRect(l, j, 1, 2)
+    x.fillStyle = PAPER; x.fillRect(0, 0, W, H); x.fillStyle = INK
+    for (let i = 0; i < W; i++) { const q = (i / W) * 48, h = y(per('rrd') * q), m = y(per('mcap') * q), lit = q <= k; for (let j = 0; j < h; j++) if (j >= h - 2 || j === m ? lit || i % 4 < 2 : lit && BAYER[j & 7][i & 7] < .25) x.fillRect(i, H - 1 - j, 1, 1) }
+    S.forEach(([, read], i) => { const l = Math.round((i + 1) / 48 * W) - 4, h = Math.max(2, y(read)); x.fillStyle = PAPER; x.fillRect(l - 1, H - h - 1, 8, h + 1); x.fillStyle = BLUE; x.fillRect(l, H - h, 6, h); if (i + 1 > k) { x.fillStyle = PAPER; x.fillRect(l + 1, H - h + 1, 4, h - 2) } })
+    const l = Math.round(k / 48 * W); x.fillStyle = PAPER; x.fillRect(l - 2, 0, 5, H); x.fillStyle = INK; for (let j = 0; j < H; j += 6) x.fillRect(l, j, 1, 4)
   }
   const go = () => {
     const k = Math.max(1, Math.min(N, +slider.value)), [, read] = S[k - 1], rrd = per('rrd') * k, mcap = per('mcap') * k; draw(k)

@@ -1,10 +1,7 @@
 <div align="center">
 
 <h1>
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="assets/banner.png">
-    <img src="assets/banner.gif" width="960" alt="Slab">
-  </picture>
+  <img src="assets/banner.png" width="598" alt="Slab">
 </h1>
 
 **A recording format for robots.**
@@ -15,8 +12,8 @@ Smaller and faster to read than Rerun's `.rrd`. Written in [Blood](https://blood
 [Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#limits) · [Library](#use-it-as-a-library)
 
 [![bandage](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml/badge.svg)](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml)
-![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
-[![License: MIT](https://img.shields.io/badge/license-MIT-dc1f3a)](LICENSE)
+![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-15171a)
+[![License: MIT](https://img.shields.io/badge/license-MIT-15171a)](LICENSE)
 
 <br>
 

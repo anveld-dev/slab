@@ -3,29 +3,28 @@
 
 /* Wins and losses */
 .grid [role=row] { display: contents } .grid [role=row] > * { min-width: 0 }
-.grid button[aria-selected=true] { outline: 2px solid var(--ink); outline-offset: 1px }
-.grid button { display: grid; align-content: center } .grid .row small { display: block; font-size: 13px; color: var(--mid) }
-.grid .win1 { background: var(--dark); border-color: var(--red) } .grid .same { color: var(--mid) }
-.verdicts i { box-sizing: border-box } .verdicts .win1 { background: var(--dark); border: 2px solid var(--red) } .verdicts .lose { border: 2px solid var(--mid) } .verdicts .same { background: var(--faint) }
+.grid button { display: grid; align-content: center } .grid .row small { display: block; font-size: 13px; color: var(--ink) }
+
+.verdicts i { box-sizing: border-box } .verdicts .win1 { background: var(--ink) } .verdicts .lose { border: 2px solid var(--ink) } .verdicts .same { border: 2px dotted var(--ink) }
 #score .say { min-height: 13em }
 .four { list-style: none; margin: 10px 0 12px; padding: 0; display: grid; grid-template-columns: repeat(4, auto); justify-content: space-between; gap: 8px 24px }
-.four li { display: grid; grid-template-columns: 24px auto; gap: 2px 10px; align-items: center } .four i { width: 24px; height: 14px; image-rendering: pixelated } .say .four span { font-size: 13px } .four strong { grid-column: 2; font: 22px/1.3 var(--print); white-space: nowrap }
+.four li { display: grid; grid-template-columns: 24px auto; gap: 2px 10px; align-items: center } .four i { box-sizing: border-box; border-inline: 2px solid var(--ink); width: 24px; height: 14px; image-rendering: pixelated } .say .four span { font-size: 13px } .four strong { grid-column: 2; font: 22px/1.3 var(--print); white-space: nowrap }
 
 /* Every bar says whose it is */
 #benchmarks .chart { display: flex; flex-direction: column } #benchmarks .chart > div { margin-top: auto }
-#benchmarks .chart .bar { grid-template-columns: 146px 1fr; gap: 10px } #benchmarks .chart .bar .name { display: block; font-size: 13px; line-height: 1.2; white-space: nowrap }
+.chart .bar { grid-template-columns: 146px 1fr; gap: 10px; margin-bottom: 5px } .chart .bar .name { font-size: 13px; line-height: 1.2; white-space: nowrap }
 #bars .charts { margin-top: 14px } #write .charts { margin-top: 0 }
 
-.credits p { max-width: 86ch } .credits b { color: var(--ink); font-weight: 600 }
+.credits p { max-width: 86ch } .credits b { color: var(--paper); font-weight: 600 }
 
 @media (max-width: 1007px) {
   .four { grid-template-columns: 1fr 1fr; gap: 8px 10px } .four li { grid-template-columns: 16px auto; gap: 2px 8px; justify-content: start } .four i { width: 16px } .say .four span { font-size: 12.5px; white-space: nowrap } .four strong { font-size: 16.5px }
-  #benchmarks .chart .bar { grid-template-columns: 136px 1fr; gap: 8px; margin-bottom: 5px } #benchmarks .chart .bar .name { font-size: 12.5px }
+  .chart .bar { grid-template-columns: 136px 1fr; gap: 8px } .chart .bar .name { font-size: 12.5px }
 }
 
 /* The table changes shape by how wide its box is, not the window */
 @container (max-width: 660px) {
-  .grid { grid-template-columns: 88px repeat(7, 76px); overflow-x: auto; margin-right: calc(var(--b) * 2 - var(--px)); padding: 3px 3px 10px 0 } .grid .corner, .grid .row { position: sticky; left: 0; z-index: 1; background: var(--bg); align-self: stretch; display: grid; align-content: center }
+  .grid { scroll-padding-left: 92px; gap: 8px 4px; grid-template-columns: 88px repeat(7, 76px); overflow-x: auto; margin-right: calc(var(--b) * 2 - var(--px)); padding: 3px 3px 10px 0 } .grid .corner, .grid .row { position: sticky; left: 0; z-index: 1; background: var(--paper); align-self: stretch; display: grid; align-content: center }
   #benchmarks .charts { grid-template-columns: 1fr; gap: 26px }
   .four { grid-template-columns: 1fr 1fr; gap: 8px 10px } .four strong { font-size: 16.5px }
 }

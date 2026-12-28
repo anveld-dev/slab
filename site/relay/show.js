@@ -18,7 +18,7 @@ const load = async name => { const r = await fetch(new URL(name, import.meta.url
 
 export async function show(box, { machine = 0, seed = 1e6 + crypto.getRandomValues(new Uint32Array(1))[0] % 1e9, card = true, timed = false, held = false } = {}) {
   const frame = document.createElement('div'), canvas = document.createElement('canvas'), over = document.createElement('div')
-  frame.style.cssText = 'position:relative;width:100%;max-height:100%;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;background:#0b0809'
+  frame.style.cssText = 'position:relative;width:100%;max-height:100%;aspect-ratio:16/9;display:grid;place-items:center;overflow:hidden;background:#e6e9e6'
   canvas.style.cssText = 'grid-area:1/1;display:block;image-rendering:pixelated'
   // Lies on the canvas and is as big, so a dot is as many percent of both.
   over.style.cssText = 'grid-area:1/1;position:relative;height:100%;pointer-events:none'
@@ -110,8 +110,8 @@ export async function show(box, { machine = 0, seed = 1e6 + crypto.getRandomValu
     b.style.cssText = `position:absolute;left:${across(x)};top:max(0px,calc(${down(y)} - max(22px,${down(15)})));width:max(44px,${across(30)});height:max(44px,${down(30)});transform:translateX(-50%);border:0;padding:0;background:none;cursor:pointer;pointer-events:auto;touch-action:manipulation;-webkit-tap-highlight-color:transparent`
     const plate = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), path = document.createElementNS(plate.namespaceURI, 'path')
     plate.setAttribute('viewBox', '0 0 13 13'); plate.setAttribute('shape-rendering', 'crispEdges'); plate.setAttribute('aria-hidden', 'true')
-    plate.style.cssText = `position:absolute;left:${across(x - 13)};top:${down(y - 13)};width:${across(26)};height:${down(26)};background:#dc1f3a;pointer-events:none;visibility:hidden`
-    path.setAttribute('d', rows.map((n, row) => `M${n} ${row + 3}h1v1h-1z`).join('')); path.setAttribute('fill', '#0b0809'); plate.append(path)
+    plate.style.cssText = `position:absolute;left:${across(x - 13)};top:${down(y - 13)};width:${across(26)};height:${down(26)};background:#15171a;pointer-events:none;visibility:hidden`
+    path.setAttribute('d', rows.map((n, row) => `M${n} ${row + 3}h1v1h-1z`).join('')); path.setAttribute('fill', '#e6e9e6'); plate.append(path)
     const why = new Set(), lit = (what, on) => { on ? why.add(what) : why.delete(what); plate.style.visibility = why.size ? 'visible' : 'hidden' }
     b.addEventListener('pointerenter', p => lit('over', p.pointerType !== 'touch')); b.addEventListener('pointerleave', () => { lit('over', false); lit('down', false) })
     b.addEventListener('pointerdown', () => lit('down', true)); for (const end of ['pointerup', 'pointercancel']) b.addEventListener(end, () => lit('down', false))

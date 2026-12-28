@@ -5,22 +5,22 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Slab, a better robotics data format</title>
 <meta name="description" content="See how Slab stores robot data differently from Rerun’s .rrd. Compare Slab, .rrd and MCAP on seven real robot recordings.">
-<meta name="theme-color" content="#0b0809">
+<meta name="theme-color" content="#e6e9e6">
 <link rel="canonical" href="https://anveld-dev.github.io/slab/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Slab">
 <meta property="og:url" content="https://anveld-dev.github.io/slab/">
 <meta property="og:title" content="Slab, a better robotics data format">
 <meta property="og:description" content="An open source recording format for robots. Smaller files than Rerun’s .rrd, faster to read, and it tells you when data is damaged.">
-<meta property="og:image" content="https://anveld-dev.github.io/slab/look/card.png">
+<meta property="og:image" content="https://anveld-dev.github.io/slab/look/card-bit.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Slab, a better robotics data format. A simulated quadcopter flies toward a red gate in a canyon.">
+<meta property="og:image:alt" content="Slab, a better robotics data format. The name in big stone letters, drawn in black and white.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@BitByBen">
 <meta name="twitter:creator" content="@BitByBen">
-<link rel="icon" href="look/icon.png">
+<link rel="icon" href="look/icon-bit.png">
 <link rel="preload" href="fonts/DepartureMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="look/style.css">
 <link rel="stylesheet" href="look/bench.css">
@@ -30,15 +30,16 @@
 <a class="skip" href="#differs">skip to the .rrd comparison</a>
 
 <header class="hero">
-  <canvas class="blood" aria-hidden="true"></canvas>
   <nav class="us" aria-label="Find us">
     <a href="https://github.com/anveld-dev/slab"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.012 8.012 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>GitHub</a>
     <a href="https://x.com/BitByBen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg><span class="unseen">X: </span>@BitByBen</a>
   </nav>
+  <div class="title" aria-hidden="true"><img class="name-art" src="look/name.png" width="299" height="124" alt=""><img class="stack" src="look/stack.png" width="121" height="101" alt=""></div>
   <div class="pitch">
     <h1><span class="unseen">Slab: </span>a better robotics data format</h1>
     <p>Slab records robot data in <strong>smaller files</strong>. It holds everything Rerun’s <code>.rrd</code> does. You can <strong>read one signal on its own</strong>, and damaged data <strong>won’t quietly turn into a wrong number</strong>.</p>
     <p class="ways"><a href="#differs">Slab vs .rrd</a> <a href="#benchmarks">benchmarks</a></p>
+    <div class="quick"><p>read one field, 7 recordings</p><div class="shares"></div></div>
   </div>
   <div class="relay"><img src="look/relay.png" width="480" height="270" alt="A simulated quadcopter flies through a canyon of dots seen by its lidar."></div>
   <p class="under">A small neural network drives this simulation live in your browser. <span class="keys">Switch machines with the arrows next to its name, or the arrow keys.</span><span class="taps">Tap the arrows next to its name to switch machines.</span></p>
@@ -61,7 +62,7 @@
 
   <article id="ask">
     <h3>read one thing</h3>
-    <p>Pick what you want. Red shows what each reader needs to fetch. Both files hold the same recording, with the same number of bytes per dot.</p>
+    <p>Pick what you want. Blue is what each reader needs to fetch. Both files hold the same recording, with the same number of bytes per dot.</p>
     <div class="win">
       <div class="tabs" role="group" aria-label="Choose what to read"></div>
       <p class="about" aria-live="polite"></p>
@@ -118,7 +119,7 @@
       </tbody>
     </table>
     <div class="win">
-      <div class="plot"><canvas role="img"></canvas><p class="up">.rrd and MCAP read it all<br><span>Slab reads the red bars</span></p></div>
+      <div class="plot"><canvas role="img"></canvas><p class="up">.rrd and MCAP read it all<br><span>Slab reads the blue bars</span></p></div>
       <p class="across"><span>recording starts</span><span>378 MB of .rrd</span></p>
       <label class="drag"><span>drag to cut the power</span><input type="range" min="0" max="48" value="40"></label>
       <div class="shares"></div>
@@ -187,7 +188,7 @@
     <p><b>Recordings.</b> Drone, <a href="https://huggingface.co/datasets/nominal-io/px4-ulog-quadrotor">a quadcopter log</a> shared by Nominal (MIT). PX4 log, <a href="https://github.com/PX4/pyulog/tree/main/test">pyulog sample</a> (BSD 3-Clause). Small arm, <a href="https://rerun.com/examples">Rerun examples</a>. Simulated arm, <a href="https://libero-project.github.io/">LIBERO</a> (CC BY 4.0). Car, <a href="https://www.nuscenes.org/">nuScenes</a> by Motional (<a href="https://www.nuscenes.org/terms-of-use">its own terms</a>). Two arms, <a href="https://huggingface.co/datasets/XDOF/ABC-130k">ABC-130k</a> by XDOF (Apache 2.0). Humanoid, <a href="https://huggingface.co/datasets/BitRobot/HIW-500">HIW-500</a> by BitRobot (CC BY 4.0). We converted each recording to the other formats.</p>
     <p><b>Videos.</b> <a href="https://peach.blender.org/about/">Big Buck Bunny</a> and <a href="https://durian.blender.org/sharing/">Sintel</a>, © Blender Foundation, CC BY 3.0.</p>
     <p><b>Other formats.</b> <a href="https://github.com/rerun-io/rerun">Rerun</a> (MIT or Apache 2.0) and <a href="https://github.com/foxglove/mcap">MCAP</a> (MIT). Neither project worked on this page.</p>
-    <p><b>Fonts.</b> <a href="https://departuremono.com">Departure Mono</a>, <a href="https://github.com/IBM/plex">IBM Plex Mono</a> and <a href="https://github.com/googlefonts/AntonFont">Anton</a> use the Open Font License (<a href="fonts/DepartureMono-LICENSE.txt">1</a>, <a href="fonts/IBMPlexMono-LICENSE.txt">2</a>, <a href="fonts/Anton-LICENSE.txt">3</a>).</p>
+    <p><b>Fonts.</b> <a href="https://departuremono.com">Departure Mono</a> and <a href="https://github.com/IBM/plex">IBM Plex Mono</a> use the Open Font License (<a href="fonts/DepartureMono-LICENSE.txt">1</a>, <a href="fonts/IBMPlexMono-LICENSE.txt">2</a>).</p>
     <p><b>relay 5.</b> We built the driver above. One small neural network drives five machines. We wrote the simulation and Slab in <a href="https://blood-lang.org">Blood</a>.</p>
   </div>
 </footer>
