@@ -12,7 +12,7 @@
 Read one sensor without unpacking the rest of the recording.<br>
 Smaller and faster to read than Rerun's `.rrd`. Written in [Blood](https://blood-lang.org).
 
-[Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#not-there-yet) · [Library](#use-it-as-a-library)
+[Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#limits) · [Library](#use-it-as-a-library)
 
 [![bandage](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml/badge.svg)](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml)
 ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
@@ -30,9 +30,6 @@ Smaller and faster to read than Rerun's `.rrd`. Written in [Blood](https://blood
 The 4.1 MB drone log above takes 1.5 MB right after import. Keep just one gyroscope axis
 and it's 131.2 KB. Split the full log in three and join it again, and `slab compare`
 confirms that all 101,164 rows match.
-
-> [!WARNING]
-> Slab is a prototype. The format can still change. Keep the original recording.
 
 ## Quickstart
 
@@ -200,11 +197,12 @@ slab record LOG.bin OUT 60 1 64 100     # live test: seconds, speed, memory in M
 
 </details>
 
-## Not there yet
+## Limits
 
 Slab has no viewer. Export to `.rrd` and open it in Rerun. There's no SQL support,
 and the library is only available in Blood.
 
+- **Format updates.** A new version may need you to import a recording again, so keep the original.
 - **Live recording.** You can't add channels or watch from another process while recording.
   Tables and latest-value queries work only on files.
 - **Cloud storage.** No S3 keys or proxies. An unfinished file needs one request per index part,
