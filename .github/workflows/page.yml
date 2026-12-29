@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   page:
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
     timeout-minutes: 10
     permissions:
       contents: read
