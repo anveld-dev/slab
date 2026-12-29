@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   bandage:
-    runs-on: instabox-small
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       VERSION: 0.2.1
