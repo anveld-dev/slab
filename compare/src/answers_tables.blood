@@ -113,7 +113,7 @@ fn batch(slab: str, native: str, folder: str, asks: Vec<Ask>, parts: Vec<str>, f
         }
     }
     for i in again { if changed_its_mind(native, folder, places[i], files)? { t.changed += 1; bench.say("  RERUN CHANGED ITS ANSWER: ${asks[i].label}, then three times ours") } else { t.bad += 1 } }
-    for p in places { for f in [p.ask, p.ours, p.theirs] { let _ = try std.sys.Fs.remove(f) } }
+    for p in places { let _ = try std.sys.Fs.remove(p.ask); let _ = try std.sys.Fs.remove(p.ours); let _ = try std.sys.Fs.remove(p.theirs) }
 }
 
 /// The microseconds `slab table` says it took, without opening the files.

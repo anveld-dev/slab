@@ -10,11 +10,11 @@ permissions:
 
 jobs:
   bandage:
-    runs-on: ubuntu-24.04
+    runs-on: instabox-small
     timeout-minutes: 5
     env:
-      VERSION: 0.2.0
-      SHA256: 43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d
+      VERSION: 0.2.1
+      SHA256: 92348da06fc14528dc875fb6c1228c603b8c05235d4ddd63274ee32e7fdd3328
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
