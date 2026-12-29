@@ -38,9 +38,7 @@ pub fn gather(l: Vec<Chunk>) -> Map<Which, Map<Place, Rows>> fails { bench.Wrong
         let place: Place = Place { path: c.path.clone(), timed: c.cols.view_of().any({ x => is_clock(x.field) }) }
         let at: u64 = out.ensure(move which, Map.new())
         let all: [Map<Place, Rows>] = out.values_view_mut()
-        let k: u64 = all[at].ensure(move place, Rows { ids: [], early: [], cols: Map.new(), order: [] })
-        let rows: [Rows] = all[at].values_view_mut()
-        rows[k].add(c)?
+        add_to(mut all[at], move place, c)?
     }
     let (before, after): (u64, u64) = (0, 0)
     for c in l { before += c.rows }
@@ -49,6 +47,12 @@ pub fn gather(l: Vec<Chunk>) -> Map<Which, Map<Place, Rows>> fails { bench.Wrong
     if before != after { fail bench.Wrong { why: "$before rows went in, and $after came out" } }
     out.for_each_mut { _, rec => rec.for_each_mut { _, rows => rows.finish() } }
     out
+}
+
+fn add_to(mut all: Map<Place, Rows>, move place: Place, c: Chunk) fails { bench.Wrong } {
+    let k: u64 = all.ensure(move place, Rows { ids: [], early: [], cols: Map.new(), order: [] })
+    let rows: [Rows] = all.values_view_mut()
+    rows[k].add(c)?
 }
 
 fn kind_of(f: Field) -> str { note(f.notes, "rerun:kind") ?? "" }
