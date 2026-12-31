@@ -3,6 +3,8 @@ Package {
     name: "slab"
     version: "0.0.1"
     src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Process]
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
     ffi: .Some { value: Ffi { symbols: ["madvise", "memset", "posix_fadvise", "mallopt", "dup2", "isatty", "signal", "fcntl", "renameat2"] } }
 }

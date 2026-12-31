@@ -57,7 +57,7 @@ fn load(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } 
 fn table(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
     let m: slab.Memory = slab.Memory.load(files(a, 3)?)?
     defer slab.bench.held.shut(move m)
-    let q: slab.Ask = slab.bench.question(std.sys.Fs.read_text(a[1])?)?
+    let q: slab.Ask = slab.question(std.sys.Fs.read_text(a[1])?)?
     let (laying, both) = (std.Vec.new<u64>(), std.Vec.new<u64>())
     let spent: u64 = 0
     while laying.len() < 9 && (laying.len() < 1 || spent < 1_000_000_000) {
@@ -93,10 +93,10 @@ fn ask(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } f
     for line in std.sys.Fs.read_text(a[1])?.split("\n") {
         let q: Vec<str> = line.split("\t")
         if q.len() < 6 { continue }
-        let .Some(at) = slab.bench.whole(q[5]) else { continue }
+        let .Some(at) = slab.whole(q[5]) else { continue }
         names.push(slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: q[3].clone(), is_layout: false })
         clocks.push(q[4].clone())
-        when.push((at, if q.len() > 6 { slab.bench.whole(q[6]) } else { .None }))
+        when.push((at, if q.len() > 6 { slab.whole(q[6]) } else { .None }))
     }
     let above: bool = a[0] == "heldabove"
     let ids: Vec<u64> = Vec.filled(names.len(), 0u64)
@@ -120,7 +120,7 @@ fn ask(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem } f
         let one: Vec<u8> = []
         let head: (bool, bool, i64) = (false, false, 0)
         if when[i].1 is .Some(to) { head = slab.bench.plain_rows(m.between(names[i], clocks[i], when[i].0, to)?, mut one) }
-        else if m.at(ids[i], when[i].0) is .Some(s) { head = (true, s.still, s.time); slab.bench.plain(m.value(s), mut one) }
+        else if m.at(ids[i], when[i].0) is .Some(s) { head = (true, s.still, s.time); slab.plain_column(m.value(s), mut one) }
         out.push(if head.0 { 1 } else { 0 })
         out.push(if head.1 { 1 } else { 0 })
         out.push_u64_le(head.2.to_u64())
@@ -139,7 +139,7 @@ fn shots(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem }
     for line in std.sys.Fs.read_text(a[1])?.split("\n") {
         let q: Vec<str> = line.split("\t")
         if q.len() != 5 { continue }
-        let .Some(at) = slab.bench.whole(q[4]) else { continue }
+        let .Some(at) = slab.whole(q[4]) else { continue }
         asked.push((slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: slab.FRAME.clone(), is_layout: false }, q[3].clone(), at))
     }
     let (sum, careful) = (0u64, 0u64)
@@ -160,7 +160,7 @@ fn shots(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem }
         let one: Vec<u8> = []
         let v: u64 = m.find(q.0, q.1, false)?
         let c: Option<slab.Clip> = if m.shot(v, q.2)? is .Some(s) { .Some(m.copied(s)) } else { m.clip(v, q.2)? }
-        if c is .Some(c) { one.push_u64_le(c.codec); frames += c.rows.n; for x in c.rows.cols { slab.bench.plain(x, mut one) } }
+        if c is .Some(c) { one.push_u64_le(c.codec); frames += c.rows.n; for x in c.rows.cols { slab.plain_column(x, mut one) } }
         out.push_u64_le(one.len())
         out.push_bytes(one)
     }

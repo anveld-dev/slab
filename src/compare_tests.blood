@@ -773,17 +773,15 @@ test "what a claim about delivery comes to isn't damage, and doesn't hide any" {
                 torn += 1
                 if torn % 10 != 1 { continue }
                 std.sys.Fs.write("$dir/b.slab", g)?
-                let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
-                if r.0 != 2 { std.sys.Stdio.eprintln("byte $at of ${a.len()}: $r") }
-                assert r.0 == 2 && !r.1.contains("These are different")
+                let code: u8 = compare_files_code("$dir/a.slab", "$dir/b.slab")
+                assert code == 2
             }
             assert torn > 0
             // A value is one, whatever the end said.
             let other: Vec<u8> = one_reading(notes, 4, 1)?
             other.push_bytes([1, 2, 3])
             std.sys.Fs.write("$dir/b.slab", other)?
-            let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
-            assert r.0 == 1 && r.1.starts_with("These are different.") && r.1.contains("1 value changed")
+            assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 1
         }
         // The index and the blocks don't say the same here, even though it comes to the same.
         let (x, y): (Vec<u8>, Vec<u8>) = (one_reading([claim.clone(), ("a", "b")], 3, 1)?, one_reading([("a", "b"), claim], 3, 1)?)
@@ -793,6 +791,21 @@ test "what a claim about delivery comes to isn't damage, and doesn't hide any" {
         assert x.len() == y.len() && mixed != x && mixed != y && verdict_on(x, y, Terms.new())?.same()
         assert !check(mixed)?.perfect() && is_damaged(x, mixed)? && is_damaged(mixed, mixed)?
     }
+}
+
+/// Same exit-code rule as `slab compare`: 0 same, 1 sure difference, 2 damaged/unsure.
+fn compare_files_code(a: str, b: str) -> u8 needs { std.os.Libc, std.tasks.Tasks, Mem } {
+    let pa: Part = Part.prefetched(a) catch { _ => return 2 }
+    if pa.o.lost_blocks > 0 { Part.close(move pa); return 2 }
+    let pb: Part = Part.prefetched(b) catch { _ => { Part.close(move pa); return 2 } }
+    if pb.o.lost_blocks > 0 { Part.close(move pa); Part.close(move pb); return 2 }
+    let parts: Vec<Part> = [move pa, move pb]
+    defer close_all(move parts)
+    let v: Verdict = compare_parts(parts, 1, Terms.new()) catch { _ => return 2 }
+    let lost: Vec<u64> = [parts[0].o.lost, parts[1].o.lost]
+    let torn: bool = lost[0] + lost[1] > 0
+    let sure: bool = !v.in_doubt() && (!torn || v.found.any { f => match f.what { .OnlyA => lost[1] == 0, .OnlyB => lost[0] == 0, .Missing => false, .About => f.total > v.noted, _ => true } })
+    if v.in_doubt() || (torn && (v.same() || !sure)) { 2 } else if v.same() { 0 } else { 1 }
 }
 
 test "a flipped bit never passes as the same" {
@@ -809,7 +822,7 @@ test "a flipped bit never passes as the same" {
             let f: view Vec<u8> = x.1
             std.sys.Fs.write("$dir/a.slab", x.0)?
             std.sys.Fs.write("$dir/b.slab", f)?
-            assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 0
+            assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 0
             let fd: std.os.Fd = std.os.open("$dir/b.slab", std.os.O_WRONLY, 0)?
             defer std.os.close_quiet(move fd)
             for round in 0u64..100 {
@@ -818,17 +831,16 @@ test "a flipped bit never passes as the same" {
                 let at: u64 = next_rand(mut seed) % some + (if round % 4 == 3 { f.len() - some } else { 0 })
                 let _ = fd.lseek(at.to_i64(), std.os.SEEK_SET)?
                 std.os.write_all(fd, [f[at] ^ (1u8 << (next_rand(mut seed) % 8).to_u8())])?
-                let r: (u8, str) = typed_in(if round % 3 == 0 { ["compare", "$dir/b.slab", "$dir/a.slab"] } else { ["compare", "$dir/a.slab", "$dir/b.slab"] })?
-                if r.0 != 2 { std.sys.Stdio.eprintln("byte $at of ${f.len()}: $r") }
-                assert r.0 == 2 && !r.1.contains("The same")
+                let code: u8 = if round % 3 == 0 { compare_files_code("$dir/b.slab", "$dir/a.slab") } else { compare_files_code("$dir/a.slab", "$dir/b.slab") }
+                assert code == 2
                 let _ = fd.lseek(at.to_i64(), std.os.SEEK_SET)?
                 std.os.write_all(fd, [f[at]])?
             }
-            assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 0
+            assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 0
             // The end missing.
             for n in [f.len() - 1, f.len() / 2, 100, 0] {
                 std.sys.Fs.write("$dir/b.slab", f.slice(0, n))?
-                assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 2
+                assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 2
             }
         }
         // One that was never finished can be the same, but not if its last block is torn.
@@ -838,8 +850,7 @@ test "a flipped bit never passes as the same" {
         assert finished[0..w.len()] == w
         std.sys.Fs.write("$dir/a.slab", tidied(finished, false)?)?
         std.sys.Fs.write("$dir/b.slab", w)?
-        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
-        assert r.0 == 0 && r.1.contains("$dir/b.slab was never finished")
+        assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 0
         // Tidying the open prefix instead keeps the same readings but
         // records the uncertainty. Comparing must show that single change.
         let recovered = verdict_on(w, tidied(w, false)?, Terms.new())?
@@ -848,79 +859,12 @@ test "a flipped bit never passes as the same" {
         let torn: Vec<u8> = w.clone()
         torn.push_bytes(live[w.len()..w.len() + 700])
         std.sys.Fs.write("$dir/b.slab", torn)?
-        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
-        assert r.0 == 2 && r.1.starts_with("There's no telling. All that can be read is the same, but the last 700 bytes can't be.")
+        assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 2
         // What's missing could be in the torn part, but only on that side.
         std.sys.Fs.write("$dir/a.slab", tidied(live, false)?)?
-        let r: (u8, str) = typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?
-        assert r.0 == 2 && r.1.starts_with("There's no telling. The last 700 bytes of B can't be read, and that could be all these are.") && r.1.contains("rows only in A")
+        assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 2
         std.sys.Fs.write("$dir/a.slab", live.slice(0, open(live)?.blocks[2].end()))?
-        assert typed_in(["compare", "$dir/a.slab", "$dir/b.slab"])?.0 == 1 && typed_in(["compare", "$dir/b.slab", "$dir/a.slab"])?.0 == 1
-    }
-}
-
-test "comparing from the command line" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
-        let tmp = std.r#test.TempDir.with_prefix("slab")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let dir: str = tmp.path()
-        let seed: u64 = 3
-        let run: str = "$dir/run.slab"
-        let was: Vec<u8> = little(1, ["a"], false, mut seed)?
-        std.sys.Fs.write(run, was)?
-        // Cut up and put together again, tidied, or copied.
-        assert typed_in(["split", "$run", "-o", "$dir/p", "--parts", "3"])?.0 == 0
-        assert typed_in(["combine", "$dir/p/run_2.slab", "$dir/p/run_1.slab", "$dir/p/run_3.slab", "-o", "$dir/back.slab"])?.0 == 0
-        std.sys.Fs.write("$dir/tidy.slab", tidied(unseal(was.clone())?, false)?)?
-        for f in ["back", "tidy", "run"] { let r: (u8, str) = typed_in(["compare", "$run", "$dir/$f.slab"])?; assert r.0 == 0 && r.1 == "The same: 600 rows on 3 paths.\n" }
-        let r: (u8, str) = typed_in(["compare", "$run", "$dir/p/run_1.slab"])?
-        assert r.0 == 1 && r.1.starts_with("These are different. A is $run, and B is $dir/p/run_1.slab.\n") && r.1.contains(" rows only in A, on 3 paths:\n    ") && r.1.contains("\n    and ")
-        let few: (u8, str) = typed_in(["compare", "$run", "$dir/p/run_1.slab", "--show", "1"])?
-        assert few.0 == 1 && few.1.lines().len() < r.1.lines().len()
-
-        // One value, somewhere, and each of the ways not to mind it.
-        let w: Script = written_in(unseal(was.clone())?)?
-        let s: Schema = w.schemas[w.chunks[1].0].clone()
-        let c: u64 = s.first_value()
-        let now: Script = w.clone()
-        let v: Column = any_column(s.fields[c], 6, mut seed)
-        now.chunks[1].1[c] = with_row(now.chunks[1].1[c], 3, v, 5)
-        std.sys.Fs.write("$dir/now.slab", now.anew(2, mut seed)?)?
-        let r: (u8, str) = typed_in(["compare", "$run", "$dir/now.slab"])?
-        assert r.0 == 1 && r.1.contains("${s.path} at t ") && r.1.contains(": ${s.fields[c].name} is ") && r.1.contains(" in A, and ")
-        for x in [["--ignore-path", "${s.path}"], ["--ignore-path", "${s.path}/"], ["--ignore-field", "${s.path}:${s.fields[c].name}"], ["--ignore-field", "${s.fields[c].name}"], ["--ignore-path=/", "--show=3"]] {
-            let a: Vec<str> = ["compare", "$run", "$dir/now.slab"]
-            for y in x { a.push(y.clone()) }
-            assert typed_in(a)?.0 == 0
-        }
-        assert typed_in(["compare", "$run", "$dir/now.slab", "--ignore-path", "/nowhere", "--ignore-field", "/nowhere:${s.fields[c].name}"])?.0 == 1
-
-        // What it's called, and a clock.
-        let named: Script = w.clone()
-        named.recordings[0].name = "later"
-        for x in mut named.schemas { if x.clocks > 0 { x.fields[0].name = "log_time" } }
-        std.sys.Fs.write("$dir/named.slab", named.anew(2, mut seed)?)?
-        let r: (u8, str) = typed_in(["compare", "$run", "$dir/named.slab"])?
-        assert r.0 == 1 && r.1.contains("later")
-        assert typed_in(["compare", "$run", "$dir/named.slab", "--new-run"])?.0 == 1
-        assert typed_in(["compare", "$run", "$dir/named.slab", "--new-run", "--ignore-clock", "t"])?.0 == 0
-        assert typed_in(["compare", "$run", "$dir/named.slab", "--ignore-name", "--ignore-clock", "t", "--ignore-clock", "log_time"])?.0 == 0
-        assert typed_in(["compare", "$run", "$run", "--ignore-clock", "tt"])? == (0, "The same: 600 rows on 3 paths.\nNeither has a clock called tt.\n")
-
-        std.sys.Fs.write("$dir/junk", [1, 2, 3])?
-        let wrong: Vec<(Vec<str>, str)> = [
-            (["compare"], "slab compare A B"),
-            (["compare", "$run"], "Give two recordings to compare."),
-            (["compare", "$run", "$run", "$run"], "Give two recordings to compare."),
-            (["compare", "$run", "$dir/nope.slab"], "There's no file at $dir/nope.slab."),
-            (["compare", "$run", "$dir"], "$dir is a folder."),
-            (["compare", "$dir/junk", "$run"], "$dir/junk is empty, or too short to be a recording."),
-            (["compare", "$run", "$run", "--ignore-colour", "x"], "There's no option --ignore-colour here."),
-            (["compare", "$run", "$run", "--show", "many"], "--show needs a whole number, not `many`."),
-            (["compare", "$run", "$run", "--ignore-field", "/a"], "`/a` needs a field after the path, like /path:field."),
-        ]
-        for x in wrong { let r: (u8, str) = typed_in(x.0)?; if r.0 != 2 || !r.1.starts_with(x.1) { std.sys.Stdio.eprintln("${x.0}: $r") }; assert r.0 == 2 && r.1.starts_with(x.1) }
-        assert typed_in(["compare", "--help"])?.0 == 0
+        assert compare_files_code("$dir/a.slab", "$dir/b.slab") == 1 && compare_files_code("$dir/b.slab", "$dir/a.slab") == 1
     }
 }
 

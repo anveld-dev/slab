@@ -771,3 +771,31 @@ fn little(id: u64, names: Vec<str>, extra: bool, mut seed: u64) -> Vec<u8> needs
     w.close()?
     seal_front(w.take())?
 }
+
+fn moment_or(text: str, unit: str, first: i64) -> i64 { slab.read_time(text, unit, first) catch { _ => -77 } }
+
+test "times as people write them" {
+    let good: Vec<(str, i64)> = [("12.5s", 12_500_000_000i64), ("250ms", 250_000_000), ("1m30s", 90_000_000_000), ("2h", 7_200_000_000_000), ("1h1m1.5s", 3_661_500_000_000), ("3us", 3000), ("3µs", 3000), ("7ns", 7), ("-2s", -2_000_000_000), ("+2s", 2_000_000_000), (".5s", 500_000_000), ("5.s", 5_000_000_000), ("0s", 0), ("1.0000000019s", 1_000_000_001), ("4611686018s", 4_611_686_018_000_000_000)]
+    for g in good { assert length_of(g.0) == .Some(g.1) }
+    for b in ["", "s", "-", "+", "1", "1.2.3s", "30s1m", "1s2s", "1x", "1 s", ".s", "1e3s", "99999999999s", "9999999999999999999999h", "1s-2ms", "--1s"] { assert length_of(b).is_none() }
+
+    // A clock that only counts.
+    assert moment_or("12", COUNT, 5) == 12 && moment_or("-3", COUNT, 5) == -3 && moment_or("+3", COUNT, 5) == 8 && moment_or("12s", COUNT, 5) == -77 && moment_or("2020-01-01", COUNT, 5) == -77
+    // One that starts from something of its own.
+    assert moment_or("12", ELAPSED, 5) == 12 && moment_or("2s", ELAPSED, 5) == 2_000_000_000 && moment_or("+2s", ELAPSED, 5) == 2_000_000_005 && moment_or("-1s", ELAPSED, 5) == -1_000_000_000
+    assert moment_or("1.5", ELAPSED, 5) == -77 && moment_or("2020-01-01", ELAPSED, 5) == -77 && moment_or("soon", ELAPSED, 5) == -77 && moment_or("", ELAPSED, 5) == -77
+    // One that knows what day it is. This is 2025-09-02 20:27:14.5 in UTC.
+    let at: i64 = 1_756_844_834_500_000_000
+    for x in ["2025-09-02 20:27:14.5", "2025-09-02T20:27:14.5Z", "2025-09-02 22:27:14.5+02:00", "20:27:14.5", "1756844834500000000", "+0s", "0s", " 0s "] { assert moment_or(x, UNIX, at) == at }
+    assert moment_or("2s", UNIX, at) == at + 2_000_000_000 && moment_or("20:28", UNIX, at) == at + 45_500_000_000
+    assert moment_or("2025-09-03", UNIX, at) == 1_756_857_600_000_000_000 && moment_or("2025-09-03 00:00", UNIX, at) == 1_756_857_600_000_000_000
+    // Earlier in the day than the start means the day after.
+    assert moment_or("00:00:01", UNIX, at) == 1_756_857_601_000_000_000
+    for x in ["2025-13-01", "2025-09-02 25:00", "25:00", "2025-09", "20:27:14 pm", "9223372036854775807ns1"] { assert moment_or(x, UNIX, at) == -77 }
+    assert moment_or("+9s", ELAPSED, std.i64.MAX - 5) == -77 && moment_or("-9s", UNIX, std.i64.MIN + 5) == -77
+
+    // What's shown can be typed.
+    for t in [0i64, 1, -1, 999_999_999, 1_000_000_000, -1_500_000_000, 86_400_000_000_123] { assert moment_or(show_time(t, ELAPSED), ELAPSED, 0) == t && moment_or(show_time(t, COUNT), COUNT, 0) == t }
+    for t in [at, at + 1, 0, -1] { assert moment_or(show_time(t, UNIX), UNIX, at) == t }
+    assert show_length(-1_500_000_000) == "-1.5s" && show_length(1) == "0.000000001s" && show_length(std.i64.MIN) == "-9223372036.854775808s"
+}

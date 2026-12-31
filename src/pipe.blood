@@ -137,7 +137,7 @@ pub fn out_by(dir: str) -> str needs { Mem } fails { Refused } {
 
 /// Standard output, to be written from front to back and closed. That can be done once, and then whoever reads it
 /// knows that was all.
-fn open_out() -> std.os.Fd { std.os.from_raw(1) }
+fn open_out() -> std.os.Fd needs { std.os.Libc } { std.os.from_raw(1) }
 
 /// A file with only the front and the end of what `s` will be, to see whether those are right. It's next to `path`.
 fn Sealed.with_hole(s: Sealed, path: str, size: u64) -> Part needs { std.os.Libc, std.sys.Random, Mem } fails { std.os.Errno, Damaged, Unsupported } {
