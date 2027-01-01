@@ -12,7 +12,7 @@ Smaller and faster to read than Rerun's `.rrd`.
 [Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#limits) · [Library](#use-it-as-a-library)
 
 [![bandage](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml/badge.svg)](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml)
-![Blood 0.0.26](https://img.shields.io/badge/Blood-0.0.26-15171a)
+![Blood 0.0.29](https://img.shields.io/badge/Blood-0.0.29-15171a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15171a)](LICENSE)
 
 <br>
@@ -30,7 +30,7 @@ confirms that all 101,164 rows match.
 
 ## Quickstart
 
-Build from source on Linux. You need [Blood](https://blood-lang.org) 0.0.26, Clang 16+ and lld
+Build from source on Linux. You need [Blood](https://blood-lang.org) 0.0.29, Clang 16+ and lld
 (`sudo apt install clang lld` on Ubuntu).
 
 ```sh
@@ -189,7 +189,7 @@ slab record LOG.bin OUT 60 1 64 100     # live test: seconds, speed, memory in M
 ```
 
 `ask`, `table` and `clips` are made for scripts. Their formats are described in
-[bench.blood](src/bench.blood), [answers_tables.blood](compare/src/answers_tables.blood) and
+[bench.blood](tool/bench.blood), [answers_tables.blood](compare/src/answers_tables.blood) and
 [answers_clips.blood](compare/src/answers_clips.blood).
 
 </details>
@@ -231,7 +231,7 @@ deps: [Dep {
     allow_ffi: true
 }]
 ffi: .Some { value: Ffi {} }
-grants: [Grant { via: ["slab", "tls"], caps: [.Fs] }]
+grants: [Grant { via: ["slab", "tls"], source: .Blood, caps: [.Fs] }]
 ```
 
 <details>

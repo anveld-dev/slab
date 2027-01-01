@@ -1,5 +1,4 @@
-/// The `slab` program. What it does is in `src/bench*.blood`, since a package that others fetch can't have programs of
-/// its own that use every processor.
+/// The `slab` program. What it does is in `tool/bench*.blood`, kept separate from the `slab` library.
 namespace slab.tool
 
 pub fn main() -> u8 {

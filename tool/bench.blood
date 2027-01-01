@@ -145,37 +145,6 @@ pub fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoEr
 fn put_text(mut out: Vec<u8>, s: str) { out.push_u32_le(s.len().to_u32()); out.push_str(s) }
 
 /// A column's values and nulls in the plainest form there is, for comparing with other readers.
-@overflow(wrap)
-fn plain(c: slab.Column, mut out: Vec<u8>) {
-    let n: u64 = c.len()
-    out.push_u64_le(n)
-    if c.valid.len() > 0 { out.push_bytes(c.valid) } else { out.resize_u8(out.len() + n, 1) }
-    if c.kind is .Text | .Bytes | .List {
-        if c.repr == slab.REPR_UNIFORM {
-            let step: u32 = c.repr_a.to_u32()
-            for _ in 0..n { out.push_u32_le(step) }
-        } else {
-            let last: u32 = 0
-            for i in 0..n { let e: u32 = std.bytes.load_u32_le(c.ends, i * 4); out.push_u32_le(e - last); last = e }
-        }
-    }
-    if c.repr == slab.REPR_CONST {
-        let w: u64 = c.kind.width()
-        for _ in 0..n {
-            if w == 8 { out.push_u64_le(c.repr_a) } else if w == 4 { out.push_u32_le((c.repr_a & 0xFFFF_FFFF).to_u32()) } else if w == 2 { out.push_u16_le((c.repr_a & 0xFFFF).to_u16()) } else { out.push((c.repr_a & 255).to_u8()) }
-        }
-    } else if c.repr == slab.REPR_LINEAR {
-        let w: u64 = c.kind.width()
-        for i in 0..n {
-            let v: u64 = c.repr_a + c.repr_b * i
-            if w == 8 { out.push_u64_le(v) } else if w == 4 { out.push_u32_le((v & 0xFFFF_FFFF).to_u32()) } else if w == 2 { out.push_u16_le((v & 0xFFFF).to_u16()) } else { out.push((v & 255).to_u8()) }
-        }
-    } else {
-        out.push_bytes(c.data)
-    }
-    for k in c.kids { plain(k, mut out) }
-}
-
 fn dump(f: [u8], o: slab.Opened) -> Vec<u8> fails { slab.Damaged } {
     let out: Vec<u8> = []
     for b in o.blocks {
@@ -194,7 +163,7 @@ fn dump(f: [u8], o: slab.Opened) -> Vec<u8> fails { slab.Damaged } {
             put_text(mut out, s.fields[i].note("rerun:archetype") ?? "")
             put_text(mut out, s.fields[i].note("rerun:component_type") ?? "")
             let one: Vec<u8> = []
-            plain(slab.read_column(f, cols[i])?, mut one)
+            slab.plain_column(slab.read_column(f, cols[i])?, mut one)
             out.push_u64_le(one.len())
             out.push_bytes(one)
         }
@@ -204,11 +173,9 @@ fn dump(f: [u8], o: slab.Opened) -> Vec<u8> fails { slab.Damaged } {
 
 fn plain_rows(move got: Option<slab.Rows>, mut out: Vec<u8>) -> (bool, bool, i64) {
     let .Some(r) = got else { return (false, false, 0) }
-    for c in r.cols { plain(c, mut out) }
+    for c in r.cols { slab.plain_column(c, mut out) }
     (true, r.still, 0)
 }
-
-fn whole(s: str) -> Option<i64> { let x: Option<i64> = try std.num.parse_i64(s); x }
 
 /// The paths that a list of questions is about, with an app, a recording and a path at the start of each line.
 fn paths_in(text: str) -> Vec<str> {
@@ -235,7 +202,7 @@ fn ask(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
         let q: Vec<str> = line.split("\t")
         if q.len() < 6 { continue }
         let n: slab.Name = slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: q[3].clone(), is_layout: false }
-        let .Some(at) = whole(q[5]) else { continue }
+        let .Some(at) = slab.whole(q[5]) else { continue }
         t = std.perf.now_ns()
         let one: Vec<u8> = []
         let head: (bool, bool, i64) = (false, false, 0)
@@ -243,9 +210,9 @@ fn ask(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
             let r: Option<slab.Found> = slab.latest_in(parts, mut kit, n, q[4], at, false)?
             kit.shut()
             spent.push(std.perf.now_ns() - t)
-            if r is .Some(f) { head = (true, f.still, f.time); plain(f.value, mut one) }
+            if r is .Some(f) { head = (true, f.still, f.time); slab.plain_column(f.value, mut one) }
         } else {
-            let .Some(to) = whole(q[6]) else { continue }
+            let .Some(to) = slab.whole(q[6]) else { continue }
             let r: Option<slab.Rows> = slab.between_in(parts, mut kit, n, q[4], at, to)?
             kit.shut()
             spent.push(std.perf.now_ns() - t)
@@ -270,7 +237,7 @@ fn ask(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs,
 /// `gaps`, and `all`, `given N` or `shown N`. The second is a range, `FROM TO`, or `at` and the
 /// moments. The third lists other clocks. Every line after that is a path and a field.
 fn table(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
-    let ask: slab.Ask = question(std.sys.Fs.read_text(a[1])?)?
+    let ask: slab.Ask = slab.question(std.sys.Fs.read_text(a[1])?)?
     let t: u64 = std.perf.now_ns()
     let parts: Vec<slab.Part> = []
     defer slab.close_all(move parts)
@@ -311,12 +278,12 @@ pub fn write_table(path: str, ask: slab.Ask, laid: slab.Laid, took: u64, opening
     let out: Vec<u8> = []
     out.push_u64_le(got.times.len())
     for x in got.times { out.push_u64_le(x.to_u64()) }
-    for c in got.others { plain(c, mut out) }
+    for c in got.others { slab.plain_column(c, mut out) }
     // Which value each row shows, then the values.
     for f in got.fields {
         for r in f.rows { out.push_u32_le(r) }
         let one: Vec<u8> = []
-        plain(f.values, mut one)
+        slab.plain_column(f.values, mut one)
         out.push_u64_le(one.len())
         out.push_bytes(one)
     }
@@ -342,7 +309,7 @@ fn clips(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.F
         let q: Vec<str> = line.split("\t")
         if q.len() != 5 { continue }
         let n: slab.Name = slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: "", is_layout: false }
-        let .Some(at) = whole(q[4]) else { continue }
+        let .Some(at) = slab.whole(q[4]) else { continue }
         let t: u64 = std.perf.now_ns()
         let one: Vec<u8> = []
         match slab.video_at(parts, n, q[3], at, false, mut kit)? {
@@ -352,7 +319,7 @@ fn clips(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.F
                 one.push_u64_le(r.codec)
                 let rows: slab.Rows = r.frames.rows(kit)
                 frames += rows.n
-                for x in rows.cols { plain(x, mut one) }
+                for x in rows.cols { slab.plain_column(x, mut one) }
                 let slab.Film { frames: s, .. } = move r
                 slab.Series.done(move s, mut kit)
             },
@@ -362,7 +329,7 @@ fn clips(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.F
                 slow += 1
                 one.push_u64_le(c.codec)
                 frames += c.rows.n
-                for x in c.rows.cols { plain(x, mut one) }
+                for x in c.rows.cols { slab.plain_column(x, mut one) }
             },
             .Empty => {
                 kit.shut()
@@ -605,7 +572,7 @@ fn threads(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.task
     alls.sort(); keeps.sort()
     std.sys.Stdio.write_out("everything\t${alls[2]}\tfirst\t$first_all\t$bytes\nkept\t${keeps[2]}\tfirst\t$first_kept\t$bytes\n")?
     for qi in q_from..a.len() {
-        let ask: slab.Ask = question(std.sys.Fs.read_text(a[qi])?)?
+        let ask: slab.Ask = slab.question(std.sys.Fs.read_text(a[qi])?)?
         let times_us: Vec<u64> = []
         let rows: u64 = 0
         let wrong: u64 = 0
@@ -637,7 +604,7 @@ fn threads(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.task
 /// `tables FILE QUESTIONS...`: opening the file and building each table, over and over in one program, and the middle time.
 fn tables(a: Vec<str>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, slab.Mem } fails { std.os.Errno, std.sys.IoError, std.Malformed, slab.Damaged, slab.Unsupported } {
     for i in 2..a.len() {
-        let ask: slab.Ask = question(std.sys.Fs.read_text(a[i])?)?
+        let ask: slab.Ask = slab.question(std.sys.Fs.read_text(a[i])?)?
         let (spent, rows) = (std.Vec.new<u64>(), 0u64)
         let kit: slab.Kit = slab.Kit.new()
         for _ in 0..7 {
@@ -705,19 +672,4 @@ pub fn start() -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs
         std.os.Errno { code } => { std.sys.Stdio.eprintln(slab.bench.pipes.what_failed(a, code) ?? slab.bench.tools.absent(a, code) ?? "That didn't work: ${std.os.Errno { code }.message()}."); 1 },
         std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("bad number"); 2 },
     }
-}
-
-fn question(text: str) -> slab.Ask fails { slab.Damaged } {
-    let lines: Vec<str> = text.split("\n")
-    if lines.len() < 4 { fail slab.Damaged { at: 0 } }
-    let q: Vec<str> = lines[0].split("\t")
-    let when: Vec<str> = lines[1].split("\t")
-    if q.len() < 5 || when.len() < 1 { fail slab.Damaged { at: 0 } }
-    let k: Vec<str> = q[4].split(" ")
-    let nth: u64 = if k.len() > 1 { (whole(k[1]) ?? 0).to_u64() } else { 0 }
-    let ask: slab.Ask = slab.Ask { app: q[0].clone(), recording: q[1].clone(), is_layout: false, clock: q[2].clone(), fields: [], others: [], from: 0, to: 0, at: .None, fill: q[3] == "fill", keep: if k[0] == "given" { .Given(nth) } else if k[0] == "shown" { .Shown(nth) } else { .All }, from_above: false }
-    if when[0] == "at" { let v: Vec<i64> = []; for x in 1..when.len() { if whole(when[x]) is .Some(y) { v.push(y) } }; ask.at = .Some(v) } else if when.len() > 1 { ask.from = whole(when[0]) ?? 0; ask.to = whole(when[1]) ?? 0 }
-    for c in lines[2].split("\t") { if c != "" { ask.others.push(c.clone()) } }
-    for i in 3..lines.len() { let f: Vec<str> = lines[i].split("\t"); if f.len() == 2 { ask.fields.push((f[0].clone(), f[1].clone())) } }
-    ask
 }

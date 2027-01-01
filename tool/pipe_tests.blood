@@ -1,0 +1,82 @@
+/// `-` as standard input and output. What comes in is given as the rest of a file somebody already read a bit of,
+/// which can't be used as it is either, just like a pipe. The real thing is tried by `bench check pipes`.
+namespace slab.tool
+
+/// Runs a command with `given` coming in, if there's anything, and gives back its exit code, all it said, and
+/// what it wrote to standard output itself.
+fn piped(dir: str, a: Vec<str>, given: Option<Vec<u8>>) -> (u8, str, Vec<u8>) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, slab.Mem } fails { std.Malformed, std.sys.IoError, std.os.Errno } {
+    // The test itself needs its own back after.
+    let (was_in, was_out): (i32, i32) = (slab.Mem.control(0, 0, 100), slab.Mem.control(1, 0, 100))
+    let b: Vec<u8> = [1, 2, 3, 4, 5]
+    if given is .Some(g) { b.push_bytes(g) }
+    std.sys.Fs.write("$dir/in", b)?
+    let from: std.os.Fd = std.os.open("$dir/in", std.os.O_RDONLY, 0)?
+    defer std.os.close_quiet(move from)
+    let _ = from.lseek(5, std.os.SEEK_SET)?
+    std.sys.Fs.write("$dir/out", [])?
+    let to: std.os.Fd = std.os.open("$dir/out", std.os.O_WRONLY, 0)?
+    defer std.os.close_quiet(move to)
+    let _ = slab.Mem.stand_in(from.borrow().raw_fd(), 0)
+    let _ = slab.Mem.stand_in(to.borrow().raw_fd(), 1)
+    let r: std.Result<(u8, str), std.Malformed> = try typed_in(a)
+    let _ = slab.Mem.stand_in(was_in, 0)
+    let _ = slab.Mem.stand_in(was_out, 1)
+    std.os.close_quiet(std.os.from_raw(was_in))
+    std.os.close_quiet(std.os.from_raw(was_out))
+    let (code, said) = r?
+    (code, move said, std.sys.Fs.read("$dir/out")?)
+}
+
+test "recordings come in and go out through pipes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, slab.Mem } {
+        let tmp = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = tmp.path()
+        let seed: u64 = 3
+        let run: str = "$dir/run.slab"
+        let was: Vec<u8> = little(1, ["a"], false, mut seed)?
+        std.sys.Fs.write(run, was)?
+        let live: Vec<u8> = slab.unseal(was.clone())?
+
+        for g in [was.clone(), live.clone()] {
+            let r = piped(dir, ["filter", "-", "--keep-clock", "t", "-o", "-"], .Some(g.clone()))?
+            assert r.0 == 0 && r.1.starts_with("Wrote standard output: 600 of 600 rows, ")
+            assert slab.check_file(r.2.clone())?.perfect()
+            let same = piped(dir, ["compare", "-", "$run"], .Some(r.2.clone()))?
+            assert same.0 == 0 && same.1 == "The same: 600 rows on 3 paths.\n" && same.2.len() == 0
+            // Parts of blocks have to be packed again, next to where it's going. That's in TMPDIR here.
+            let r = piped(dir, ["filter", "-", "--to", "1000", "-o", "-"], .Some(g.clone()))?
+            assert r.0 == 0 && slab.check_file(r.2.clone())?.perfect()
+            assert typed_in(["filter", "$run", "--to", "1000", "-o", "$dir/half.slab", "--replace"])?.0 == 0
+            let same = piped(dir, ["compare", "$dir/half.slab", "-"], .Some(r.2.clone()))?
+            assert same.0 == 0
+            let r = piped(dir, ["compare", "$run", "-", "--show", "0"], .Some(r.2.clone()))?
+            assert r.0 == 1 && r.1.contains("A is $run, and B is standard input.")
+        }
+        let r = piped(dir, ["split", "-", "-o", "$dir/p", "--parts", "3"], .Some(was.clone()))?
+        assert r.0 == 0 && r.1.starts_with("Cut standard input into 3 parts by t:\n") && names_in("$dir/p")? == ["recording_1.slab", "recording_2.slab", "recording_3.slab"]
+        std.sys.Fs.write("$dir/one", std.sys.Fs.read("$dir/p/recording_1.slab")?)?
+        let r = piped(dir, ["combine", "$dir/p/recording_3.slab", "-", "$dir/p/recording_2.slab", "--out=-"], .Some(std.sys.Fs.read("$dir/one")?))?
+        assert r.0 == 0 && r.1.starts_with("Combined 3 files into standard output: 1 recording, 600 rows, ")
+        assert piped(dir, ["compare", "-", "$run"], .Some(r.2.clone()))?.0 == 0
+
+        // What stops too soon, or isn't what it should be, gives nothing at all.
+        let made: str = "What came in stops before the end of the recording, or is damaged"
+        let bad: Vec<(Vec<u8>, str)> = [
+            (was.slice(0, was.len() - 1), made.clone()), (was.slice(0, was.len() / 2), made.clone()), (was.slice(0, 60), made.clone()), (was.slice(0, 20), made.clone()),
+            (live.slice(0, live.len() - 1), made.clone()), (live.slice(0, slab.open(live)?.blocks[1].end()), made.clone()), (live.slice(0, live.len() / 2), made.clone()),
+            ([], "Nothing came in."), (std.bytes.of_str("a line of text, and another"), "What came in isn't a recording, or it's damaged."), (std.bytes.of_str("RRF2"), made.clone()),
+        ]
+        let ways: Vec<Vec<str>> = [["filter", "-", "--drop-clock", "u", "--missing-ok", "-o", "-"], ["combine", "$run", "-", "-o", "-"], ["compare", "-", "$run"]]
+        for x in bad {
+            for a in ways {
+                let r = piped(dir, a, .Some(x.0.clone()))?
+                if r.0 == 0 || r.2.len() > 0 || !r.1.starts_with(x.1) { std.sys.Stdio.eprintln("$a with ${x.0.len()} bytes: ${r.0} ${r.1}") }
+                assert r.0 == (if a[0] == "compare" { 2 } else { 1 }) && r.2.len() == 0 && r.1.starts_with(x.1)
+            }
+        }
+        let r = piped(dir, ["combine", "-", "-", "-o", "-"], .Some(was.clone()))?
+        assert r.0 == 1 && r.1.contains("there can only be one `-`") && r.2.len() == 0
+        assert piped(dir, ["split", "$run", "-o", "-", "--parts", "2"], .None)?.0 == 2
+    }
+}

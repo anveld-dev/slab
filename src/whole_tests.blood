@@ -580,45 +580,11 @@ test "folders that a killed export left behind are deleted, and nothing else" {
     }
 }
 
-/// Runs one of the commands that go over a whole recording, and gives back its exit code and what it said.
-fn said(a: Vec<str>) -> (u8, str) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, Mem } fails { std.Malformed, std.sys.IoError, std.os.Errno, Damaged, Unsupported, Refused } {
-    provide { std.sys.Stdio.Capture } {
-        let code: Option<u8> = slab.bench.whole.command(a)?
-        (code ?? 99, std.sys.Stdio.Capture.stderr_text()?)
-    }
-}
-
-test "check, repair, tidy, front and info on a recording that was cut off and damaged" {
+test "damage in a big column reports its file offset" {
     provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
         let d = std.r#test.TempDir.with_prefix("slab")?
         defer std.r#test.TempDir.close_quiet(move d)
-        let (path, to, sealed): (str, str, str) = (d.join("s.bin")?, d.join("new.slab")?, d.join("sealed.slab")?)
-        let (f, _) = sample(5, 30, false)?
-        let blocks: Vec<Block> = open(f)?.blocks
-        f.truncate(blocks[25].at + 60)
-        std.sys.Fs.write(path, f)?
-        assert said(["check", "$path"])? == (1, "perfect=false blocks=25 rows=300 bad_blocks=0 bad_columns=0 lost_bytes=60 good_index=false good_header=true\n")
-        // One value in a block that an index part covers, and that part's own list.
-        f[blocks[4].end() - 1] ^= 1
-        f[[k.0 for k in starts(f) if k.1 == INDEX][1] + HEADER + PART_FIXED + 9] ^= 1
-        std.sys.Fs.write(path, f)?
-        assert said(["check", "$path"])? == (1, "perfect=false blocks=25 rows=300 bad_blocks=0 bad_columns=1 lost_bytes=60 good_index=false good_header=true bad_index_parts=1\n")
-        let info: str = "/arm/joint: 156 rows in 13 chunks\n    log Kind.I64 ns\n    sensor Kind.I64 ns\n    angle Kind.F64 rad\n    raw Kind.F32 \n    mode Kind.U8 \n/log: 144 rows in 12 chunks\n    log Kind.I64 ns\n    text Kind.Text \n    blob Kind.Bytes \n"
-        assert said(["info", "$path"])? == (0, info)
-        let (code, text) = said(["repair", "$path", "$to"])?
-        assert code == 0 && text.starts_with("0 blocks missing, 1 damaged, 25 saved\nlost 12 rows of /arm/joint, but only mode\n$path was never finished, so this only has what was written by then.\n25 chunks, ${f.len()} bytes -> ") && text.ends_with(" bytes, 300 rows\n")
-        assert said(["check", "$to"])?.1.starts_with("perfect=true ") && names_at(d.path())?.len() == 2
-        // One block after the last index part is damaged too, and there's another one after it.
-        let (g, _) = sample(5, 30, false)?
-        g.truncate(blocks[27].end())
-        g[blocks[26].at + 9] ^= 1
-        std.sys.Fs.write(path, g)?
-        assert said(["repair", "$path", "$to"])?.1.starts_with("1 blocks missing, 0 damaged, 27 saved\n")
-        // Finished but not sealed yet.
-        let (g, _) = sample(6, 30, true)?
-        std.sys.Fs.write(path, g)?
-        assert said(["front", "$path", "$sealed"])? == (0, "") && std.sys.Fs.read(sealed)? == seal_front(g)?
-        assert said(["tidy", "$sealed", "$to"])?.0 == 0 && said(["check", "$to"])?.1.contains(" rows=360 ") && said(["dump", "$path"])?.0 == 99
+        let path: str = d.join("s.bin")?
         // The place it names is where the damage is in the file.
         let (w, seed): (Writer, u64) = (Writer.new(7, 3), 3)
         two_channels(mut w)?

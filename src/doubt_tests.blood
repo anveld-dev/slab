@@ -44,15 +44,17 @@ test "doubt: whatever asks for the last reading of a moment minds the doubt, or 
     provide { std.sys.Host } {
         let known: Vec<(str, str)> = excused()
         let (wrong, seen): (Vec<str>, u64) = ([], 0)
-        let here: str = if std.sys.Fs.exists("src/last.blood")? { "src" } else { "." }
-        for e in std.sys.Fs.list(here)? {
-            if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") { continue }
-            let lines: Vec<str> = std.sys.Fs.read_text("$here/${e.name}")?.lines()
-            let bare: bool = lines.any({ l => asks_for_the_last(l) }) && !lines.any({ l => minds_doubt(l) })
-            if bare { seen += 1 }
-            let excuse: bool = known.any({ k => k.0 == e.name })
-            if bare && !excuse { wrong.push("${e.name} asks for the last reading of a moment and says nothing of doubt. See last.blood.") }
-            if !bare && excuse { wrong.push("${e.name} is excused and needn't be.") }
+        let dirs: Vec<str> = if std.sys.Fs.exists("src/last.blood")? { ["src", "tool"] } else { ["."] }
+        for here in dirs {
+            for e in std.sys.Fs.list(here)? {
+                if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") { continue }
+                let lines: Vec<str> = std.sys.Fs.read_text("$here/${e.name}")?.lines()
+                let bare: bool = lines.any({ l => asks_for_the_last(l) }) && !lines.any({ l => minds_doubt(l) })
+                if bare { seen += 1 }
+                let excuse: bool = known.any({ k => k.0 == e.name })
+                if bare && !excuse { wrong.push("${e.name} asks for the last reading of a moment and says nothing of doubt. See last.blood.") }
+                if !bare && excuse { wrong.push("${e.name} is excused and needn't be.") }
+            }
         }
         for w in wrong { std.sys.Stdio.eprintln(w) }
         assert wrong.is_empty() && seen > 7

@@ -1,0 +1,152 @@
+/// Small test fixtures for the `slab` CLI tests in `tool/`.
+namespace slab.tool
+
+struct SaidRow { place: str, chan: u64, clocks: Vec<(str, i64)>, id: (u64, u64), vals: Vec<(str, str)>, early: bool }
+
+fn col(kind: slab.Kind, bits: [u64]) -> slab.Column {
+    let c: slab.Column = slab.Column.new(kind)
+    for b in bits { c.push_bits(if kind.width() == 8 { b } else { b & ((1 << (kind.width() * 8)) - 1) }) }
+    c
+}
+
+fn on_t(path: str) -> slab.Schema { let s: slab.Schema = slab.Schema.new(path); s.clock("t"); s }
+
+fn file_of(all: [(slab.Schema, Vec<slab.Column>)]) -> Vec<u8> fails { slab.Refused } {
+    let w: slab.Writer = slab.Writer.new(77, 2)
+    let _ = w.record(slab.Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+    let _ = w.record(slab.Recording { app: "app", name: "run", is_layout: true, notes: [] }, .None)?
+    for x in all { let _ = w.add(w.describe(x.0)?, x.1)? }
+    w.close()?
+    w.take()
+}
+
+fn tell_val(c: slab.Column, i: u64, mut out: str) {
+    if c.is_null(i) { out.push("~"); return }
+    match c.kind {
+        .Text | .Bytes => { let b: Vec<u8> = c.blob(i); out.push("<${b.len()}:${std.hash.crc32c(b)}>") },
+        _ => { out.push("${c.bits(i)}") },
+    }
+}
+
+fn lines_at(path: str) -> Vec<SaidRow> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Unsupported } {
+    let p: slab.Part = slab.Part.load(path)?
+    defer slab.Part.close(move p)
+    let out: Vec<SaidRow> = []
+    for k in p.o.blocks {
+        let s: view slab.Schema = p.o.schemas[k.channel.to_u64()]
+        let r: view slab.Recording = p.o.recordings[s.recording.to_u64()]
+        let cols: Vec<slab.Column> = p.everything(k)?
+        for c in mut cols { c.materialize() }
+        let n: u64 = s.clocks.to_u64()
+        for i in 0..k.rows.to_u64() {
+            let l: SaidRow = SaidRow { place: "${r.app}|${r.name}|${r.is_layout}|${s.role}|${s.path}", chan: k.channel.to_u64(), clocks: [], id: (0, 0), vals: [], early: s.note(slab.BEFORE).is_some() }
+            for c in 0..n { l.clocks.push((s.fields[c].name.clone(), cols[c].bits(i).to_i64())) }
+            if s.ids { l.id = (cols[n].bits(i), cols[n + 1].bits(i)) }
+            for c in s.first_value()..cols.len() { let x: str = ""; tell_val(cols[c], i, mut x); l.vals.push((s.fields[c].name.clone(), move x)) }
+            out.push(move l)
+        }
+    }
+    out
+}
+
+fn SaidRow.text(l: SaidRow) -> str {
+    let out: str = "${l.place} ${l.id.0}.${l.id.1}"
+    for c in l.clocks { out.push(" @${c.0}=${c.1}") }
+    for v in l.vals { out.push(" ${v.0}=${v.1}") }
+    out
+}
+
+fn SaidRow.at(l: SaidRow, clock: str) -> Option<i64> { for c in l.clocks { if c.0 == clock { return .Some(c.1) } }; .None }
+
+fn texts(some: Vec<SaidRow>) -> Vec<str> { let out: Vec<str> = [l.text() for l in some]; out.sort(); out }
+
+fn marks(rs: Vec<slab.Recording>) -> Vec<u64> { [[0u8 for n in r.notes if n.0 == slab.LOSS_NOTE && n.1 == slab.INCOMPLETE_PARENT].len() for r in rs] }
+
+/// Three topics with messages for testing filter/split message warnings.
+fn a_bag(id: u64, mut seed: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { slab.Refused, slab.Damaged, slab.Unsupported } {
+    let w: slab.Writer = slab.Writer.new(id, 4)
+    let rec: u32 = w.record(slab.Recording { app: "a", name: "bag", is_layout: false, notes: [("profile", "ros1")] }, .None)?
+    let ros: slab.Definition = slab.Definition { name: "test/Msg", encoding: "ros1msg", data: std.bytes.of_str("uint32 a\nuint32 raw\n") }
+    let _ = w.define(ros)?
+    let all: Vec<slab.Messages> = [slab.Messages.new("/one", rec, "ros1", .Some(ros.clone()), [("topic", "/one")]), slab.Messages.new("/two", rec, "ros1", .Some(ros.clone()), []), slab.Messages.new("/three", rec, "raw", .None, [])]
+    for i in 0i64..300 {
+        let k: u64 = next_rand(mut seed) % 3
+        let b: Vec<u8> = [i.to_u8(), k.to_u8(), 0, 0, i.to_u8(), 0, 0, 0]
+        all[k].push(i * 1000, i, i.to_u32(), b)
+        if i % 100 == 99 { for m in mut all { m.flush(mut w)? } }
+    }
+    for m in mut all { m.flush(mut w)? }
+    w.close()?
+    slab.seal_front(w.take())?
+}
+
+fn landmarks(f: Vec<u8>) -> ((u64, u64), u64) {
+    let (at, chunk): (u64, (u64, u64)) = (8, (0, 0))
+    loop {
+        let to: u64 = at + 9 + std.bytes.load_u64_le(f, at + 1)
+        if f[at] == 15 { return (chunk, at) }
+        if f[at] == 6 && chunk.1 == 0 { chunk = (at + 9, to) }
+        at = to
+    }
+}
+
+fn with_end(f: Vec<u8>, end: u64, n: u64) -> Vec<u8> {
+    let x: Vec<u8> = f[0..end].to_vec()
+    x.push(15); x.push_u64_le(n); x.push_bytes(Vec.zeroed_u8(n)); x.push_bytes(f[end + 13..f.len()])
+    x
+}
+
+fn hurt_ones(mut seed: u64) -> Vec<(str, Vec<u8>, bool, bool, bool)> needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Random, std.os.Libc, slab.Mem } fails { std.sys.IoError, std.os.Errno, slab.Damaged, slab.Unsupported, slab.Refused } {
+    let d = std.r#test.TempDir.with_prefix("slab-mcap")?
+    defer std.r#test.TempDir.close_quiet(move d)
+    let w: slab.Writer = slab.Writer.new(3, 4)
+    let all: Vec<slab.Messages> = [slab.Messages.new("/a", 0, "raw", .None, []), slab.Messages.new("/b", 0, "raw", .None, [])]
+    let picture: Vec<u8> = Vec.filled(10_000, 7u8)
+    for i in 0u64..12 {
+        all[0].push(i.to_i64(), 1, i.to_u32(), [i.to_u8(), 0])
+        picture[i % 10_000] = next_rand(mut seed).to_u8()
+        all[1].push(i.to_i64(), 2, 9, picture)
+    }
+    for m in mut all { m.flush(mut w)? }
+    w.close()?
+    let p: Vec<slab.Part> = [slab.Part.new(w.take())?]
+    defer slab.close_all(move p)
+    let out_path: str = d.join("flat.mcap")?
+    let _ = slab.mcap.save(p, out_path)?
+    let flat: Vec<u8> = std.sys.Fs.read(out_path)?
+    // Split records across two chunks so chunk 1 can be damaged while chunk 2 is cut.
+    let head: u64 = slab.mcap.opening().len()
+    let end: u64 = flat.len() - 13 - 29 - 8
+    let mid: u64 = head
+    while mid < end && mid - head < (end - head) / 2 { mid += 9 + std.bytes.load_u64_le(flat, mid + 1) }
+    let f: Vec<u8> = flat[0..head].to_vec()
+    let chunk1: (u64, u64) = (0, 0)
+    for (lo, hi) in [(head, mid), (mid, end)] {
+        let payload: Vec<u8> = flat[lo..hi].to_vec()
+        let ch: Vec<u8> = []
+        ch.push_u64_le(0); ch.push_u64_le(12); ch.push_u64_le(payload.len()); ch.push_u32_le(std.hash.crc32(payload))
+        ch.push_u32_le(0); ch.push_u64_le(payload.len()); ch.push_bytes(payload)
+        let start: u64 = f.len() + 9
+        f.push(6); f.push_u64_le(ch.len()); f.push_bytes(ch)
+        if chunk1.1 == 0 { chunk1 = (start, f.len()) }
+    }
+    let ((from, to), cend) = (chunk1, f.len())
+    f.push_bytes(slab.mcap.ending(std.hash.crc32(f)))
+    let bad: Vec<u8> = f.clone()
+    bad[(from + to) / 2] ^= 1
+    let wrong: Vec<u8> = f.clone()
+    wrong[cend + 9] ^= 1
+    [
+        ("healthy", f.clone(), false, false, true),
+        ("a damaged chunk", bad.clone(), true, false, true),
+        ("a wrong check value", wrong, true, false, true),
+        ("cut between records", f[0..cend].to_vec(), false, true, false),
+        ("cut in a record", f[0..cend - 5].to_vec(), false, true, false),
+        ("damaged and cut", bad[0..cend - 5].to_vec(), true, true, false),
+        ("an end with nothing in it", with_end(f, cend, 0), true, false, false),
+        ("an end that's too short", with_end(f, cend, 3), true, false, false),
+        ("an end that's too long", with_end(f, cend, 5), true, false, false),
+        ("no footer", f[0..cend + 13].to_vec(), false, false, false),
+        ("no last bytes", f[0..f.len() - 3].to_vec(), false, false, false),
+    ]
+}

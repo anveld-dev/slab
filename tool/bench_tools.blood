@@ -85,13 +85,13 @@ pub fn open_one(path: str, mut notes: Vec<str>) -> slab.Part needs { std.sys.Fs,
         slab.Unsupported { .. } => { fail slab.Refused { why: "$name was made by a newer version of this program." } },
     }
     if p.o.lost_blocks > 0 { slab.Part.close(move p); fail slab.Refused { why: "Part of $name is damaged. To save what's good, use: slab repair ${typed_as(path)} REPAIRED" } }
-    if p.unsure(path) is .Some(why) { notes.push(move why) }
+    if unsure_part(p, path) is .Some(why) { notes.push(move why) }
     p
 }
 
 /// What to say if a file isn't finished, or something is wrong with how it's sealed. What's in it can still all be right,
 /// but nothing vouches for that, so a copy is marked incomplete.
-pub fn slab.Part.unsure(p: slab.Part, path: str) -> Option<str> needs { std.os.Libc, slab.Mem } {
+pub fn unsure_part(p: slab.Part, path: str) -> Option<str> needs { std.os.Libc, slab.Mem } {
     if !p.broken() { return .None }
     let name: str = slab.named(path)
     if !p.o.clean { return .Some("$name was never finished, so this only has what was written by then.") }
@@ -197,16 +197,16 @@ pub fn pick_dial(all: Vec<slab.Dial>, name: Option<str>) -> slab.Dial fails { Wr
     let names: Vec<str> = [d.name.clone() for d in all]
     if all.len() == 0 { fail slab.Refused { why: "Nothing in there has a time." } }
     if name is .Some(n) {
-        for d in all { if d.name == n { return d.whole()? } }
+        for d in all { if d.name == n { return whole_dial(d)? } }
         fail Wrong { why: "There's no clock called $n.${slab.perhaps(n, names)}" }
     }
-    if all.len() == 1 { return all[0].whole()? }
+    if all.len() == 1 { return whole_dial(all[0])? }
     let list: str = ""
     for d in all { list.push("\n    ${d.name}, from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}") }
     fail Wrong { why: "There's more than one clock, so say which with --clock:$list" }
 }
 
-fn slab.Dial.whole(d: slab.Dial) -> slab.Dial fails { slab.Refused } {
+fn whole_dial(d: slab.Dial) -> slab.Dial fails { slab.Refused } {
     if d.mixed { fail slab.Refused { why: "The clock ${d.name} counts different things in different places, so there's nothing to cut by." } }
     d.clone()
 }
