@@ -3,9 +3,167 @@
 namespace slab
 
 /// Rerun's names for a frame, the codec, and the mark on a keyframe.
-pub const FRAME: str = "VideoStream:sample"
-pub const CODEC: str = "VideoStream:codec"
-pub const KEYFRAME: str = "VideoStream:is_keyframe"
+pub const FRAME: str = slab.video.RERUN_FRAME
+pub const CODEC: str = slab.video.RERUN_CODEC
+pub const KEYFRAME: str = slab.video.RERUN_MARK
+/// Slab's own keyframe mark for non-Rerun video (Foxglove, ROS 2). Never exported back to MCAP or Rerun.
+pub const SLAB_KEYFRAME: str = slab.video.SLAB_MARK
+
+/// The codec people mean by a name, or 0 if it isn't a known video codec (e.g. jpeg, png, unknown).
+pub fn codec_called(name: str) -> u64 {
+    match std.text.ascii_lower_str(name.trim()) {
+        "h264" | "avc" | "avc1" => H264,
+        "h265" | "hevc" | "hev1" | "hvc1" => H265,
+        "av1" | "av01" => AV1,
+        "vp8" | "vp08" => VP8,
+        "vp9" | "vp09" => VP9,
+        _ => 0,
+    }
+}
+
+/// The short name of a known video codec, or `"unknown"`.
+pub fn codec_name(codec: u64) -> str {
+    if codec == H264 { "h264" } else if codec == H265 { "h265" } else if codec == AV1 { "av1" } else if codec == VP8 { "vp8" } else if codec == VP9 { "vp9" } else { "unknown" }
+}
+
+/// Whether a field holds raw bytes (either `.Bytes` or nested `.List` of `.U8`/`.Bytes`).
+priv fn Field.holds_bytes(f: Field) -> bool {
+    if f.kind is .Bytes { return true }
+    if f.kind is .List && f.kids.len() > 0 { return f.kids[0].kind is .U8 || f.kids[0].holds_bytes() }
+    false
+}
+
+/// Single place answering which field is the frame, which the codec, and which the mark for a channel.
+pub fn Schema.video(s: Schema) -> Option<slab.video.VideoFields> {
+    if s.role != READINGS { return .None }
+    let names: Vec<str> = [f.name.clone() for f in s.fields]
+    let enc: str = if s.message is .Some(m) { m.encoding.clone() } else { "" }
+    let .Some(v) = slab.video.video_fields(names, s.first_value(), enc) else { return .None }
+    if !v.rerun && !v.json {
+        let .Some(fi) = s.find(v.frame) else { return .None }
+        let .Some(ci) = s.find(v.codec) else { return .None }
+        if !s.fields[fi].holds_bytes() || !(s.fields[ci].kind is .Text) { return .None }
+    } else if v.json {
+        let .Some(fi) = s.find(v.frame) else { return .None }
+        if !(s.fields[fi].kind is .Bytes) { return .None }
+    }
+    .Some(move v)
+}
+
+/// Video field names for `s` only when `s` actually carries the frame column.
+fn Schema.has_video_frame(s: Schema) -> Option<slab.video.VideoFields> {
+    let .Some(v) = s.video() else { return .None }
+    if s.find(v.frame).is_some() { .Some(move v) } else { .None }
+}
+
+/// Whether `s` has a keyframe mark column (Rerun's or Slab's own), returning its name.
+fn Schema.video_mark(s: Schema) -> Option<str> {
+    if s.role != READINGS { return .None }
+    for i in s.first_value()..s.fields.len() {
+        if slab.video.is_mark_field(s.fields[i].name) { return .Some(s.fields[i].name.clone()) }
+    }
+    .None
+}
+
+/// Whether `s` is Slab's own generated marks-only channel (`slab:is_keyframe`), excluded from MCAP/Rerun exports.
+pub fn Schema.is_own_marks(s: Schema) -> bool {
+    s.role == READINGS && s.clocks > 0 && s.fields.len() == s.first_value() + 1 && slab.video.is_own_mark_field(s.fields[s.first_value()].name)
+}
+
+/// Whether a JSON message definition is Foxglove's `CompressedVideo`.
+priv fn is_foxglove_json_video_name(name: str) -> bool {
+    name == "foxglove.CompressedVideo" || name == "foxglove_msgs/msg/CompressedVideo" || name == "foxglove_msgs/CompressedVideo"
+}
+
+/// Extracts the `"format"` codec from a `message:fix`-wrapped JSON `CompressedVideo` payload.
+priv fn json_fix_codec(fix: [u8]) -> u64 {
+    let raw: Vec<u8> = fixed([], fix) catch { Damaged { .. } => { return 0 } }
+    let fmt: Option<str> = std.json.Cursor.new(raw).opt_str("format") catch { std.json.Bad { .. } => .None }
+    if fmt is .Some(name) { codec_called(name) } else { 0 }
+}
+
+/// Extracts and base64-decodes `"data"` from a `message:fix`-wrapped JSON `CompressedVideo` payload, and checks if it's a keyframe.
+priv fn json_fix_is_keyframe(codec: u64, fix: [u8]) -> bool {
+    let raw: Vec<u8> = fixed([], fix) catch { Damaged { .. } => { return false } }
+    let b64: Option<str> = std.json.Cursor.new(raw).opt_str("data") catch { std.json.Bad { .. } => .None }
+    let .Some(s) = b64 else { return false }
+    let frame: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch { std.Malformed { .. } => { return false } }
+    is_keyframe(codec, frame)
+}
+
+/// Checks if a frame payload is a keyframe, unwrapping JSON `CompressedVideo` when `is_json` is true.
+fn frame_is_keyframe(codec: u64, b: [u8], is_json: bool) -> bool {
+    if is_json { json_fix_is_keyframe(codec, b) } else { is_keyframe(codec, b) }
+}
+
+/// Checks whether a schema with `v.json == true` has a `foxglove.CompressedVideo` definition in `o`.
+fn is_json_video_in(o: Opened, s: Schema, get: (Block, u64, u64) -> Got<Vec<Column>>) -> bool fails { std.os.Errno, Damaged, Refused } {
+    let .Some(m) = s.message else { return false }
+    if m.definition == 0 { return false }
+    for ds in o.schemas {
+        if ds.role != DEFINITIONS { continue }
+        for k in o.blocks {
+            if k.channel != ds.channel { continue }
+            let .Some(r) = o.range(k, 0) else { continue }
+            if m.definition < r.1 || m.definition > r.2 { continue }
+            let cols: Vec<Column> = get(k, 0, 2).out()?
+            for i in 0..cols[0].len() {
+                if cols[0].bits(i) == m.definition { return is_foxglove_json_video_name(cols[1].text(i)) }
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a JSON video schema on `n` has a `foxglove.CompressedVideo` definition in `parts`.
+fn is_json_video_parts(parts: Vec<Part>, n: Name, mut kit: Kit) -> bool needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    for p in parts {
+        for s in p.o.schemas {
+            if s.role != READINGS || s.path != n.path { continue }
+            let r: view Recording = p.o.recordings[s.recording.to_u64()]
+            if r.app != n.app || r.name != n.recording || r.is_layout != n.is_layout { continue }
+            let .Some(m) = s.message else { continue }
+            if m.encoding != "json" || m.definition == 0 { continue }
+            if definition(parts, m.definition, mut kit)? is .Some(d) {
+                if is_foxglove_json_video_name(d.name) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Finds the video field descriptor for path `n` across `parts`, falling back to Rerun's names if none is present.
+pub fn video_fields_for(parts: Vec<Part>, n: Name) -> slab.video.VideoFields {
+    for p in parts {
+        for s in p.o.schemas {
+            if s.role != READINGS || s.path != n.path { continue }
+            let r: view Recording = p.o.recordings[s.recording.to_u64()]
+            if r.app != n.app || r.name != n.recording || r.is_layout != n.is_layout { continue }
+            if s.has_video_frame() is .Some(v) { return move v }
+        }
+    }
+    slab.video.VideoFields { frame: FRAME, codec: CODEC, mark: KEYFRAME, json: false, rerun: true }
+}
+
+/// Extracts a codec value from a single-value or multi-row column, returning on the first non-null row.
+fn codec_in_col(c: Column, is_json: bool) -> u64 {
+    if is_json {
+        for i in 0..c.len() { if c.packed_at(i) is .Some(b) { return json_fix_codec(b) } }
+        return 0
+    }
+    if c.kind is .Text {
+        for i in 0..c.len() { if !c.is_null(i) { return codec_called(c.text(i)) } }
+        return 0
+    }
+    for i in 0..c.len() { if c.number_at(i) is .Some(v) { return v } }
+    0
+}
+
+/// Reads the codec from a `Hit` for video channel `v`.
+fn codec_from_hit(h: Hit, parts: Vec<Part>, mut kit: Kit, v: slab.video.VideoFields) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    if v.rerun { return h.number(parts, mut kit)? ?? 0 }
+    codec_in_col(h.value(parts, mut kit)?, v.json)
+}
 
 priv const AV1: u64 = 0x61763031
 priv const H264: u64 = 0x61766331
@@ -36,8 +194,8 @@ fn knows(codec: u64) -> bool { codec == H264 || codec == H265 || codec == AV1 ||
     settings && key
 }
 
-/// H.264 and H.265 frames are made of units, each after the bytes 0 0 1.
-fn units_start(b: [u8], hevc: bool) -> bool {
+/// Scans H.264 or H.265 Annex B NAL units, returning `(has_settings, has_idr)`.
+fn units_flags(b: [u8], hevc: bool) -> (bool, bool) {
     let (settings, key) = (false, false)
     let i: u64 = 2
     let zeros: simd<u8, 32> = std.simd.u8x32.splat(0)
@@ -47,7 +205,7 @@ fn units_start(b: [u8], hevc: bool) -> bool {
         while m != 0 {
             let p: u64 = i + m.trailing_zeros().to_u64()
             m &= m - 1
-            if nal_hit(b[p + 1], hevc, mut settings, mut key) { return true }
+            if nal_hit(b[p + 1], hevc, mut settings, mut key) { return (true, true) }
         }
         i += 32
     }
@@ -55,10 +213,34 @@ fn units_start(b: [u8], hevc: bool) -> bool {
         // Skip as far as the byte allows: a start code can't end here unless it's a 1.
         if b[i] > 1 { i += 3; continue }
         if b[i] == 0 || b[i - 1] != 0 || b[i - 2] != 0 { i += 1; continue }
-        if nal_hit(b[i + 1], hevc, mut settings, mut key) { return true }
+        if nal_hit(b[i + 1], hevc, mut settings, mut key) { return (true, true) }
         i += 3
     }
-    false
+    (settings, key)
+}
+
+/// H.264 and H.265 frames are made of units, each after the bytes 0 0 1.
+fn units_start(b: [u8], hevc: bool) -> bool {
+    let (settings, key) = units_flags(b, hevc)
+    settings && key
+}
+
+/// Whether `b` is an H.264/H.265 IDR/IRAP frame that lacks parameter sets (SPS), so it can't be decoded alone.
+fn is_bare_idr(codec: u64, b: [u8]) -> bool {
+    if codec != H264 && codec != H265 { return false }
+    let (settings, key) = units_flags(b, codec == H265)
+    key && !settings
+}
+
+/// Checks if a frame payload is an H.264/H.265 IDR/IRAP without parameter sets, unwrapping JSON when `is_json` is true.
+fn frame_is_bare_idr(codec: u64, b: [u8], is_json: bool) -> bool {
+    if codec != H264 && codec != H265 { return false }
+    if !is_json { return is_bare_idr(codec, b) }
+    let raw: Vec<u8> = fixed([], b) catch { Damaged { .. } => { return false } }
+    let b64: Option<str> = std.json.Cursor.new(raw).opt_str("data") catch { std.json.Bad { .. } => .None }
+    let .Some(s) = b64 else { return false }
+    let frame: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) catch { std.Malformed { .. } => { return false } }
+    is_bare_idr(codec, frame)
 }
 
 fn av1_starts(b: [u8]) -> bool {
@@ -123,9 +305,9 @@ fn Column.packed_at(c: Column, i: u64) -> Option<[u8]> from { c } {
 }
 
 /// Which rows are keyframes.
-fn keyframes(codec: u64, frames: Column) -> Vec<bool> {
+fn keyframes(codec: u64, frames: Column, is_json: bool) -> Vec<bool> {
     let out: Vec<bool> = []
-    for i in 0..frames.len() { out.push(if frames.packed_at(i) is .Some(b) { is_keyframe(codec, b) } else { false }) }
+    for i in 0..frames.len() { out.push(if frames.packed_at(i) is .Some(b) { frame_is_keyframe(codec, b, is_json) } else { false }) }
     out
 }
 
@@ -152,18 +334,21 @@ pub fn clip(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool) -> 
 
 /// The same, reusing `kit` and reading only the pieces needed.
 pub fn clip_in(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> Option<Clip> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let frame: Name = n.at(FRAME)
+    let v: slab.video.VideoFields = video_fields_for(parts, n)
+    if v.json && !is_json_video_parts(parts, n, mut kit)? { return .None }
+    let frame: Name = n.at(v.frame)
     let frame_places: Vec<Place> = places(parts, frame, clock)
     let .Some(last) = video_last(parts, mut kit, frame_places, frame, clock, t, from_above)? else { return .None }
     let codec: u64 = 0
-    if last_row(parts, mut kit, n.at(CODEC), clock, t, .Any)? is .Some(h) { codec = h.number(parts, mut kit)? ?? 0 }
+    if last_row(parts, mut kit, n.at(v.codec), clock, t, .Any)? is .Some(h) { codec = codec_from_hit(h, parts, mut kit, v)? }
+    if !v.rerun && !knows(codec) { return .None }
     if last.from.still { return .Some(Clip { codec, rows: Rows { n: 1, cols: [last.value(parts, mut kit)?], still: true } }) }
     let end: i64 = last.rank.t
-    if last_row(parts, mut kit, n.at(KEYFRAME), clock, end, .ClockedYes)? is .Some(k) {
-        if cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, k.rank.t, end)? is .Some(r) { return .Some(Clip { codec, rows: move r }) }
+    if last_row(parts, mut kit, n.at(v.mark), clock, end, .ClockedYes)? is .Some(k) {
+        if cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, k.rank.t, end, v.json)? is .Some(r) { return .Some(Clip { codec, rows: move r }) }
     }
-    let .Some(from) = find_keyframe(parts, mut kit, frame_places, codec, end)? else { return .None }
-    let .Some(rows) = cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, from, end)? else { return .None }
+    let .Some(from) = find_keyframe(parts, mut kit, frame_places, codec, end, v.json)? else { return .None }
+    let .Some(rows) = cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, from, end, v.json)? else { return .None }
     .Some(Clip { codec, rows })
 }
 
@@ -174,7 +359,7 @@ fn video_last(parts: Vec<Part>, mut kit: Kit, frame_places: Vec<Place>, frame: N
 }
 
 /// Scans backwards from `end` in batches of 16 frames to find the latest real keyframe timestamp.
-fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, end: i64) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, end: i64, is_json: bool) -> Option<i64> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if !knows(codec) { return .None }
     let order: Vec<Key> = []
     for i in 0..all.len() { if !all[i].still && all[i].lo <= end { order.push(Key { t: std.num.min(all[i].hi, end), i }) } }
@@ -203,7 +388,7 @@ fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, en
                 while r > start {
                     r -= 1
                     if has.len() > 0 && has[r] == 0 { continue }
-                    if kit.packed(fl, fl.tops[0], r) is .Some(b) { if is_keyframe(codec, b) { found = .Some(kit.bit_u64(tl, 0, r).to_i64()); break } }
+                    if kit.packed(fl, fl.tops[0], r) is .Some(b) { if frame_is_keyframe(codec, b, is_json) { found = .Some(kit.bit_u64(tl, 0, r).to_i64()); break } }
                 }
                 kit.free(fl)
                 if found is .Some(t_k) { best = .Some(t_k); break }
@@ -232,7 +417,7 @@ fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, en
                 let fl: Loaded = p.pull(mut g, [x.column], runs, false, mut kit)?
                 let found: Option<i64> = .None
                 for j in idx..stop {
-                    if kit.packed(fl, fl.tops[0], cands[j].i) is .Some(b) { if is_keyframe(codec, b) { found = .Some(cands[j].t); break } }
+                    if kit.packed(fl, fl.tops[0], cands[j].i) is .Some(b) { if frame_is_keyframe(codec, b, is_json) { found = .Some(cands[j].t); break } }
                 }
                 kit.free(fl)
                 if found is .Some(t_k) { best = .Some(t_k); break }
@@ -246,18 +431,18 @@ fn find_keyframe(parts: Vec<Part>, mut kit: Kit, all: Vec<Place>, codec: u64, en
 
 /// Frames from `from` to `end`, starting at the last keyframe of that first moment. Nothing if it
 /// doesn't have one. For an unknown codec, the mark has to be taken at its word.
-fn cut_clip_in(parts: Vec<Part>, mut kit: Kit, frame_places: Vec<Place>, frame: Name, clock: str, codec: u64, from: i64, end: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    first_keyframe(between_of(parts, mut kit, frame_places, frame, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from)
+fn cut_clip_in(parts: Vec<Part>, mut kit: Kit, frame_places: Vec<Place>, frame: Name, clock: str, codec: u64, from: i64, end: i64, is_json: bool) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    first_keyframe(between_of(parts, mut kit, frame_places, frame, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from, is_json)
 }
 
 /// Those rows, from the last keyframe at moment `from` on.
-fn first_keyframe(move all: Option<Rows>, codec: u64, from: i64) -> Option<Rows> {
+fn first_keyframe(move all: Option<Rows>, codec: u64, from: i64, is_json: bool) -> Option<Rows> {
     let .Some(r) = all else { return .None }
     let known: bool = knows(codec)
     let start: Option<u64> = .None
     for i in 0..r.n {
         if r.time(i) != from { break }
-        if r.cols[1].packed_at(i) is .Some(b) { if !known || is_keyframe(codec, b) { start = .Some(i) } }
+        if r.cols[1].packed_at(i) is .Some(b) { if !known || frame_is_keyframe(codec, b, is_json) { start = .Some(i) } }
     }
     let .Some(s) = start else { return .None }
     if s == 0 { return .Some(move r) }
@@ -267,14 +452,14 @@ fn first_keyframe(move all: Option<Rows>, codec: u64, from: i64) -> Option<Rows>
 }
 
 /// The codec of the video on a path: the first one given for it.
-fn codec_of(o: Opened, path: str, recording: u32, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 fails { std.os.Errno, Damaged, Refused } {
+fn codec_of(o: Opened, path: str, recording: u32, v: slab.video.VideoFields, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 fails { std.os.Errno, Damaged, Refused } {
     for k in o.blocks {
         let s: view Schema = o.schemas[k.channel.to_u64()]
         if s.path != path || s.recording != recording { continue }
-        let .Some(c) = s.find(CODEC) else { continue }
+        let .Some(c) = s.find(v.codec) else { continue }
         if o.all_null(k, c) { continue }
         let got: Vec<Column> = get(k, c, c + 1).out()?
-        for i in 0..got[0].len() { if got[0].number_at(i) is .Some(v) { return v } }
+        return codec_in_col(got[0], v.json)
     }
     0
 }
@@ -286,26 +471,29 @@ fn wrong_marks_by(o: Opened, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 
     let wrong: u64 = 0
     for i in 0..o.schemas.len() {
         let s: view Schema = o.schemas[i]
-        if s.clocks == 0 || s.find(FRAME).is_none() { continue }
+        if s.clocks == 0 { continue }
+        let .Some(v) = s.has_video_frame() else { continue }
         let done: bool = false
-        for j in 0..i { if o.schemas[j].clocks > 0 && o.schemas[j].path == s.path && o.schemas[j].recording == s.recording && o.schemas[j].find(FRAME).is_some() { done = true } }
-        if done || !marked(o, s.path, s.recording) { continue }
-        let codec: u64 = codec_of(o, s.path, s.recording, get)?
+        for j in 0..i { if o.schemas[j].clocks > 0 && o.schemas[j].path == s.path && o.schemas[j].recording == s.recording && o.schemas[j].has_video_frame().is_some() { done = true } }
+        if done || !marked(o, s.path, s.recording, v.mark) { continue }
+        if v.json && !is_json_video_in(o, s, get)? { continue }
+        let codec: u64 = codec_of(o, s.path, s.recording, v, get)?
+        if !v.rerun && !knows(codec) { continue }
         // Moments with a keyframe, and moments marked as having one.
         let (real, said) = (std.Vec.new<i64>(), std.Vec.new<i64>())
         for k in o.blocks {
             let x: view Schema = o.schemas[k.channel.to_u64()]
             if k.still || x.path != s.path || x.recording != s.recording { continue }
             let .Some(clock) = x.find_clock(s.fields[0].name) else { continue }
-            if x.find(FRAME).is_none() && x.find(KEYFRAME).is_none() { continue }
+            if x.find(v.frame).is_none() && x.find(v.mark).is_none() { continue }
             let times: Vec<Column> = get(k, clock, clock + 1).out()?
-            if x.find(FRAME) is .Some(c) {
-                let marks: Vec<bool> = keyframes(codec, get(k, c, c + 1).out()?[0])
+            if x.find(v.frame) is .Some(c) {
+                let marks: Vec<bool> = keyframes(codec, get(k, c, c + 1).out()?[0], v.json)
                 for r in 0..marks.len() { if marks[r] { real.push(times[0].bits(r).to_i64()) } }
             }
-            if x.find(KEYFRAME) is .Some(c) {
-                let v: Vec<Column> = get(k, c, c + 1).out()?
-                for r in 0..v[0].len() { if v[0].number_at(r) is .Some(yes) { if yes == 1 { said.push(times[0].bits(r).to_i64()) } else { wrong += 1 } } }
+            if x.find(v.mark) is .Some(c) {
+                let mv: Vec<Column> = get(k, c, c + 1).out()?
+                for r in 0..mv[0].len() { if mv[0].number_at(r) is .Some(yes) { if yes == 1 { said.push(times[0].bits(r).to_i64()) } else { wrong += 1 } } }
             }
         }
         wrong += diff_marks(mut real, mut said)
@@ -314,10 +502,10 @@ fn wrong_marks_by(o: Opened, get: (Block, u64, u64) -> Got<Vec<Column>>) -> u64 
 }
 
 /// The first codec value on any of `chans`, in block order, read in place through `kit`.
-fn part_codec_of(p: Part, chans: Vec<u64>, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+fn part_codec_of(p: Part, chans: Vec<u64>, v: slab.video.VideoFields, mut kit: Kit) -> u64 needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
     let codec_blocks: Vec<(u64, u64)> = []
     for ch in chans {
-        if p.o.schemas[ch].find(CODEC) is .Some(c) {
+        if p.o.schemas[ch].find(v.codec) is .Some(c) {
             for b in p.by_channel[ch] {
                 if !p.o.all_null(p.o.blocks[b], c) { codec_blocks.push((b, c)) }
             }
@@ -326,21 +514,47 @@ fn part_codec_of(p: Part, chans: Vec<u64>, mut kit: Kit) -> u64 needs { std.os.L
     if codec_blocks.len() > 1 { codec_blocks.sort_by { a, b => a.0.cmp(b.0) } }
     for (b, c) in codec_blocks {
         let k: Block = p.o.blocks[b]
-        if p.cut.contains(k.at) {
+        if p.cut.contains(k.at) || !v.rerun {
             let shelf: Shelf = Shelf.new()
             let got: Vec<Column> = p.got(k, c, c + 1, mut shelf).out()?
-            for r in 0..got[0].len() { if got[0].number_at(r) is .Some(v) { return v } }
-            continue
+            return codec_in_col(got[0], v.json)
         }
         let g: Page = p.page(k, false, mut kit)?
         errdefer kit.shut_page(g)
         let l: Loaded = p.pull(mut g, [c], [], false, mut kit)?
         let found: Option<u64> = .None
-        for r in 0..k.rows.to_u64() { if number_in(kit, l, l.tops[0], r) is .Some(v) { found = .Some(v); break } }
+        for r in 0..k.rows.to_u64() { if number_in(kit, l, l.tops[0], r) is .Some(val) { found = .Some(val); break } }
         kit.done(move g, move l)
-        if found is .Some(v) { return v }
+        if found is .Some(val) { return val }
     }
     0
+}
+
+/// Whether any channel in `chans` has non-null keyframe marks for `mark`.
+priv fn chans_marked(p: Part, chans: Vec<u64>, mark: str) -> bool {
+    for ch in chans {
+        let x: view Schema = p.o.schemas[ch]
+        if x.clocks == 0 { continue }
+        if x.find(mark) is .Some(c) {
+            for b in p.by_channel[ch] {
+                if !p.o.blocks[b].still && !p.o.all_null(p.o.blocks[b], c) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the channels and codec for a video path in `p`, or `.None` if it isn't a recognized video.
+priv fn part_video_info(p: Part, s: Schema, v: slab.video.VideoFields, mut kit: Kit) -> Option<(Vec<u64>, u64)> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let .Some(at) = p.by_path.lookup(s.path) else { return .None }
+    let chans: Vec<u64> = [ch for ch in p.path_channels[at] if p.o.schemas[ch].recording == s.recording]
+    if v.json {
+        let shelf: Shelf = Shelf.new()
+        if !is_json_video_in(p.o, s, { k, a, b => p.got(k, a, b, mut shelf) })? { return .None }
+    }
+    let codec: u64 = part_codec_of(p, chans, v, mut kit)?
+    if !v.rerun && !knows(codec) { return .None }
+    .Some((move chans, codec))
 }
 
 /// How many keyframe marks in `p` are wrong, scanning raw video payloads in place via a reusable `Kit`.
@@ -350,30 +564,18 @@ fn wrong_marks_in_part(p: Part) -> u64 needs { std.os.Libc, Mem } fails { std.os
     let seen: Set<(u32, str)> = Set.new()
     for i in 0..p.o.schemas.len() {
         let s: view Schema = p.o.schemas[i]
-        if s.role != READINGS || s.clocks == 0 || s.find(FRAME).is_none() { continue }
+        if s.role != READINGS || s.clocks == 0 { continue }
+        let .Some(v) = s.has_video_frame() else { continue }
         if !seen.insert((s.recording, s.path.clone())) { continue }
-        let .Some(at) = p.by_path.lookup(s.path) else { continue }
-        let chans: Vec<u64> = [ch for ch in p.path_channels[at] if p.o.schemas[ch].recording == s.recording]
-        let is_marked: bool = false
-        for ch in chans {
-            let x: view Schema = p.o.schemas[ch]
-            if x.clocks == 0 { continue }
-            if x.find(KEYFRAME) is .Some(c) {
-                for b in p.by_channel[ch] {
-                    if !p.o.blocks[b].still && !p.o.all_null(p.o.blocks[b], c) { is_marked = true; break }
-                }
-            }
-            if is_marked { break }
-        }
-        if !is_marked { continue }
-        let codec: u64 = part_codec_of(p, chans, mut kit)?
+        let .Some((chans, codec)) = part_video_info(p, s, v, mut kit)? else { continue }
+        if !chans_marked(p, chans, v.mark) { continue }
         let (real, said) = (std.Vec.new<i64>(), std.Vec.new<i64>())
         for ch in chans {
             let x: view Schema = p.o.schemas[ch]
             if x.clocks == 0 { continue }
             let .Some(clock) = x.find_clock(s.fields[0].name) else { continue }
-            let frame_c: Option<u64> = x.find(FRAME)
-            let key_c: Option<u64> = x.find(KEYFRAME)
+            let frame_c: Option<u64> = x.find(v.frame)
+            let key_c: Option<u64> = x.find(v.mark)
             if frame_c.is_none() && key_c.is_none() { continue }
             let want: Vec<u64> = [clock]
             if frame_c is .Some(c) { want.push(c) }
@@ -390,7 +592,7 @@ fn wrong_marks_in_part(p: Part) -> u64 needs { std.os.Libc, Mem } fails { std.os
                     let valid: [u8] = kit.at(l.bits[top].valid)
                     for r in 0..k.rows.to_u64() {
                         if valid.len > 0 && valid[r] == 0 { continue }
-                        if kit.packed(l, top, r) is .Some(buf) { if is_keyframe(codec, buf) { real.push(kit.bit_u64(l, 0, r).to_i64()) } }
+                        if kit.packed(l, top, r) is .Some(buf) { if frame_is_keyframe(codec, buf, v.json) { real.push(kit.bit_u64(l, 0, r).to_i64()) } }
                     }
                     next_col += 1
                 }
@@ -422,26 +624,28 @@ fn diff_marks(mut real: Vec<i64>, mut said: Vec<i64>) -> u64 {
     wrong
 }
 
-/// Whether anything on this path has keyframe marks.
-fn marked(o: Opened, path: str, recording: u32) -> bool {
+/// Whether anything on this path has keyframe marks of field `mark`.
+fn marked(o: Opened, path: str, recording: u32, mark: str) -> bool {
     for k in o.blocks {
         let s: view Schema = o.schemas[k.channel.to_u64()]
-        if s.path == path && s.recording == recording && !k.still { if s.find(KEYFRAME) is .Some(c) { if !o.all_null(k, c) { return true } } }
+        if s.path == path && s.recording == recording && !k.still { if s.find(mark) is .Some(c) { if !o.all_null(k, c) { return true } } }
     }
     false
 }
 
 /// A channel for the marks alone, with the same clocks and row IDs as the video. Reading it costs
 /// next to nothing.
-fn marks_for(s: Schema) -> Schema {
+fn marks_for(s: Schema, v: slab.video.VideoFields) -> Schema {
     let m: Schema = Schema.new(s.path)
     m.recording = s.recording
     m.clocks = s.clocks
     m.ids = s.ids
     for i in 0..s.first_value() { m.fields.push(s.fields[i].clone()) }
-    let f: Field = Field.new(KEYFRAME, "", .List)
+    let f: Field = Field.new(v.mark, "", .List)
     f.kids.push(Field.new("item", "", .Bool))
-    f.notes = [("rerun:archetype", "rerun.archetypes.VideoStream"), ("rerun:component_type", "rerun.components.IsKeyframe")]
+    if v.rerun {
+        f.notes = [("rerun:archetype", "rerun.archetypes.VideoStream"), ("rerun:component_type", "rerun.components.IsKeyframe")]
+    }
     m.fields.push(move f)
     m
 }
@@ -483,14 +687,14 @@ fn video_series(parts: Vec<Part>, frame_places: Vec<Place>, last: Place, from: i
 }
 
 /// Whether `s` starts with a real keyframe at `from` (or any frame at `from` for an unknown codec).
-fn starts_at_keyframe(kit: Kit, s: Series, codec: u64, from: i64) -> bool {
+fn starts_at_keyframe(kit: Kit, s: Series, codec: u64, from: i64, is_json: bool) -> bool {
     if s.n == 0 { return false }
     for first in s.all {
         if first.runs.len() == 0 { continue }
         let r: u64 = first.runs[0].0
         if kit.bit_u64(first.at, 0, r).to_i64() != from { return false }
         if !knows(codec) { return true }
-        return if kit.packed(first.at, first.at.tops[1], r) is .Some(b) { is_keyframe(codec, b) } else { false }
+        return if kit.packed(first.at, first.at.tops[1], r) is .Some(b) { frame_is_keyframe(codec, b, is_json) } else { false }
     }
     false
 }
@@ -498,28 +702,31 @@ fn starts_at_keyframe(kit: Kit, s: Series, codec: u64, from: i64) -> bool {
 /// Unified video jump reusing `kit`: takes the zero-copy `Film` path when possible, and falls back
 /// to in-place piece reads + backwards keyframe scanning without re-allocating memory or repeating lookups.
 pub fn video_at(parts: Vec<Part>, n: Name, clock: str, t: i64, from_above: bool, mut kit: Kit) -> VideoGot needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let frame: Name = n.at(FRAME)
+    let v: slab.video.VideoFields = video_fields_for(parts, n)
+    if v.json && !is_json_video_parts(parts, n, mut kit)? { return .Empty }
+    let frame: Name = n.at(v.frame)
     let frame_places: Vec<Place> = places(parts, frame, clock)
     let .Some(last) = video_last(parts, mut kit, frame_places, frame, clock, t, from_above)? else { return .Empty }
     let codec: u64 = 0
-    if last_row(parts, mut kit, n.at(CODEC), clock, t, .Any)? is .Some(h) { codec = h.number(parts, mut kit)? ?? 0 }
+    if last_row(parts, mut kit, n.at(v.codec), clock, t, .Any)? is .Some(h) { codec = codec_from_hit(h, parts, mut kit, v)? }
+    if !v.rerun && !knows(codec) { return .Empty }
     if last.from.still { return .Copied(Clip { codec, rows: Rows { n: 1, cols: [last.value(parts, mut kit)?], still: true } }) }
     let end: i64 = last.rank.t
     let end_plus: i64 = if end == std.i64.MAX { end } else { end + 1 }
-    if last_row(parts, mut kit, n.at(KEYFRAME), clock, end, .ClockedYes)? is .Some(k) {
+    if last_row(parts, mut kit, n.at(v.mark), clock, end, .ClockedYes)? is .Some(k) {
         if video_series(parts, frame_places, last.from, k.rank.t, end, end_plus, mut kit)? is .Some(s) {
-            if starts_at_keyframe(kit, s, codec, k.rank.t) { return .InPlace(Film { codec, frames: move s }) }
+            if starts_at_keyframe(kit, s, codec, k.rank.t, v.json) { return .InPlace(Film { codec, frames: move s }) }
             Series.done(move s, mut kit)
         } else {
-            if cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, k.rank.t, end)? is .Some(rows) { return .Copied(Clip { codec, rows }) }
+            if cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, k.rank.t, end, v.json)? is .Some(rows) { return .Copied(Clip { codec, rows }) }
         }
     }
-    let .Some(from) = find_keyframe(parts, mut kit, frame_places, codec, end)? else { return .Empty }
+    let .Some(from) = find_keyframe(parts, mut kit, frame_places, codec, end, v.json)? else { return .Empty }
     if video_series(parts, frame_places, last.from, from, end, end_plus, mut kit)? is .Some(s) {
-        if starts_at_keyframe(kit, s, codec, from) { return .InPlace(Film { codec, frames: move s }) }
+        if starts_at_keyframe(kit, s, codec, from, v.json) { return .InPlace(Film { codec, frames: move s }) }
         Series.done(move s, mut kit)
     }
-    let .Some(rows) = cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, from, end)? else { return .Empty }
+    let .Some(rows) = cut_clip_in(parts, mut kit, frame_places, frame, clock, codec, from, end, v.json)? else { return .Empty }
     .Copied(Clip { codec, rows })
 }
 
@@ -540,4 +747,219 @@ pub fn Kit.packed(k: view Kit, l: Loaded, c: u64, i: u64) -> Option<[u8]> from {
     let kid: Bit = l.bits[c + 1]
     if kid.kind is .U8 { return .Some(k.slice(kid, a, b)) }
     k.packed(l, c + 1, a)
+}
+
+/// Keyframe spacing summary for one video channel.
+@derive(Eq, Show)
+pub struct VideoReport {
+    pub path: str
+    pub codec: u64
+    pub frames: u64
+    pub keyframes: u64
+    /// H.264/H.265 IDR/IRAP frames without parameter sets (SPS), not counted as keyframes.
+    pub bare_idrs: u64
+    pub median_frames: u64
+    pub max_frames: u64
+    pub has_seconds: bool
+    pub median_ns: i64
+    pub max_ns: i64
+}
+
+/// Plain advice line printed when any video channel's largest keyframe gap exceeds 2 seconds.
+pub const KEYFRAME_GAP_WARN: str = "Random reads will be slow; about one keyframe a second is a good setting for a recorder."
+
+/// Plain advice line printed when an H.264/H.265 stream has IDR frames without parameter sets.
+pub const BARE_IDR_WARN: str = "Some keyframes lack parameter sets; configure the recorder to repeat them with each keyframe."
+
+/// Formats nanoseconds as seconds with two decimal places (e.g. `"1.50s"`).
+priv fn fmt_seconds(ns: i64) -> str {
+    let v: u64 = if ns <= 0 { 0 } else { ns.to_u64() }
+    let cs: u64 = (v + 5_000_000) / 10_000_000
+    let whole: u64 = cs / 100
+    let frac: u64 = cs % 100
+    if frac < 10 { "${whole}.0${frac}s" } else { "${whole}.${frac}s" }
+}
+
+/// One-line description of a video channel's keyframe spacing.
+pub fn VideoReport.summary(r: VideoReport) -> str {
+    let bare: str = if r.bare_idrs > 0 { ", ${r.bare_idrs} without parameter sets" } else { "" }
+    if r.has_seconds {
+        "video ${r.path}: ${codec_name(r.codec)}, ${r.frames} frames, ${r.keyframes} keyframes${bare}, gap median ${r.median_frames} frames (${fmt_seconds(r.median_ns)}), max ${r.max_frames} frames (${fmt_seconds(r.max_ns)})"
+    } else {
+        "video ${r.path}: ${codec_name(r.codec)}, ${r.frames} frames, ${r.keyframes} keyframes${bare}, gap median ${r.median_frames} frames, max ${r.max_frames} frames"
+    }
+}
+
+/// Whether this channel's largest keyframe gap is over 2 seconds.
+pub fn VideoReport.slow(r: VideoReport) -> bool { r.has_seconds && r.max_ns > 2_000_000_000 }
+
+/// Binary search for the first index in sorted `xs` with `xs[i] >= target`.
+priv fn lower_bound_i64(xs: [i64], target: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, xs.len)
+    while lo < hi { let mid: u64 = (lo + hi) / 2; if xs[mid] < target { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+/// Computes keyframe spacing for every video channel in `p`.
+/// Returns an empty list immediately if no schema has a video frame field.
+pub fn Part.video_report(p: Part) -> Vec<VideoReport> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Refused } {
+    let has_any: bool = false
+    for s in p.o.schemas { if s.role == READINGS && s.clocks > 0 && s.has_video_frame().is_some() { has_any = true; break } }
+    if !has_any { return [] }
+    let kit: Kit = Kit.new()
+    defer kit.shut()
+    let out: Vec<VideoReport> = []
+    let seen: Set<(u32, str)> = Set.new()
+    for i in 0..p.o.schemas.len() {
+        let s: view Schema = p.o.schemas[i]
+        if s.role != READINGS || s.clocks == 0 { continue }
+        let .Some(v) = s.has_video_frame() else { continue }
+        if !seen.insert((s.recording, s.path.clone())) { continue }
+        let .Some((chans, codec)) = part_video_info(p, s, v, mut kit)? else { continue }
+        let clock_name: str = s.fields[0].name.clone()
+        let has_seconds: bool = s.fields[0].unit == UNIX || s.fields[0].unit == ELAPSED
+        let is_marked: bool = chans_marked(p, chans, v.mark)
+        let frame_times: Vec<i64> = []
+        let keys: Vec<(u64, i64)> = []
+        let bare_idrs: u64 = 0
+        if is_marked {
+            let key_times: Vec<i64> = []
+            for ch in chans {
+                let x: view Schema = p.o.schemas[ch]
+                if x.clocks == 0 { continue }
+                let .Some(clock) = x.find_clock(clock_name) else { continue }
+                let frame_c: Option<u64> = x.find(v.frame)
+                let key_c: Option<u64> = x.find(v.mark)
+                if frame_c.is_none() && key_c.is_none() { continue }
+                for b in p.by_channel[ch] {
+                    let k: Block = p.o.blocks[b]
+                    if k.still { continue }
+                    let g: Page = p.page(k, false, mut kit)?
+                    errdefer kit.shut_page(g)
+                    if frame_c is .Some(fc) {
+                        let has: Vec<u8> = p.reals(mut g, fc, mut kit)?
+                        let tl: Loaded = p.pull(mut g, [clock], [], false, mut kit)?
+                        for r in 0..k.rows.to_u64() {
+                            if has.len() > 0 && has[r] == 0 { continue }
+                            frame_times.push(kit.bit_u64(tl, 0, r).to_i64())
+                        }
+                        kit.free(tl)
+                    }
+                    if key_c is .Some(kc) {
+                        let kl: Loaded = p.pull(mut g, [clock, kc], [], false, mut kit)?
+                        let top: u64 = kl.tops[1]
+                        for r in 0..k.rows.to_u64() {
+                            if number_in(kit, kl, top, r) is .Some(yes) {
+                                if yes == 1 { key_times.push(kit.bit_u64(kl, 0, r).to_i64()) }
+                            }
+                        }
+                        kit.free(kl)
+                    }
+                    kit.shut_page(g)
+                }
+            }
+            frame_times.sort()
+            key_times.sort()
+            key_times.dedup()
+            for kt in key_times {
+                let idx: u64 = lower_bound_i64(frame_times, kt)
+                if idx < frame_times.len() && frame_times[idx] == kt { keys.push((idx, kt)) }
+            }
+            // For H.264/H.265 streams with few keyframes or large gaps, check if later IDR frames lack parameter sets.
+            let check_bare: bool = (codec == H264 || codec == H265) && (keys.len() <= 1 || (keys.len() >= 2 && {
+                let big: bool = false
+                for j in 1..keys.len() { if keys[j].1 - keys[j - 1].1 > 2_000_000_000 { big = true; break } }
+                big
+            }))
+            if check_bare {
+                for ch in chans {
+                    let x: view Schema = p.o.schemas[ch]
+                    if x.clocks == 0 { continue }
+                    let .Some(fc) = x.find(v.frame) else { continue }
+                    for b in p.by_channel[ch] {
+                        let k: Block = p.o.blocks[b]
+                        if k.still { continue }
+                        let g: Page = p.page(k, false, mut kit)?
+                        errdefer kit.shut_page(g)
+                        let l: Loaded = p.pull(mut g, [fc], [], false, mut kit)?
+                        let top: u64 = l.tops[0]
+                        let valid: [u8] = kit.at(l.bits[top].valid)
+                        for r in 0..k.rows.to_u64() {
+                            if valid.len > 0 && valid[r] == 0 { continue }
+                            if kit.packed(l, top, r) is .Some(buf) { if frame_is_bare_idr(codec, buf, v.json) { bare_idrs += 1 } }
+                        }
+                        kit.done(move g, move l)
+                    }
+                }
+            }
+        } else {
+            let all_frames: Vec<(i64, bool)> = []
+            for ch in chans {
+                let x: view Schema = p.o.schemas[ch]
+                if x.clocks == 0 { continue }
+                let .Some(clock) = x.find_clock(clock_name) else { continue }
+                let .Some(fc) = x.find(v.frame) else { continue }
+                for b in p.by_channel[ch] {
+                    let k: Block = p.o.blocks[b]
+                    if k.still { continue }
+                    let g: Page = p.page(k, false, mut kit)?
+                    errdefer kit.shut_page(g)
+                    let l: Loaded = p.pull(mut g, [clock, fc], [], false, mut kit)?
+                    let top: u64 = l.tops[1]
+                    let valid: [u8] = kit.at(l.bits[top].valid)
+                    for r in 0..k.rows.to_u64() {
+                        if valid.len > 0 && valid[r] == 0 { continue }
+                        let t: i64 = kit.bit_u64(l, 0, r).to_i64()
+                        let is_k: bool = false
+                        if knows(codec) {
+                            if kit.packed(l, top, r) is .Some(buf) {
+                                if frame_is_keyframe(codec, buf, v.json) { is_k = true }
+                                else if frame_is_bare_idr(codec, buf, v.json) { bare_idrs += 1 }
+                            }
+                        }
+                        all_frames.push((t, is_k))
+                    }
+                    kit.done(move g, move l)
+                }
+            }
+            all_frames.sort_by { a, b => a.0.cmp(b.0) }
+            for idx in 0..all_frames.len() {
+                frame_times.push(all_frames[idx].0)
+                if all_frames[idx].1 { keys.push((idx, all_frames[idx].0)) }
+            }
+        }
+        let n_frames: u64 = frame_times.len()
+        let n_keys: u64 = keys.len()
+        let f_gaps: Vec<u64> = []
+        let t_gaps: Vec<i64> = []
+        if n_keys >= 2 {
+            for j in 1..n_keys {
+                f_gaps.push(keys[j].0 - keys[j - 1].0)
+                let dt: i64 = keys[j].1 - keys[j - 1].1
+                t_gaps.push(if dt > 0 { dt } else { 0 })
+            }
+        } else if n_keys == 1 && n_frames > 1 {
+            let tail_f: u64 = (n_frames - 1) - keys[0].0
+            let tail_t: i64 = frame_times[n_frames - 1] - keys[0].1
+            f_gaps.push(tail_f)
+            t_gaps.push(if tail_t > 0 { tail_t } else { 0 })
+        } else if n_keys == 0 && n_frames > 1 {
+            f_gaps.push(n_frames)
+            let span_t: i64 = frame_times[n_frames - 1] - frame_times[0]
+            t_gaps.push(if span_t > 0 { span_t } else { 0 })
+        }
+        let (med_f, max_f): (u64, u64) = (0, 0)
+        let (med_ns, max_ns): (i64, i64) = (0, 0)
+        if f_gaps.len() > 0 {
+            f_gaps.sort()
+            t_gaps.sort()
+            let m: u64 = f_gaps.len()
+            med_f = if m % 2 == 1 { f_gaps[m / 2] } else { (f_gaps[m / 2 - 1] + f_gaps[m / 2]) / 2 }
+            max_f = f_gaps[m - 1]
+            med_ns = if m % 2 == 1 { t_gaps[m / 2] } else { (t_gaps[m / 2 - 1] + t_gaps[m / 2]) / 2 }
+            max_ns = t_gaps[m - 1]
+        }
+        out.push(VideoReport { path: s.path.clone(), codec, frames: n_frames, keyframes: n_keys, bare_idrs, median_frames: med_f, max_frames: max_f, has_seconds, median_ns: med_ns, max_ns })
+    }
+    out
 }

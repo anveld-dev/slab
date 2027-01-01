@@ -1,0 +1,533 @@
+/// Tests for Foxglove/ROS compressed video, keyframe spacing reports, and `slab.index`.
+namespace slab
+
+// ---- Test video frames (strict keyframes vs non-keyframes for all 5 codecs) ----
+
+priv fn v_h264(key: bool, tag: u8) -> Vec<u8> {
+    if key { [0u8, 0, 1, 0x67, 0x42, 0, 0x1E, 0, 0, 1, 0x65, 0x88, tag] }
+    else { [0u8, 0, 1, 0x41, 0x9A, tag] }
+}
+
+priv fn v_h265(key: bool, tag: u8) -> Vec<u8> {
+    if key { [0u8, 0, 1, 0x42, 1, 9, 0, 0, 1, 0x26, 1, tag] }
+    else { [0u8, 0, 1, 0x02, 1, tag] }
+}
+
+priv fn v_av1(key: bool, tag: u8) -> Vec<u8> {
+    let b: Vec<u8> = if key {
+        [0x12u8, 0, 0x0A, 0x0A, 0, 0, 0, 2, 0xAF, 0xFF, 0x9F, 0xFF, 0x30, 8, 0x32, 0x14, 0x10, 0, 0xC0, 0, 0, 2, 0x80, 0, 0, 0x0A, 5, 0x76, 0xA4, 0xD6, 0x2F, 0x1F, 0xFA, 0x1E, 0x3C, 0xD8]
+    } else {
+        [0x12u8, 0, 0x32, 0x12, 0x30, 3, 0xC0, 0x80, 0, 0, 6, 0xC0, 0, 0, 2, 0x80, 0, 0, 0x80, 0, 0x99, 0x10]
+    }
+    b.push(tag)
+    b
+}
+
+priv fn v_vp9(key: bool, tag: u8) -> Vec<u8> {
+    if key { [0x82u8, 0x49, 0x83, 0x42, 0, 0x13, 0xF0, 0x0E, 0xF6, tag] }
+    else { [0x86u8, 0x49, 0x83, 0x42, 0, 0x13, 0xF0, 0x0E, 0xF6, tag] }
+}
+
+priv fn v_vp8(key: bool, tag: u8) -> Vec<u8> {
+    if key { [0u8, 0, 0, 0x9D, 1, 0x2A, 1, 0, 1, 0, tag] }
+    else { [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, tag] }
+}
+
+priv fn v_frame(codec_str: str, key: bool, tag: u8) -> Vec<u8> {
+    match codec_str {
+        "h264" => v_h264(key, tag),
+        "h265" | "hevc" => v_h265(key, tag),
+        "av1" => v_av1(key, tag),
+        "vp9" => v_vp9(key, tag),
+        _ => v_vp8(key, tag),
+    }
+}
+
+// ---- Minimal Protobuf / CDR / JSON / MCAP builders ----
+
+priv fn pb_var(mut b: Vec<u8>, tag: u64, v: u64) { push_varint(mut b, tag << 3); push_varint(mut b, v) }
+priv fn pb_len(mut b: Vec<u8>, tag: u64, x: [u8]) { push_varint(mut b, (tag << 3) | 2); push_varint(mut b, x.len); b.push_bytes(x) }
+priv fn pb_str(mut b: Vec<u8>, tag: u64, s: str) { pb_len(mut b, tag, std.bytes.of_str(s)) }
+
+priv fn pb_field(name: str, num: u64, ftype: u64, type_name: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    pb_str(mut b, 1, name)
+    pb_var(mut b, 3, num)
+    pb_var(mut b, 4, 1)
+    pb_var(mut b, 5, ftype)
+    if type_name != "" { pb_str(mut b, 6, type_name) }
+    b
+}
+
+priv fn fds_foxglove_cv() -> Vec<u8> {
+    let ts_msg: Vec<u8> = []
+    pb_str(mut ts_msg, 1, "Timestamp")
+    pb_len(mut ts_msg, 2, pb_field("seconds", 1, 3, ""))
+    pb_len(mut ts_msg, 2, pb_field("nanos", 2, 5, ""))
+    let ts_file: Vec<u8> = []
+    pb_str(mut ts_file, 1, "google/protobuf/timestamp.proto")
+    pb_str(mut ts_file, 2, "google.protobuf")
+    pb_len(mut ts_file, 4, ts_msg)
+    pb_str(mut ts_file, 12, "proto3")
+
+    let cv_msg: Vec<u8> = []
+    pb_str(mut cv_msg, 1, "CompressedVideo")
+    pb_len(mut cv_msg, 2, pb_field("timestamp", 1, 11, ".google.protobuf.Timestamp"))
+    pb_len(mut cv_msg, 2, pb_field("frame_id", 2, 9, ""))
+    pb_len(mut cv_msg, 2, pb_field("data", 3, 12, ""))
+    pb_len(mut cv_msg, 2, pb_field("format", 4, 9, ""))
+    let cv_file: Vec<u8> = []
+    pb_str(mut cv_file, 1, "foxglove/CompressedVideo.proto")
+    pb_str(mut cv_file, 2, "foxglove")
+    pb_str(mut cv_file, 3, "google/protobuf/timestamp.proto")
+    pb_len(mut cv_file, 4, cv_msg)
+    pb_str(mut cv_file, 12, "proto3")
+
+    let fds: Vec<u8> = []
+    pb_len(mut fds, 1, ts_file)
+    pb_len(mut fds, 1, cv_file)
+    fds
+}
+
+priv fn pb_cv_msg(sec: u64, frame_id: str, data: [u8], fmt: str) -> Vec<u8> {
+    let ts: Vec<u8> = []
+    if sec != 0 { pb_var(mut ts, 1, sec) }
+    let b: Vec<u8> = []
+    pb_len(mut b, 1, ts)
+    if frame_id != "" { pb_str(mut b, 2, frame_id) }
+    if data.len > 0 { pb_len(mut b, 3, data) }
+    if fmt != "" { pb_str(mut b, 4, fmt) }
+    b
+}
+
+priv fn cdr_pad4(mut b: Vec<u8>) { while b.len() % 4 != 0 { b.push(0) } }
+priv fn cdr_str(mut b: Vec<u8>, s: str) { cdr_pad4(mut b); let raw: [u8] = std.bytes.of_str(s); b.push_u32_le((raw.len + 1).to_u32()); b.push_bytes(raw); b.push(0) }
+priv fn cdr_bytes(mut b: Vec<u8>, data: [u8]) { cdr_pad4(mut b); b.push_u32_le(data.len.to_u32()); b.push_bytes(data) }
+
+priv fn cdr_fg_cv_msg(sec: i32, nsec: u32, frame_id: str, data: [u8], fmt: str) -> Vec<u8> {
+    let b: Vec<u8> = [0u8, 1, 0, 0]
+    b.push_u32_le(sec.to_u32())
+    b.push_u32_le(nsec)
+    cdr_str(mut b, frame_id)
+    cdr_bytes(mut b, data)
+    cdr_str(mut b, fmt)
+    b
+}
+
+priv fn cdr_ros_ci_msg(sec: i32, nsec: u32, frame_id: str, fmt: str, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0u8, 1, 0, 0]
+    b.push_u32_le(sec.to_u32())
+    b.push_u32_le(nsec)
+    cdr_str(mut b, frame_id)
+    cdr_str(mut b, fmt)
+    cdr_bytes(mut b, data)
+    b
+}
+
+priv fn json_cv_msg(sec: u64, frame_id: str, data: [u8], fmt: str) -> Vec<u8> {
+    let b64: str = std.enc.base64_str(data, .Standard)
+    std.bytes.of_str("{\"timestamp\":{\"sec\":$sec,\"nsec\":0},\"frame_id\":\"$frame_id\",\"data\":\"$b64\",\"format\":\"$fmt\"}")
+}
+
+priv fn def_fg_pb() -> Definition { Definition { name: "foxglove.CompressedVideo", encoding: "protobuf", data: fds_foxglove_cv() } }
+priv fn def_fg_ros2() -> Definition { Definition { name: "foxglove_msgs/msg/CompressedVideo", encoding: "ros2msg", data: std.bytes.of_str("builtin_interfaces/Time timestamp\nstring frame_id\nuint8[] data\nstring format\n===\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n") } }
+priv fn def_fg_json() -> Definition { Definition { name: "foxglove.CompressedVideo", encoding: "jsonschema", data: std.bytes.of_str("{\"title\":\"foxglove.CompressedVideo\",\"type\":\"object\"}") } }
+priv fn def_ros_ci() -> Definition { Definition { name: "sensor_msgs/msg/CompressedImage", encoding: "ros2msg", data: std.bytes.of_str("std_msgs/Header header\nstring format\nuint8[] data\n===\nMSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n===\nMSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n") } }
+
+priv fn mcap_rec(mut out: Vec<u8>, op: u8, body: [u8]) { out.push(op); out.push_u64_le(body.len); out.push_bytes(body) }
+priv fn mcap_msg_rec(mut out: Vec<u8>, ch: u16, seq: u32, lt: i64, pt: i64, data: [u8]) {
+    let b: Vec<u8> = []
+    b.push_u16_le(ch); b.push_u32_le(seq); b.push_u64_le(lt.to_u64()); b.push_u64_le(pt.to_u64()); b.push_bytes(data)
+    mcap_rec(mut out, 5, b)
+}
+
+priv fn finish_mcap(move f: Vec<u8>) -> Vec<u8> {
+    let crc: u32 = std.hash.crc32(f)
+    let end: Vec<u8> = []; end.push_u32_le(crc)
+    mcap_rec(mut f, 15, end)
+    let foot: Vec<u8> = Vec.filled(20, 0u8)
+    mcap_rec(mut f, 2, foot)
+    f.push_bytes([0x89u8, 77, 67, 65, 80, 0x30, 13, 10])
+    f
+}
+
+priv fn tidy_mem(raw: [u8], remark: bool) -> Vec<u8> needs { std.tasks.Tasks, Mem } fails { Damaged, Unsupported, Refused } {
+    let w: Writer = Writer.new(42, 8)
+    tidy(raw, open(raw)?, remark, mut w)?
+    w.close()?
+    w.take()
+}
+
+// ---- Tests ----
+
+test "all Foxglove and ROS schemas and codecs tidy, mark keyframes, clip in middle, and round-trip MCAP" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let codecs: [str; 5] = ["h264", "h265", "vp8", "vp9", "av1"]
+        let schemas: [str; 4] = ["fg_pb", "fg_ros2", "fg_json", "ros_ci"]
+        for sc in schemas {
+            for co in codecs {
+                let d: Definition = match sc {
+                    "fg_pb" => def_fg_pb(),
+                    "fg_ros2" => def_fg_ros2(),
+                    "fg_json" => def_fg_json(),
+                    _ => def_ros_ci(),
+                }
+                let enc: str = match sc { "fg_pb" => "protobuf", "fg_json" => "json", _ => "cdr" }
+                let mcap: Vec<u8> = slab.mcap.opening()
+                slab.mcap.definition_record(1, d.name, d.encoding, d.data, mut mcap)
+                slab.mcap.channel_record(1, 1, "/cam", enc, [], mut mcap)
+                // 6 frames: keyframes at 0 (t=0s) and 3 (t=300ms); P-frames at 1,2,4,5
+                for i in 0u64..6 {
+                    let is_k: bool = i == 0 || i == 3
+                    let t: i64 = (i * 100_000_000).to_i64()
+                    let frame: Vec<u8> = v_frame(co, is_k, i.to_u8())
+                    let payload: Vec<u8> = match sc {
+                        "fg_pb" => pb_cv_msg(i, "cam", frame, co),
+                        "fg_ros2" => cdr_fg_cv_msg(i.to_i32(), 0, "cam", frame, co),
+                        "fg_json" => json_cv_msg(i, "cam", frame, co),
+                        _ => cdr_ros_ci_msg(i.to_i32(), 0, "cam", co, frame),
+                    }
+                    mcap_msg_rec(mut mcap, 1, i.to_u32(), t, t, payload)
+                }
+                let raw_mcap: Vec<u8> = finish_mcap(move mcap)
+
+                // Import MCAP -> Slab
+                let w: Writer = Writer.new(11, 8)
+                let imp: slab.mcap.Imported = slab.mcap.import(raw_mcap, "run", mut w)?
+                w.close()?
+                let imported: Vec<u8> = w.take()
+                assert imp.messages == 6 && imp.bad == 0 && check(imported)?.perfect()
+
+                // Tidy once -> marks keyframes with slab:is_keyframe
+                let t1: Vec<u8> = tidy_mem(imported, false)?
+                let o1: Opened = open(t1)?
+                assert check(t1)?.perfect() && marked(o1, "/cam", 0, SLAB_KEYFRAME) && !marked(o1, "/cam", 0, KEYFRAME)
+                assert wrong_marks(t1, o1)? == 0
+
+                // Tidy twice (remark=false and remark=true) -> stays clean, no duplicate mark channels
+                let t2: Vec<u8> = tidy_mem(t1, false)?
+                let o2: Opened = open(t2)?
+                assert wrong_marks(t2, o2)? == 0 && marked(o2, "/cam", 0, SLAB_KEYFRAME)
+                let mark_chs: u64 = 0
+                for s in o2.schemas { if s.is_own_marks() { mark_chs += 1 } }
+                assert mark_chs == 1
+
+                let t3: Vec<u8> = tidy_mem(t1, true)?
+                let o3: Opened = open(t3)?
+                assert wrong_marks(t3, o3)? == 0 && marked(o3, "/cam", 0, SLAB_KEYFRAME)
+
+                // Clip in the middle (at frame 4, t=400ms) must start at keyframe 3 (t=300ms) and have 2 frames
+                let ps: Vec<Part> = [Part.new(t1.clone())?]
+                defer close_all(move ps)
+                let n: Name = Name { app: "mcap", recording: "run", path: "/cam", field: "", is_layout: false }
+                let .Some(c) = clip(ps, n, LOGGED, 400_000_000, true)? else { assert false; return }
+                assert c.codec == codec_called(co) && c.rows.n == 2 && c.rows.time(0) == 300_000_000 && c.rows.time(1) == 400_000_000
+
+                // video_at (zero-copy fast path) matches
+                let kit: Kit = Kit.new()
+                defer kit.shut()
+                match video_at(ps, n, LOGGED, 400_000_000, true, mut kit)? {
+                    .InPlace(f) => { assert f.codec == codec_called(co) && f.frames.n == 2; let Film { frames: s, .. } = move f; Series.done(move s, mut kit) },
+                    .Copied(cc) => { assert cc.codec == codec_called(co) && cc.rows.n == 2 },
+                    .Empty => { assert false },
+                }
+
+                // Memory.shot / Memory.clip matches
+                {
+                    let mem: Memory = Memory.load([Part.new(t1.clone())?])?
+                    defer { let _ = Memory.close(move mem) }
+                    let vf: slab.video.VideoFields = video_fields_for(mem.parts, n)
+                    let vid: u64 = mem.find(n.at(vf.frame), LOGGED, false)?
+                    let mc: Option<Clip> = if mem.shot(vid, 400_000_000)? is .Some(sh) { .Some(mem.copied(sh)) } else { mem.clip(vid, 400_000_000)? }
+                    assert mc is .Some(mclip) && mclip.codec == codec_called(co) && mclip.rows.n == 2 && mclip.rows.time(0) == 300_000_000
+                }
+
+                // MCAP round-trip from tidied file: exact same messages, NO slab:is_keyframe channel leaked
+                let back_mcap: Vec<u8> = exported(ps)?
+                let bw: Writer = Writer.new(21, 8)
+                let ir: slab.mcap.Imported = slab.mcap.import(back_mcap, "run", mut bw)?
+                bw.close()?
+                let back_slab: Vec<u8> = bw.take()
+                assert ir.messages == 6 && ir.rows == 0 && check(back_slab)?.perfect()
+                let cmp_parts: Vec<Part> = []
+                defer close_all(move cmp_parts)
+                cmp_parts.push(Part.new(imported)?)
+                cmp_parts.push(Part.new(move back_slab)?)
+                for s in cmp_parts[1].o.schemas { assert !s.is_own_marks() && s.find(SLAB_KEYFRAME).is_none() }
+                // Compare original imported Slab vs re-imported MCAP Slab: identical!
+                assert compare_parts(cmp_parts, 1, Terms.new())?.same()
+            }
+        }
+    }
+}
+
+test "mixed JPEG, PNG, unknown format, and multiple video channels" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let mcap: Vec<u8> = slab.mcap.opening()
+        let d_ci: Definition = def_ros_ci()
+        let d_fg: Definition = def_fg_pb()
+        slab.mcap.definition_record(1, d_ci.name, d_ci.encoding, d_ci.data, mut mcap)
+        slab.mcap.definition_record(2, d_fg.name, d_fg.encoding, d_fg.data, mut mcap)
+        slab.mcap.channel_record(1, 1, "/cam/jpeg", "cdr", [], mut mcap)
+        slab.mcap.channel_record(2, 1, "/cam/png", "cdr", [], mut mcap)
+        slab.mcap.channel_record(3, 1, "/cam/unknown", "cdr", [], mut mcap)
+        slab.mcap.channel_record(4, 1, "/cam/h264", "cdr", [], mut mcap)
+        slab.mcap.channel_record(5, 2, "/cam/hevc", "protobuf", [], mut mcap)
+        for i in 0u64..4 {
+            let t: i64 = (i * 500_000_000).to_i64()
+            let is_k: bool = i == 0 || i == 2
+            // Even if unknown format carries valid H.264 bytes, Slab must NEVER guess from bytes!
+            mcap_msg_rec(mut mcap, 1, i.to_u32(), t, t, cdr_ros_ci_msg(i.to_i32(), 0, "c", "rgb8; jpeg compressed bgr8", [0xFFu8, 0xD8, 0xFF, 0xD9]))
+            mcap_msg_rec(mut mcap, 2, i.to_u32(), t, t, cdr_ros_ci_msg(i.to_i32(), 0, "c", "png", [0x89u8, 80, 78, 71]))
+            mcap_msg_rec(mut mcap, 3, i.to_u32(), t, t, cdr_ros_ci_msg(i.to_i32(), 0, "c", "my_custom_codec", v_h264(true, i.to_u8())))
+            mcap_msg_rec(mut mcap, 4, i.to_u32(), t, t, cdr_ros_ci_msg(i.to_i32(), 0, "c", "h264", v_h264(is_k, i.to_u8())))
+            mcap_msg_rec(mut mcap, 5, i.to_u32(), t, t, pb_cv_msg(i, "c", v_h265(is_k, i.to_u8()), "h265"))
+        }
+        let w: Writer = Writer.new(12, 8)
+        let _ = slab.mcap.import(finish_mcap(move mcap), "mix", mut w)?
+        w.close()?
+        let tidied: Vec<u8> = tidy_mem(w.take(), false)?
+        let o: Opened = open(tidied)?
+        assert !marked(o, "/cam/jpeg", 0, SLAB_KEYFRAME)
+        assert !marked(o, "/cam/png", 0, SLAB_KEYFRAME)
+        assert !marked(o, "/cam/unknown", 0, SLAB_KEYFRAME)
+        assert marked(o, "/cam/h264", 0, SLAB_KEYFRAME)
+        assert marked(o, "/cam/hevc", 0, SLAB_KEYFRAME)
+
+        let ps: Vec<Part> = [Part.new(tidied.clone())?]
+        defer close_all(move ps)
+        // Video report lists ONLY /cam/h264 and /cam/hevc (not jpeg, png, or unknown)
+        let reps: Vec<VideoReport> = ps[0].video_report()?
+        assert reps.len() == 2
+        assert reps[0].path == "/cam/h264" && reps[0].codec == H264 && reps[0].frames == 4 && reps[0].keyframes == 2 && reps[0].median_frames == 2 && reps[0].max_frames == 2 && !reps[0].slow()
+        assert reps[1].path == "/cam/hevc" && reps[1].codec == H265 && reps[1].frames == 4 && reps[1].keyframes == 2 && !reps[1].slow()
+
+        // Rerun export of tidied Foxglove/ROS file must NOT include slab:is_keyframe
+        let dir = std.r#test.TempDir.with_prefix("slab_rrd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let rrd_path: str = dir.join("out.rrd")?
+        let _ = slab.rrd.export(ps, rrd_path)?
+        let rw: Writer = Writer.new(13, 8)
+        let _ = slab.rrd.import(whole_file(rrd_path)?, mut rw)?
+        rw.close()?
+        let ro: Opened = open(rw.take())?
+        for s in ro.schemas { assert !s.is_own_marks() && s.find(SLAB_KEYFRAME).is_none() }
+    }
+}
+
+test "damaged frames and non-standalone frames are never keyframes" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        // IDR without SPS is NOT a keyframe; truncated frames are NOT keyframes; corrupt JSON/base64 is NOT a keyframe.
+        let mcap: Vec<u8> = slab.mcap.opening()
+        let d_json: Definition = def_fg_json()
+        slab.mcap.definition_record(1, d_json.name, d_json.encoding, d_json.data, mut mcap)
+        slab.mcap.channel_record(1, 1, "/cam_bad", "json", [], mut mcap)
+        mcap_msg_rec(mut mcap, 1, 0, 0, 0, json_cv_msg(0, "c", v_h264(true, 0), "h264"))
+        // IDR without SPS
+        mcap_msg_rec(mut mcap, 1, 1, 100_000_000, 100_000_000, json_cv_msg(1, "c", [0u8, 0, 1, 0x65, 9], "h264"))
+        // Invalid base64
+        mcap_msg_rec(mut mcap, 1, 2, 200_000_000, 200_000_000, std.bytes.of_str("{\"data\":\"!!!not-base64!!!\",\"format\":\"h264\"}"))
+        // Broken JSON
+        mcap_msg_rec(mut mcap, 1, 3, 300_000_000, 300_000_000, std.bytes.of_str("{not json"))
+        let w: Writer = Writer.new(14, 8)
+        let _ = slab.mcap.import(finish_mcap(move mcap), "bad", mut w)?
+        w.close()?
+        let tidied: Vec<u8> = tidy_mem(w.take(), false)?
+        let p: Part = Part.new(tidied)?
+        defer Part.close(move p)
+        let reps: Vec<VideoReport> = p.video_report()?
+        assert reps.len() == 1 && reps[0].frames == 4 && reps[0].keyframes == 1
+    }
+}
+
+test "info and tidy report keyframe spacing and warn when max gap > 2s" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let dir = std.r#test.TempDir.with_prefix("slab_info")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mcap: Vec<u8> = slab.mcap.opening()
+        let d_fg: Definition = def_fg_ros2()
+        slab.mcap.definition_record(1, d_fg.name, d_fg.encoding, d_fg.data, mut mcap)
+        slab.mcap.channel_record(1, 1, "/slow_cam", "cdr", [], mut mcap)
+        // Keyframes at t=0s, t=1s, t=4s (gaps: 1s and 3s -> max 3.00s > 2s)
+        for i in 0u64..5 {
+            let is_k: bool = i == 0 || i == 1 || i == 4
+            let t: i64 = (i * 1_000_000_000).to_i64()
+            mcap_msg_rec(mut mcap, 1, i.to_u32(), t, t, cdr_fg_cv_msg(i.to_i32(), 0, "c", v_h264(is_k, i.to_u8()), "h264"))
+        }
+        let w: Writer = Writer.new(15, 8)
+        let _ = slab.mcap.import(finish_mcap(move mcap), "slow", mut w)?
+        w.close()?
+        let raw_path: str = dir.join("raw.slab")?
+        let tidy_path: str = dir.join("tidy.slab")?
+        std.sys.Fs.write(raw_path, w.take())?
+
+        let p1: Part = Part.load(raw_path)?
+        defer Part.close(move p1)
+        let r1: Vec<VideoReport> = p1.video_report()?
+        assert r1.len() == 1 && r1[0].summary().contains("video /slow_cam: h264, 5 frames, 3 keyframes") && r1[0].summary().contains("max 3 frames (3.00s)") && r1[0].slow()
+
+        let _ = p1.tidy(tidy_path.clone(), 44, false)?
+        let p2: Part = Part.load(tidy_path)?
+        defer Part.close(move p2)
+        let r2: Vec<VideoReport> = p2.video_report()?
+        assert r2.len() == 1 && r2[0].summary().contains("video /slow_cam: h264, 5 frames, 3 keyframes") && r2[0].slow()
+    }
+}
+
+test "bare H.264 and H.265 IDR frames without parameter sets are counted and reported, never marked" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let dir = std.r#test.TempDir.with_prefix("slab_bare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mcap: Vec<u8> = slab.mcap.opening()
+        let d_fg: Definition = def_fg_pb()
+        slab.mcap.definition_record(1, d_fg.name, d_fg.encoding, d_fg.data, mut mcap)
+        slab.mcap.channel_record(1, 1, "/cam_h264", "protobuf", [], mut mcap)
+        slab.mcap.channel_record(2, 1, "/cam_h265", "protobuf", [], mut mcap)
+        // Frame 0 has SPS+IDR; frames 1 and 2 are bare IDRs (no SPS); frame 3 is a P-frame.
+        let bare_h264: Vec<u8> = [0u8, 0, 1, 0x65, 0x88, 1]
+        let bare_h265: Vec<u8> = [0u8, 0, 1, 0x26, 1, 1]
+        let frames_264: Vec<Vec<u8>> = [v_h264(true, 0), bare_h264.clone(), bare_h264.clone(), v_h264(false, 3)]
+        let frames_265: Vec<Vec<u8>> = [v_h265(true, 0), bare_h265.clone(), bare_h265.clone(), v_h265(false, 3)]
+        for i in 0u64..4 {
+            let t: i64 = (i * 1_000_000_000).to_i64()
+            mcap_msg_rec(mut mcap, 1, i.to_u32(), t, t, pb_cv_msg(i, "c", frames_264[i], "h264"))
+            mcap_msg_rec(mut mcap, 2, i.to_u32(), t, t, pb_cv_msg(i, "c", frames_265[i], "h265"))
+        }
+        let w: Writer = Writer.new(16, 8)
+        let _ = slab.mcap.import(finish_mcap(move mcap), "bare", mut w)?
+        w.close()?
+        let raw_bytes: Vec<u8> = w.take()
+        let raw_path: str = dir.join("raw.slab")?
+        let tidy_path: str = dir.join("tidy.slab")?
+        std.sys.Fs.write(raw_path, raw_bytes)?
+
+        let p0: Part = Part.load(raw_path)?
+        defer Part.close(move p0)
+        let r0: Vec<VideoReport> = p0.video_report()?
+        assert r0.len() == 2
+        assert r0[0].summary().contains("video /cam_h264: h264, 4 frames, 1 keyframes, 2 without parameter sets") && r0[0].slow() && r0[0].bare_idrs == 2
+        assert r0[1].summary().contains("video /cam_h265: h265, 4 frames, 1 keyframes, 2 without parameter sets") && r0[1].slow() && r0[1].bare_idrs == 2
+
+        let _ = p0.tidy(tidy_path.clone(), 45, false)?
+        let p: Part = Part.load(tidy_path)?
+        defer Part.close(move p)
+        assert p.wrong_marks()? == 0
+        let reps: Vec<VideoReport> = p.video_report()?
+        assert reps.len() == 2 && reps[0].keyframes == 1 && reps[0].bare_idrs == 2 && reps[1].keyframes == 1 && reps[1].bare_idrs == 2
+    }
+}
+
+test "tidying Rerun video produces identical bytes and Rerun mark metadata" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        let w: Writer = Writer.new(9, 8)
+        let _ = w.record(Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+        let c: Schema = Schema.new("/cam"); c.field(CODEC, "", .U32)
+        let s: Schema = on_t("/cam"); s.field(FRAME, "", .Bytes)
+        let ch_c: u32 = w.describe(c)?
+        let ch_s: u32 = w.describe(s)?
+        let _ = w.add(ch_c, [col(.U32, [H264])])?
+        let ts: Vec<u64> = []
+        let fs: Column = Column.new(.Bytes)
+        for i in 0u64..6 { ts.push(i * 100); fs.push_blob(v_h264(i % 3 == 0, i.to_u8())) }
+        let _ = w.add(ch_s, [col(.I64, ts), move fs])?
+        w.close()?
+        let raw: Vec<u8> = w.take()
+        let t1: Vec<u8> = tidy_mem(raw, false)?
+        let t2: Vec<u8> = tidy_mem(raw, false)?
+        assert t1 == t2
+        let o: Opened = open(t1)?
+        let found_rerun_mark: bool = false
+        for sc in o.schemas {
+            if sc.find(KEYFRAME) is .Some(fi) {
+                found_rerun_mark = true
+                assert sc.fields[fi].notes == [("rerun:archetype", "rerun.archetypes.VideoStream"), ("rerun:component_type", "rerun.components.IsKeyframe")]
+            }
+            assert !sc.is_own_marks()
+        }
+        assert found_rerun_mark
+    }
+}
+
+test "slab.index matches slab.open on sealed recordings and survives hostile inputs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Mem } {
+        // Build a sealed recording with Foxglove video + marks + definitions.
+        let mcap: Vec<u8> = slab.mcap.opening()
+        let d_fg: Definition = def_fg_pb()
+        slab.mcap.definition_record(1, d_fg.name, d_fg.encoding, d_fg.data, mut mcap)
+        slab.mcap.channel_record(1, 1, "/cam", "protobuf", [], mut mcap)
+        for i in 0u64..10 {
+            let t: i64 = (i * 100_000_000).to_i64()
+            mcap_msg_rec(mut mcap, 1, i.to_u32(), t, t, pb_cv_msg(i, "cam", v_h264(i % 5 == 0, i.to_u8()), "h264"))
+        }
+        let w: Writer = Writer.new(77, 8)
+        let _ = slab.mcap.import(finish_mcap(move mcap), "idx", mut w)?
+        w.close()?
+        let tidied: Vec<u8> = tidy_mem(w.take(), false)?
+        let sealed: Vec<u8> = seal_front(tidied)?
+
+        let head: u64 = slab.index.head_len(sealed)?
+        let x: slab.index.Index = slab.index.read(sealed[0..head], sealed.len()) catch { slab.index.NoRecording { why } => { std.sys.Stdio.eprintln("read failed: $why"); assert false; return } }
+        let whole: Vec<u8> = unseal(sealed.clone())?
+        let o: Opened = open(whole)?
+        assert x.id == o.id && x.blocks.len() == o.blocks.len() && x.channels.len() == o.schemas.len() && x.names.len() == o.recordings.len()
+        for i in 0..x.channels.len() {
+            let a: view slab.index.Channel = x.channels[i]
+            let b: view Schema = o.schemas[i]
+            assert a.path == b.path && a.recording == b.recording && a.first == b.first_value() && a.role == b.role && a.clocks.len() == b.clocks.to_u64() && a.fields.len() == b.fields.len()
+            let want_enc: str = if b.message is .Some(m) { m.encoding.clone() } else { "" }
+            assert a.encoding == want_enc
+            assert same_video(a.video(), b.video())
+        }
+        for i in 0..x.blocks.len() {
+            let a: slab.index.Block = x.blocks[i]
+            let b: Block = o.blocks[i]
+            assert a.at == b.at && a.seq == b.seq && a.channel == b.channel && a.rows == b.rows && a.still == b.still && a.end() == b.end()
+        }
+        assert x.under(["/cam"]).len() > 0 && x.pick(["/cam"], LOGGED, 200_000_000, 600_000_000).len() > 0
+
+        // Flip every byte of the head: every single flip must be rejected
+        for i in 0..head {
+            let bad: Vec<u8> = sealed[0..head].to_vec()
+            bad[i] = bad[i] ^ (1u8 << (i % 8).to_u8())
+            assert (try slab.index.read(bad, sealed.len())).is_err()
+        }
+        // Cut-off head and cut-off file size must be rejected
+        for n in [0u64, 1, 55, 56, head - 1] { assert (try slab.index.read(sealed[0..n], sealed.len())).is_err() }
+        assert (try slab.index.read(sealed[0..head], x.least - 1)).is_err()
+        // Unsealed file must be rejected
+        assert (try slab.index.read(whole, whole.len())).is_err()
+        // Hostile mutations with repaired head CRC must never trap
+        let seed: u64 = 12345
+        for _ in 0..500 {
+            let b: Vec<u8> = sealed[0..head].to_vec()
+            let at: u64 = 36 + next_rand(mut seed) % (head - 36)
+            b[at] = (next_rand(mut seed) & 0xFF).to_u8()
+            std.bytes.store_u32_le(mut b.items, 32, std.hash.crc32c(b[36..head]))
+            let .Ok(rx) = try slab.index.read(b, sealed.len()) else { continue }
+            for k in rx.blocks { let _ = rx.parts(k.at, k.end()) }
+        }
+    }
+}
+
+priv fn same_video(a: Option<slab.index.VideoFields>, b: Option<slab.video.VideoFields>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    x.frame == y.frame && x.codec == y.codec && x.mark == y.mark && x.json == y.json && x.rerun == y.rerun
+}
+
+test "the library and slab.index agree on what is video, for every mix of fields" {
+    let all: [str; 10] = ["VideoStream:sample", "VideoStream:codec", "VideoStream:is_keyframe", "EncodedImage:blob", "Image:buffer", "data", "format", "message:fix", "slab:is_keyframe", "x"]
+    for name in all {
+        assert slab.index.is_picture(name) == slab.video.is_picture(name)
+        assert slab.index.is_mark_field(name) == slab.video.is_mark_field(name)
+        assert slab.index.is_own_mark_field(name) == slab.video.is_own_mark_field(name)
+    }
+    for mix in 0u64..1024 {
+        let fields: Vec<str> = ["time"]
+        for i in 0..all.len() { if (mix >> i) & 1 == 1 { fields.push(all[i].clone()) } }
+        for first in 0u64..3 {
+            for encoding in ["", "json", "cdr", "protobuf"] { assert same_video(slab.index.video_fields(fields, first, encoding), slab.video.video_fields(fields, first, encoding)) }
+            for name in all { assert slab.index.is_picture_in(fields, first, name) == slab.video.is_picture_in(fields, first, name) }
+        }
+    }
+}

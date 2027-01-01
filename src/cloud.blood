@@ -146,7 +146,10 @@ fn far_one(parts: Vec<Part>, mode: str, line: str, mut kit: Kit, audit: bool, mu
         let .Some(at) = whole(q[4]) else { fail Damaged { at: 0 } }
         if more {
             let ps: Vec<Place> = []
-            for field in [FRAME, CODEC, KEYFRAME] { pick_places(places(parts, n.at(field), q[3]), 0, 0, false, .Some(at), mut ps) }
+            let v: slab.video.VideoFields = video_fields_for(parts, n)
+            pick_places(places(parts, n.at(v.frame), q[3]), 0, 0, false, .Some(at), mut ps)
+            if v.codec != v.frame { pick_places(places(parts, n.at(v.codec), q[3]), 0, 0, false, .Some(at), mut ps) }
+            pick_places(places(parts, n.at(v.mark), q[3]), 0, 0, false, .Some(at), mut ps)
             plan_places(parts, move ps, true, mut kit, mut plan)?
         }
         kit.send(parts[0], move plan)?

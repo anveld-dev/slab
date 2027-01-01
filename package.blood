@@ -6,5 +6,6 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     test_caps: [.Process]
     deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "slab.index", caps: [] }]
     ffi: .Some { value: Ffi { symbols: ["madvise", "memset", "posix_fadvise", "mallopt", "dup2", "isatty", "signal", "fcntl", "renameat2"] } }
 }

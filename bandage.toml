@@ -5,4 +5,4 @@
 ignore = ["src/lz4_block.blood", "src/lz4_shared.blood"]
 
 # Autopsy and others build on the library, so a public item that nothing here uses isn't dead.
-public_packages = ["slab"]
+public_packages = ["slab", "slab.index"]

@@ -411,8 +411,11 @@ fn hold(parts: Vec<Part>, l: Lane, twins: Vec<Lane>, n: u64, clock: str, at: u64
     let s: view Schema = p.o.schemas[l.channel]
     let r: view Recording = p.o.recordings[s.recording.to_u64()]
     let name: Name = Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: "", is_layout: false }
-    let film: Option<(str, str)> = s.film()
-    let frames: Vec<Place> = if film is .Some(x) { places(parts, name.at(x.0), clock) } else { [] }
+    let film: Option<slab.video.VideoFields> = s.video()
+    if film is .Some(v) {
+        if v.json && !is_json_video_parts(parts, name, mut kit)? { film = .None }
+    }
+    let frames: Vec<Place> = if film is .Some(x) { places(parts, name.at(x.frame), clock) } else { [] }
     let all: Vec<StillTrue> = []
     let want_f: Vec<u64> = []
     let want_c: Vec<u64> = []
@@ -442,14 +445,14 @@ fn hold(parts: Vec<Part>, l: Lane, twins: Vec<Lane>, n: u64, clock: str, at: u64
         // A picture only makes sense with those before it, back to the last keyframe.
         let from: Option<i64> = .None
         if film is .Some(v) {
-            let codec: u64 = if last_row(parts, mut kit, name.at(v.1), clock, x.from, .Any)? is .Some(h) { codec_in(h.value(parts, mut kit)?) } else { 0 }
-            if knows(codec) { from = find_keyframe(parts, mut kit, frames, codec, x.from)? }
+            let codec: u64 = if last_row(parts, mut kit, name.at(v.codec), clock, x.from, .Any)? is .Some(h) { codec_from_hit(h, parts, mut kit, v)? } else { 0 }
+            if knows(codec) { from = find_keyframe(parts, mut kit, frames, codec, x.from, v.json)? }
             if from is .Some(k) { if k < x.from { p.rows_between(l, at, k, x.from, x.file, mut kit, mut all)? } }
         }
         for i in 0..fields.len() {
             let f: view (u64, Vec<Place>) = fields[i]
             let what: view str = s.fields[f.0].name
-            if from.is_some() && (what == KEYFRAME || (if film is .Some(v) { what == v.0 } else { false })) { continue }
+            if from.is_some() && (slab.video.is_mark_field(what) || (if film is .Some(v) { what == v.frame } else { false })) { continue }
             // Nobody sees the value before the start if there's a new one right at it.
             p.still_true(parts, l, at, f.1, theirs[i], vague[i], x, .Any, mut kit, mut all)?
             // One that reaches further down isn't undone by a later one that doesn't.
@@ -667,25 +670,6 @@ fn Part.rows_between(p: Part, l: Lane, at: u64, from: i64, to: i64, file: u64, m
         for x in kit.times_in(g, t, at, from, to) { for row in x.0..x.1 { out.push(StillTrue { file, block: b, row, when: kit.bit_u64(t, 0, row).to_i64(), maybe }) } }
         kit.done(move g, move t)
     }
-}
-
-/// The field with a video's frames and the one that says how they're packed, if there are any.
-fn Schema.film(s: Schema) -> Option<(str, str)> {
-    if s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { return .Some((FRAME, CODEC)) }
-    // ROS and Foxglove both have a message like this.
-    if s.message.is_some() && s.find("data").is_some() && s.find("format").is_some() { return .Some(("data", "format")) }
-    .None
-}
-
-fn codec_in(c: Column) -> u64 {
-    if c.plots().width() > 0 { return c.number_at(0) ?? 0 }
-    if !(c.kind is .Text) || c.len() == 0 { return 0 }
-    codec_called(c.text(0))
-}
-
-/// The codec people mean by a name, or 0.
-fn codec_called(name: str) -> u64 {
-    match std.text.ascii_lower_str(name) { "h264" | "avc" | "avc1" => H264, "h265" | "hevc" => H265, "av1" => AV1, "vp8" => VP8, "vp9" => VP9, _ => 0 }
 }
 
 /// Fields that say which coordinate frame a row is about, as Rerun, ROS and Foxglove call them.

@@ -140,7 +140,9 @@ fn shots(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, slab.Mem }
         let q: Vec<str> = line.split("\t")
         if q.len() != 5 { continue }
         let .Some(at) = slab.whole(q[4]) else { continue }
-        asked.push((slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: slab.FRAME.clone(), is_layout: false }, q[3].clone(), at))
+        let base: slab.Name = slab.Name { app: q[0].clone(), recording: q[1].clone(), path: q[2].clone(), field: "", is_layout: false }
+        let v: slab.video.VideoFields = slab.video_fields_for(m.parts, base)
+        asked.push((base.at(v.frame), q[3].clone(), at))
     }
     let (sum, careful) = (0u64, 0u64)
     for go in 0..3 {

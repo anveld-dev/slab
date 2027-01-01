@@ -827,7 +827,7 @@ fn numbered_in(o: slab.Opened, lost: Vec<Vec<str>>) -> Vec<slab.Schema> {
 /// else. Which of those rows was last won't show from the IDs.
 fn numbers_clash(parts: Vec<slab.Part>) -> Vec<Vec<Vec<str>>> needs { std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let some: Vec<(u64, u64)> = []
-    for p in 0..parts.len() { for s in parts[p].o.schemas { if s.role == slab.READINGS { some.push((p, s.channel.to_u64())) } } }
+    for p in 0..parts.len() { for s in parts[p].o.schemas { if s.role == slab.READINGS && !s.is_own_marks() { some.push((p, s.channel.to_u64())) } } }
     let books: Vec<str> = [if parts[x.0].o.schemas[x.1].ids { parts[x.0].o.schemas[x.1].book() } else { "file ${x.0}" } for x in some]
     let out: Vec<Vec<Vec<str>>> = [[[] for _ in p.o.schemas] for p in parts]
     for x in slab.clashes_in(parts, some, std.Map.new(), { a, b => if books[a] == books[b] && books[a] != "" { .Never } else { .Shared } })? {
@@ -864,10 +864,12 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64, shel
         let size: u64 = 0
         while next < o.blocks.len() && size < round {
             let k: slab.Block = o.blocks[next]
+            if o.schemas[k.channel.to_u64()].is_own_marks() { next += 1; continue }
             size += std.num.max(k.end() - k.at, k.rows.to_u64() * wide[k.channel.to_u64()])
             turn.push(next)
             next += 1
         }
+        if turn.is_empty() { continue }
         let ready: Vec<Vec<u8>> = std.mem.take(mut e.done)
         let (put, made) = scope {
             let a = fork { write_all(e.d, ready) }
@@ -903,7 +905,7 @@ fn Export.add(mut e: Export, p: slab.Part, lost: Vec<Vec<str>>, round: u64, shel
     let work: Lz4Work = lz4.pop() ?? Lz4Work.new()
     for i in 0..used.len() {
         let s: view slab.Schema = every[i]
-        if used[i] != 0 || s.role != slab.READINGS { continue }
+        if used[i] != 0 || s.role != slab.READINGS || s.is_own_marks() { continue }
         let cols: Vec<slab.Column> = []
         for x in s.fields { cols.push(slab.Column.blank(x)) }
         let store: u64 = stores[s.recording.to_u64()]

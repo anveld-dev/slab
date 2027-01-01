@@ -1,0 +1,45 @@
+/// CLI tests for `slab info` and `slab tidy` keyframe spacing and bare-IDR reporting.
+namespace slab.tool
+
+test "info and tidy CLI print keyframe spacing, slow warning, and bare-IDR warning" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, slab.Mem } {
+        let dir = std.r#test.TempDir.with_prefix("slab_vcli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w: slab.Writer = slab.Writer.new(51, 8)
+        let _ = w.record(slab.Recording { app: "app", name: "run", is_layout: false, notes: [] }, .None)?
+        let sc_c: slab.Schema = slab.Schema.new("/cam")
+        sc_c.field(slab.CODEC, "", .U32)
+        let sc_v: slab.Schema = slab.Schema.new("/cam")
+        sc_v.fields.push(slab.Field.new("time", slab.UNIX, .I64))
+        sc_v.clocks = 1
+        sc_v.field(slab.FRAME, "", .Bytes)
+        let ch_c: u32 = w.describe(sc_c)?
+        let ch_v: u32 = w.describe(sc_v)?
+        let ccol: slab.Column = slab.Column.new(.U32)
+        ccol.push_bits(0x61766331)
+        let _ = w.add(ch_c, [move ccol])?
+        let tcol: slab.Column = slab.Column.new(.I64)
+        let fcol: slab.Column = slab.Column.new(.Bytes)
+        // Frame 0: SPS+IDR at 0s; frame 1: bare IDR at 1s; frame 2: P-frame at 3s -> max gap 3.00s (>2s) and 1 bare IDR.
+        tcol.push_bits(0)
+        fcol.push_blob([0u8, 0, 1, 0x67, 0x42, 0, 0x1E, 0, 0, 1, 0x65, 0x88, 0])
+        tcol.push_bits(1_000_000_000)
+        fcol.push_blob([0u8, 0, 1, 0x65, 0x88, 1])
+        tcol.push_bits(3_000_000_000)
+        fcol.push_blob([0u8, 0, 1, 0x41, 0x9A, 2])
+        let _ = w.add(ch_v, [move tcol, move fcol])?
+        w.close()?
+        let raw_path: str = dir.join("raw.slab")?
+        let tidy_path: str = dir.join("tidy.slab")?
+        std.sys.Fs.write(raw_path, w.take())?
+
+        let (rc1, out1) = said(["info", raw_path.clone()])?
+        assert rc1 == 0 && out1.contains("video /cam: h264, 3 frames, 1 keyframes, 1 without parameter sets") && out1.contains(slab.KEYFRAME_GAP_WARN) && out1.contains(slab.BARE_IDR_WARN)
+
+        let (rc2, out2) = said(["tidy", raw_path, tidy_path.clone()])?
+        assert rc2 == 0 && out2.contains("video /cam: h264, 3 frames, 1 keyframes, 1 without parameter sets") && out2.contains(slab.KEYFRAME_GAP_WARN) && out2.contains(slab.BARE_IDR_WARN)
+
+        let (rc3, out3) = said(["info", tidy_path])?
+        assert rc3 == 0 && out3.contains("video /cam: h264, 3 frames, 1 keyframes, 1 without parameter sets") && out3.contains(slab.KEYFRAME_GAP_WARN) && out3.contains(slab.BARE_IDR_WARN)
+    }
+}

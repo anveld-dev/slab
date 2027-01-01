@@ -950,7 +950,7 @@ test "tidying video keeps every name and frame, and marks the keyframes" {
                 assert check(g)?.perfect() && wrong_marks(g, open(g)?)? == bad
                 let h: Vec<u8> = tidied(f, true)?
                 let o: Opened = open(h)?
-                assert check(h)?.perfect() && wrong_marks(h, o)? == 0 && marked(o, "/cam", 0)
+                assert check(h)?.perfect() && wrong_marks(h, o)? == 0 && marked(o, "/cam", 0, KEYFRAME)
                 assert o.recordings.len() == 1 && o.recordings[0].name == "run" && o.recordings[0].app == "app"
                 let rows: u64 = 0
                 for b in o.blocks { if o.schemas[b.channel.to_u64()].find(FRAME).is_some() { rows += b.rows.to_u64() } }
@@ -1309,7 +1309,7 @@ test "long video from overlapping chunks is cut at keyframes only, and keeps the
         for remark in [false, true] {
             let g: Vec<u8> = tidied(f, remark)?
             let o: Opened = open(g)?
-            assert check(g)?.perfect() && wrong_marks(g, o)? == 0 && marked(o, "/cam", 0)
+            assert check(g)?.perfect() && wrong_marks(g, o)? == 0 && marked(o, "/cam", 0, KEYFRAME)
             let (rows, chunks) = (0u64, 0u64)
             for b in o.blocks {
                 let .Some(v) = o.schemas[b.channel.to_u64()].find(FRAME) else { continue }

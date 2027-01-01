@@ -489,7 +489,7 @@ fn Topic.settle(mut t: Topic, who: str, mut lost: Vec<(str, u64, Vec<str>)>, mut
         if f.on[0] != f.on[1] {
             f.skip = true
             let side: u64 = if f.on[0] { 0 } else { 1 }
-            if f.name == KEYFRAME { v.notes.push("Only ${letter(side)} says which pictures on $who are keyframes. Tidying works that out, so it isn't a difference.") }
+            if slab.video.is_mark_field(f.name) { v.notes.push("Only ${letter(side)} says which pictures on $who are keyframes. Tidying works that out, so it isn't a difference.") }
             else { v.add(.Missing, "The field ${f.name} on $who is only in ${letter(side)}") }
             continue
         }

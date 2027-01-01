@@ -1,0 +1,85 @@
+/// Which fields of a channel are video. Slab's library has the same in `src/video_fields.blood`. A test there checks that both always agree.
+namespace slab.index
+
+/// Rerun's names for a video frame, its codec, and its keyframe mark.
+pub const RERUN_FRAME: str = "VideoStream:sample"
+pub const RERUN_CODEC: str = "VideoStream:codec"
+pub const RERUN_MARK: str = "VideoStream:is_keyframe"
+
+/// Slab's own keyframe mark field for non-Rerun video (Foxglove, ROS 2).
+/// Never exported back to MCAP or Rerun.
+pub const SLAB_MARK: str = "slab:is_keyframe"
+
+/// Field names used by Foxglove `CompressedVideo` and ROS 2 `sensor_msgs/msg/CompressedImage`.
+pub const DATA_FIELD: str = "data"
+pub const FORMAT_FIELD: str = "format"
+pub const FIX_FIELD: str = "message:fix"
+
+/// Rerun picture and video fields, which matter more than metadata fields beside them (like codec or header).
+priv const PICTURES: [str; 3] = ["VideoStream:sample", "EncodedImage:blob", "Image:buffer"]
+
+/// Which fields of a video channel hold its frames, its codec, and its keyframe marks.
+@derive(Eq, Show)
+pub struct VideoFields {
+    pub frame: str
+    pub codec: str
+    pub mark: str
+    /// True when frames and codec are inside JSON in `message:fix`.
+    pub json: bool
+    /// True for Rerun's own `VideoStream` components.
+    pub rerun: bool
+}
+
+/// Whether `field` is a Rerun picture or video payload field by name alone.
+/// Note: `"data"` alone is NOT a picture (it appears in `std_msgs/String`, `Float64MultiArray`, `PointCloud2`, etc.);
+/// use `is_picture_in` or `Channel.is_picture` to check `"data"` in channel context (next to `"format"`).
+pub fn is_picture(field: str) -> bool {
+    PICTURES[0] == field || PICTURES[1] == field || PICTURES[2] == field
+}
+
+/// Whether `field` is a picture or video payload field in a channel whose fields are `fields` (value fields from `first`).
+pub fn is_picture_in(fields: [str], first: u64, field: str) -> bool {
+    if is_picture(field) { return true }
+    if field != DATA_FIELD || first > fields.len { return false }
+    let has_data: bool = false
+    let has_format: bool = false
+    for i in first..fields.len {
+        if fields[i] == DATA_FIELD { has_data = true }
+        else if fields[i] == FORMAT_FIELD { has_format = true }
+    }
+    has_data && has_format
+}
+
+/// Whether `field` is any keyframe mark field (Rerun's or Slab's own).
+pub fn is_mark_field(field: str) -> bool { field == RERUN_MARK || field == SLAB_MARK }
+
+/// Whether `field` is Slab's own keyframe mark field (not from Rerun, and excluded from exports).
+pub fn is_own_mark_field(field: str) -> bool { field == SLAB_MARK }
+
+/// Answers which field is the frame, which the codec, and which the keyframe mark for a channel.
+/// `first` is the index of the first value field (after clocks and optional row IDs).
+/// `encoding` is the channel's message encoding (e.g. `"protobuf"`, `"cdr"`, `"json"`), or `""`.
+pub fn video_fields(fields: [str], first: u64, encoding: str) -> Option<VideoFields> {
+    if first > fields.len { return .None }
+    let has_rerun: bool = false
+    let has_data: bool = false
+    let has_format: bool = false
+    let has_fix: bool = false
+    for i in first..fields.len {
+        let f: view str = fields[i]
+        if f == RERUN_FRAME || f == RERUN_MARK { has_rerun = true }
+        else if f == DATA_FIELD { has_data = true }
+        else if f == FORMAT_FIELD { has_format = true }
+        else if f == FIX_FIELD { has_fix = true }
+    }
+    if has_rerun {
+        return .Some(VideoFields { frame: RERUN_FRAME, codec: RERUN_CODEC, mark: RERUN_MARK, json: false, rerun: true })
+    }
+    if has_data && has_format {
+        return .Some(VideoFields { frame: DATA_FIELD, codec: FORMAT_FIELD, mark: SLAB_MARK, json: false, rerun: false })
+    }
+    if encoding == "json" && has_fix {
+        return .Some(VideoFields { frame: FIX_FIELD, codec: FIX_FIELD, mark: SLAB_MARK, json: true, rerun: false })
+    }
+    .None
+}

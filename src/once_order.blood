@@ -734,7 +734,7 @@ fn doubt_carried(parts: Vec<Part>, lanes: Vec<Lane>, kits: Kits, kin: Kin, clock
         for i in mine { carried_in(parts, lanes, kits, kin, all[i], i, clock, mut rows)? }
         let s: view Schema = lanes[all[mine[0]].lane].to
         // Of these it takes more than the last row.
-        let odd: bool = s.film().is_some() || s.fields.any({ f => names_frame(f.name) })
+        let odd: bool = s.video().is_some() || s.fields.any({ f => names_frame(f.name) })
         let (sure, may): (Vec<bool>, Vec<bool>) = ([false for _ in rows], [odd for _ in rows])
         for f in 0..rows[0].has.len() {
             let at: i64 = std.i64.MIN
