@@ -128,13 +128,16 @@ fn Opened.path_index(o: Opened) -> (Map<str, u64>, Vec<Vec<u64>>, Set<str>) {
     let by_path: Map<str, u64> = Map.new()
     let path_channels: Vec<Vec<u64>> = []
     let clear_paths: Set<str> = Set.new()
-    for i in 0..o.schemas.len() {
-        let s: view Schema = o.schemas[i]
-        if s.role != READINGS { continue }
-        if by_path.lookup(s.path) is .Some(at) { path_channels[at].push(i) } else { let at: u64 = path_channels.len(); by_path.insert(s.path.clone(), at); path_channels.push([i]) }
-        if s.find(CLEAR).is_some() { let _ = clear_paths.insert(s.path.clone()) }
-    }
+    for i in 0..o.schemas.len() { o.schemas[i].index_as(i, mut by_path, mut path_channels, mut clear_paths) }
     (move by_path, move path_channels, move clear_paths)
+}
+
+/// Adds channel `i` to those, if it's one that answers questions about a path.
+@inline(always)
+fn Schema.index_as(s: Schema, i: u64, mut by_path: Map<str, u64>, mut path_channels: Vec<Vec<u64>>, mut clear_paths: Set<str>) {
+    if s.role != READINGS { return }
+    if by_path.lookup(s.path) is .Some(at) { path_channels[at].push(i) } else { let at: u64 = path_channels.len(); by_path.insert(s.path.clone(), at); path_channels.push([i]) }
+    if s.find(CLEAR).is_some() { let _ = clear_paths.insert(s.path.clone()) }
 }
 
 fn Part.reindex_paths(mut p: Part) {
@@ -176,12 +179,62 @@ fn Part.of(move fd: Source, move data: Vec<u8>, move o: Opened, move front: Fron
     Part { front: move front, fd: move fd, data: move data, o: move o, told: move told, by_channel: move by_channel, by_path: move by_path, path_channels: move path_channels, clear_paths: move clear_paths, clears, long, known_lost: 0, only_packs: false, blurred, cut: Map.new(), shorter: 0, sealed }
 }
 
-/// A file still being written: no index yet, so the caller says which blocks to read.
-pub fn Part.live(move fd: std.os.Fd, id: u64, schemas: Vec<Schema>) -> Part {
-    let o: Opened = Opened { id, schemas: schemas.clone(), recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
-    let (by_path, path_channels, clear_paths) = o.path_index()
-    let clears: bool = !clear_paths.is_empty()
-    Part { front: Front.empty(), fd: Source.file(move fd), data: [], o: move o, told: [], by_channel: [], by_path: move by_path, path_channels: move path_channels, clear_paths: move clear_paths, clears, long: 0, known_lost: 0, only_packs: false, blurred: false, cut: Map.new(), shorter: 0, sealed: false }
+/// A file still being written: no index yet, so the caller says which blocks to read. `schemas` are the channels so far,
+/// see `learn` for those that come later and for what's refused.
+pub fn Part.live(move fd: std.os.Fd, id: u64, schemas: Vec<Schema>) -> Part needs { std.os.Libc, Mem } fails { Refused } {
+    let o: Opened = Opened { id, schemas: [], recordings: [], blocks: [], ranges: [], clean: false, lost: 0, lost_blocks: 0, good_header: true, walked: 0 }
+    let p: Part = Part.with(Source.file(move fd), [], move o)
+    p.learn(schemas, []) catch { Refused { why } => { Part.close(move p); fail Refused { why } } }
+    p
+}
+
+/// Tells a file that's still being written about channels and recordings that came later. Blocks are for the caller.
+///
+/// `schemas` go on where the channels so far stop, in the order of the file. Those it has already can be among them if
+/// they're the same, so all that a `Tail` knows will do. One that stood in for a lost channel, without any fields, can
+/// turn out to have some. `recordings` are all of them from the first on, as they're called by now. If there are fewer
+/// than before, the rest stay as they were. What they claim is held against the blocks there are now, so it's worth
+/// telling them again once the last one is there.
+///
+/// If anything is wrong, nothing changes.
+pub fn Part.learn(mut p: Part, schemas: Vec<Schema>, recordings: Vec<Recording>) fails { Refused } {
+    p.can_learn(schemas, recordings)?
+    let had: u64 = p.o.schemas.len()
+    let changed: bool = false
+    for s in schemas {
+        let n: u64 = s.channel.to_u64()
+        if n < had { if p.o.schemas[n] != s { p.o.schemas[n] = s.clone(); changed = true }; continue }
+        s.index_as(n, mut p.by_path, mut p.path_channels, mut p.clear_paths)
+        if s.blurs() { p.blurred = true }
+        p.by_channel.push([])
+        p.o.schemas.push(s.clone())
+    }
+    if changed { p.reindex_paths(); p.blurred = p.o.blurred() }
+    p.clears = !p.clear_paths.is_empty()
+
+    p.o.recordings = std.mem.take(mut p.told)
+    for i in 0..recordings.len() { if i < p.o.recordings.len() { p.o.recordings[i] = recordings[i].clone() } else { p.o.recordings.push(recordings[i].clone()) } }
+    p.o.name_all()
+    p.told = p.o.recordings.clone()
+    p.o.settle_claims(.None)
+}
+
+/// Refuses what `learn` can't take.
+fn Part.can_learn(p: Part, schemas: Vec<Schema>, recordings: Vec<Recording>) fails { Refused } {
+    if p.sealed || p.shorter > 0 { fail Refused { why: "only a file that's still being written can get more channels" } }
+    if recordings.len() > MAX_GAP.to_u64() { fail Refused { why: "over a million recordings" } }
+    let had: u64 = p.o.schemas.len()
+    let next: u64 = had
+    let least: u64 = 0
+    for s in schemas {
+        let n: u64 = s.channel.to_u64()
+        if n > next { fail Refused { why: "channel $n can't come before channel $next" } }
+        if n < least { fail Refused { why: "channel $n is there twice, or too late" } }
+        least = n + 1
+        if n >= had { next += 1 } else if p.o.schemas[n] == s { continue } else if !p.o.schemas[n].fields.is_empty() { fail Refused { why: "channel $n is another one already" } }
+        if n > MAX_GAP.to_u64() || s.recording >= MAX_GAP { fail Refused { why: "over a million channels or recordings" } }
+        if !s.sound() && !(s.fields.is_empty() && s.clocks == 0 && !s.ids) { fail Refused { why: "channel $n doesn't say what's in it in a way that can be right" } }
+    }
 }
 
 /// For tests that damage a file in memory.

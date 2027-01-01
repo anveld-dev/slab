@@ -43,7 +43,9 @@ pub fn Schema.sure(s: Schema, clock: str) -> Sure {
 }
 
 /// Whether anything in a file is in doubt. About rows with a clock, "" only matters once they lose it.
-fn Opened.blurred(o: Opened) -> bool { o.schemas.any({ s => s.note(MAYBE).is_some() || (if s.note(UNORDERED) is .Some(x) { s.clocks == 0 || x != ONLY_STILL } else { false }) }) }
+fn Opened.blurred(o: Opened) -> bool { o.schemas.any({ s => s.blurs() }) }
+
+fn Schema.blurs(s: Schema) -> bool { s.note(MAYBE).is_some() || (if s.note(UNORDERED) is .Some(x) { s.clocks == 0 || x != ONLY_STILL } else { false }) }
 
 /// What `UNORDERED` says on a channel with a clock if rows of different moments aren't in the order they were recorded in,
 /// and that's all. Nobody goes by that, unless a copy leaves out its last clock.

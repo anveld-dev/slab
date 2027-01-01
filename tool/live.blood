@@ -295,7 +295,7 @@ fn times(name: str, mut v: Vec<u64>) -> str {
 
 /// Asks 60 questions a second: ten seconds of four fields from a random channel, at a random
 /// moment in history or at the live edge, and a zoomed-out view of everything.
-fn scrub(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, sent_to: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, g: Log, id: u64, path: str, speed: u64) -> Report needs { std.os.Libc, std.sys.Clock, slab.Mem } fails { std.os.Errno, slab.Damaged } {
+fn scrub(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, sent_to: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, g: Log, id: u64, path: str, speed: u64) -> Report needs { std.os.Libc, std.sys.Clock, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
     let r: Report = blank()
     let past: Vec<u64> = []; let edge: Vec<u64> = []; let wide: Vec<u64> = []; let film: Vec<u64> = []
     let from_disk: u64 = 0
@@ -306,7 +306,7 @@ fn scrub(s: std.sync.Shared<std.sync.Mutex<slab.store.Store>>, sent_to: std.sync
     if is_done(s) { return r }
     let shapes: Vec<slab.Schema> = []
     for c in 0..SENSORS + 3 { let k: slab.Schema = schema(c); k.channel = c.to_u32(); shapes.push(k) }
-    let file: slab.Part = slab.Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, id, shapes)
+    let file: slab.Part = slab.Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, id, shapes)?
     defer slab.Part.close(move file)
     let kit: slab.Kit = slab.Kit.new()
     loop {
@@ -377,7 +377,7 @@ pub fn record(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     scope {
         let f = fork { feed(s, sent, g, kinds, secs, speed) }
         let k = fork { keep(s, id, out, channels, budget, sync_ms * 1_000_000) }
-        let q = fork { try { if quiet { blank() } else { scrub(s, sent, g, id, out, speed)? } } catch { std.os.Errno { .. } | slab.Damaged { .. } => { let bad: Report = blank(); bad.wrong = 1; bad.lines = "  THE READER FAILED"; bad } } }
+        let q = fork { try { if quiet { blank() } else { scrub(s, sent, g, id, out, speed)? } } catch { std.os.Errno { .. } | slab.Damaged { .. } | slab.Refused { .. } => { let bad: Report = blank(); bad.wrong = 1; bad.lines = "  THE READER FAILED"; bad } } }
         let rf: Report = std.tasks.Task.join(move f).ok() ?? stopped()
         let rk: Report = std.tasks.Task.join(move k).ok() ?? stopped()
         let rq: Report = std.tasks.Task.join(move q).ok() ?? stopped()
