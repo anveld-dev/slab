@@ -752,7 +752,7 @@ pub fn save(parts: Vec<slab.Part>, to: str) -> Saved needs { std.tasks.Tasks, st
     let done: Saved = Saved { bytes: 0, messages: 0, rows: 0, told: 0, repeats: 0, unused: 0, mixed: 0 }
     let selected: Vec<u64> = slab.capture_inputs(parts)?
     let n: u64 = 0
-    for i in selected { for s in parts[i].o.schemas { if s.role != slab.DEFINITIONS && !is_extra(s) { n += 1 } } }
+    for i in selected { for s in parts[i].o.schemas { if s.role != slab.DEFINITIONS && !is_extra(s) && !s.is_own_marks() { n += 1 } } }
     // Better now than after comparing them all. The first is number 0.
     if n > 0 { let _ = small(n - 1)? }
     let once: Once = Once.of(parts, selected)?
@@ -819,7 +819,7 @@ fn Clocks.of(parts: Vec<slab.Part>) -> Clocks {
         let first: i64 = std.i64.MAX
         for p in parts {
             for s in p.o.schemas {
-                if s.role != slab.READINGS || p.o.recordings[s.recording.to_u64()].is_layout || is_extra(s) { continue }
+                if s.role != slab.READINGS || p.o.recordings[s.recording.to_u64()].is_layout || is_extra(s) || s.is_own_marks() { continue }
                 for k in 0..s.clocks.to_u64() {
                     if s.fields[k].unit != unit { continue }
                     for b in p.by_channel[s.channel.to_u64()] { if p.o.range(p.o.blocks[b], k) is .Some(r) { first = std.num.min(first, r.1.to_i64()) } }
@@ -900,7 +900,7 @@ fn Origins.of(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once) -> Origins 
     for i in selected {
         let o: view slab.Opened = parts[i].o
         for j in 0..o.recordings.len() {
-            if !o.schemas.any({ s => s.recording.to_u64() == j && s.role != slab.DEFINITIONS && !is_extra(s) }) { x.silent.push(o.recordings[j].clone()) }
+            if !o.schemas.any({ s => s.recording.to_u64() == j && s.role != slab.DEFINITIONS && !is_extra(s) && !s.is_own_marks() }) { x.silent.push(o.recordings[j].clone()) }
         }
     }
     x
@@ -910,7 +910,7 @@ fn Origins.of(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once) -> Origins 
 fn Origins.unsaid(x: Origins, parts: Vec<slab.Part>, selected: Vec<u64>) -> bool {
     x.silent.any({ r => !r.is_layout && r.for_copy(x.doubts.about(r)).loss() != "" && !selected.any({ i =>
         let o: view slab.Opened = parts[i].o
-        o.schemas.any({ s => s.role != slab.DEFINITIONS && !is_extra(s) && o.recordings[s.recording.to_u64()].same_run(r) })
+        o.schemas.any({ s => s.role != slab.DEFINITIONS && !is_extra(s) && !s.is_own_marks() && o.recordings[s.recording.to_u64()].same_run(r) })
     }) })
 }
 
@@ -929,7 +929,7 @@ fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, m
     for i in selected {
         let p: view slab.Part = parts[i]
         for s in p.o.schemas {
-            if s.role == slab.DEFINITIONS || is_extra(s) { continue }
+            if s.role == slab.DEFINITIONS || is_extra(s) || s.is_own_marks() { continue }
             let r: view slab.Recording = p.o.recordings[s.recording.to_u64()]
             let _ = from.insert((r.app.clone(), r.name.clone()))
             if s.message.is_none() { done.told += 1 }
@@ -985,7 +985,7 @@ fn plan(parts: Vec<slab.Part>, selected: Vec<u64>, once: Once, clocks: Clocks, m
     let of: u64 = key_id.len()
     for i in selected {
         for s in parts[i].o.schemas {
-            if s.role == slab.DEFINITIONS || s.message.is_some() || is_extra(s) { continue }
+            if s.role == slab.DEFINITIONS || s.message.is_some() || is_extra(s) || s.is_own_marks() { continue }
             of += 1
             out.push(json_line(origins.recording(i, parts[i].o, s), i, once.channel(i, s), clocks, small(out.len())?, small(of)?))
         }

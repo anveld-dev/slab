@@ -225,7 +225,7 @@ fn add_loss(mut all: Vec<Loss>, path: str, field: str, rows: u32) {
 fn Part.without(mut p: Part, k: Block, harm: Vec<u64>, mut lost: Vec<Loss>) -> Option<Block> fails { Refused } {
     let s: Schema = p.o.schemas[k.channel.to_u64()].clone()
     let first: u64 = s.first_value()
-    if s.role != READINGS || harm[0] < first || s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { return .None }
+    if s.role != READINGS || harm[0] < first || s.has_video_frame().is_some() || s.video_mark().is_some() { return .None }
     // Without all of the fields there's no putting a message together, so its fix is no use.
     let fix: Option<u64> = if s.message.is_some() { s.find(FIX) } else { .None }
     let stay: Vec<u64> = [i for i in 0..s.fields.len() if !harm.contains(i) && fix != .Some(i)]

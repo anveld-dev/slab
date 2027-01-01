@@ -6,8 +6,8 @@ pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, st
     if !(a[0] == "check" || a[0] == "repair" || a[0] == "tidy" || a[0] == "front" || a[0] == "info") { return .None }
     if a[0] == "info" && slab.is_web(a[1]) {
         let far: slab.Part = slab.Part.far(a[1])?
-        info(far.o)
-        slab.Part.close(move far)
+        defer slab.Part.close(move far)
+        info(far)?
         return .Some(0)
     }
     let r: slab.Remains = slab.Remains.open(a[1])?
@@ -22,7 +22,7 @@ pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, st
     let was: u64 = r.size
     let p: slab.Part = slab.Remains.part(move r)
     defer slab.Part.close(move p)
-    if a[0] == "info" { info(p.o); return .Some(0) }
+    if a[0] == "info" { info(p)?; return .Some(0) }
     if a[0] == "repair" {
         let missing: u64 = p.o.lost_blocks
         let left: slab.Left = p.leave_bad()?
@@ -34,6 +34,11 @@ pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, st
     if slab.bench.tools.unsure_part(p, a[1]) is .Some(why) { std.sys.Stdio.eprintln(why) }
     let r: slab.Tidied = p.tidy(a[2], std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0), remark)?
     std.sys.Stdio.eprintln("${p.o.blocks.len()} chunks, $was bytes -> ${r.chunks} chunks, ${r.size} bytes, ${r.rows} rows")
+    if a[0] == "tidy" && p.o.schemas.any({ s => s.role == slab.READINGS && s.clocks > 0 && s.video().is_some() }) {
+        let done: slab.Part = slab.Part.load(a[2])?
+        defer slab.Part.close(move done)
+        print_video_reports(done)?
+    }
     .Some(0)
 }
 
@@ -44,8 +49,24 @@ fn check(f: slab.Remains) -> u8 needs { std.sys.Stdio, std.os.Libc, std.tasks.Ta
     if r.perfect() { 0 } else { 1 }
 }
 
-/// What's in it, going by the index.
-fn info(o: slab.Opened) needs { std.sys.Stdio } {
+/// Prints keyframe spacing for every video channel in `p`.
+fn print_video_reports(p: slab.Part) needs { std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let reports: Vec<slab.VideoReport> = p.video_report()?
+    if reports.is_empty() { return }
+    let slow: bool = false
+    let bare: bool = false
+    for vr in reports {
+        std.sys.Stdio.eprintln(vr.summary())
+        if vr.slow() { slow = true }
+        if vr.bare_idrs > 0 { bare = true }
+    }
+    if slow { std.sys.Stdio.eprintln(slab.KEYFRAME_GAP_WARN) }
+    if bare { std.sys.Stdio.eprintln(slab.BARE_IDR_WARN) }
+}
+
+/// What's in it, going by the index, plus keyframe spacing for video channels.
+fn info(p: slab.Part) needs { std.sys.Stdio, std.os.Libc, slab.Mem } fails { std.os.Errno, slab.Damaged, slab.Refused } {
+    let o: view slab.Opened = p.o
     if o.schemas.len() == 0 { return }
     let rows: Vec<u64> = Vec.filled(o.schemas.len(), 0u64)
     let chunks: Vec<u64> = Vec.filled(o.schemas.len(), 0u64)
@@ -69,4 +90,5 @@ fn info(o: slab.Opened) needs { std.sys.Stdio } {
     if out.len() > 0 {
         std.sys.Stdio.eprintln(std.text.from_utf8_slice(out.view_range(0, out.len() - 1)) catch { _ => "" })
     }
+    print_video_reports(p)?
 }

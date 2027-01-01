@@ -1,0 +1,578 @@
+/// The index of a finished Slab recording, read from its first bytes alone.
+///
+/// Needs only `std` and bytes: no C, no files, no clocks, no TLS. It never looks at messages, and it
+/// treats the bytes as hostile: everything is checked before use, and nothing here can trap or hold
+/// more than `RAW_MOST` unpacked bytes.
+///
+/// Format: sealed Slab v1 (`features == 1`, see `catalog.blood` and `front.blood` in Slab).
+namespace slab.index
+
+/// Why some bytes aren't the beginning of a finished recording.
+@derive(Eq, Show)
+pub struct NoRecording { pub why: str }
+
+/// One block of messages. Its bytes are `at..end` of the file before it was sealed, and `Index.places` says where they are now.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub channel: u32, pub rows: u32, pub still: bool, pub at: u64, pub seq: u64, pub dir: u32, pub body: u32, pub small: u32, pub first: i64, pub last: i64
+    /// Where the limits of its clocks start in `Index.limits`.
+    priv limits: u64
+}
+pub fn Block.end(b: Block) -> u64 { b.at + BLOCK_HEADER + b.dir.to_u64() + b.body.to_u64() }
+
+/// `clocks` are the names of its first fields. A channel without one holds things that don't change. `first` is the first field that is neither a clock
+/// nor an id. `role` is 0 for readings. `encoding` is the message encoding (e.g. `"protobuf"`, `"cdr"`, `"json"`), or `""`.
+@derive(Eq, Show)
+pub struct Channel { pub path: str, pub recording: u32, pub clocks: Vec<str>, pub fields: Vec<str>, pub first: u64, pub role: u8, pub encoding: str }
+
+/// Video field names for this channel, if it is a readings channel with a known video layout.
+pub fn Channel.video(c: Channel) -> Option<VideoFields> {
+    if c.role != 0 { return .None }
+    video_fields(c.fields, c.first, c.encoding)
+}
+
+/// Whether `field` is a picture or video payload field on this channel (`data` only when `format` is also present).
+pub fn Channel.is_picture(c: Channel, field: str) -> bool {
+    if c.role != 0 { return false }
+    is_picture_in(c.fields, c.first, field)
+}
+
+/// The field that a channel is about: its picture, or else the first one that isn't a clock.
+pub fn Channel.about(c: Channel) -> str {
+    for want in PICTURES {
+        for i in c.first..c.fields.len() { if c.fields[i] == want { return want.clone() } }
+    }
+    if c.is_picture(DATA_FIELD) { return DATA_FIELD.clone() }
+    c.fields.get_cloned(c.first) ?? ""
+}
+
+/// `layout` is how a viewer shows things, which isn't a recording.
+@derive(Eq, Show)
+pub struct Name { pub name: str, pub layout: bool }
+
+/// Bytes `lo..hi` from before sealing are at `at` now, counting from the start of the packs (unpacked).
+@derive(Copy)
+pub struct Extent { pub lo: u64, pub hi: u64, pub at: u64 }
+
+/// 64 KB of small things, perhaps packed. `sum` is the CRC-32C of its bytes in the file.
+@derive(Copy)
+pub struct Pack { pub at: u64, pub len: u64, pub packed: bool, pub sum: u32 }
+
+pub struct Index {
+    /// The file's own random number, which every block repeats.
+    pub id: u64
+    /// Bytes of the head (header + catalog + folded channel indexes), which is all this was read from.
+    pub head: u64
+    /// The file has to have at least so many bytes.
+    pub least: u64
+    pub channels: Vec<Channel>
+    pub names: Vec<Name>
+    pub blocks: Vec<Block>
+    pub extents: Vec<Extent>
+    pub packs: Vec<Pack>
+    /// Unpacked length of the packs (`0..soft` in `Extent.at`).
+    pub soft: u64
+    /// File offset where the packs end and bulk columns begin.
+    pub packed: u64
+    priv limits: Vec<Option<(i64, i64)>>
+}
+
+/// Where something is in the file.
+@derive(Copy, Eq, Ord, Show)
+pub struct Place { pub from: u64, pub len: u64 }
+
+/// Heads have 4 to 40 KB. One of 100,000 blocks has a few MB.
+pub const HEAD_MOST: u64 = 8_388_608
+pub const PACK: u64 = 65_536
+pub const BLOCK_HEADER: u64 = 40
+pub const CATALOG: u64 = 44
+priv const RAW_MOST: u64 = 67_108_864
+/// What the format itself allows for packs.
+priv const SOFT_MOST: u64 = 67_108_864
+priv const FILE_HEADER: u64 = 32
+priv const MAX_ROWS: u64 = 1_000_000
+priv const EXTRA_ROLE: u8 = 1
+priv const EXTRA_MESSAGE: u8 = 2
+
+priv fn no_record(why: str) -> NoRecording { NoRecording { why: why.clone() } }
+priv fn broken(what: str) -> NoRecording { NoRecording { why: "its index is damaged: $what" } }
+
+/// How many bytes from the start of the file cover the header and compressed catalog, from the first 44 bytes.
+pub fn catalog_len(b: [u8]) -> u64 fails { NoRecording } {
+    let magic: [u8; 8] = [0x89, 83, 76, 65, 66, 13, 10, 26]
+    if b.len < CATALOG || b[0..8] != magic[0..8] { fail no_record("it isn't a Slab recording") }
+    if std.hash.crc32c(b[0..28]) != std.bytes.load_u32_le(b, 28) { fail broken("its first bytes have the wrong checksum") }
+    if std.bytes.load_u16_le(b, 8) != 1 { fail no_record("it's a Slab recording of version ${std.bytes.load_u16_le(b, 8)}, and this knows version 1") }
+    let features: u32 = std.bytes.load_u32_le(b, 12)
+    if features & 1 == 0 { fail no_record("it's a Slab recording without its index at the front. `slab tidy` makes one with it") }
+    if features != 1 { fail no_record("it's a Slab recording that needs a newer reader") }
+    let z_len: u64 = std.bytes.load_u32_le(b, 36).to_u64()
+    let full: u64 = std.bytes.load_u32_le(b, 40).to_u64()
+    let end: u64 = CATALOG + z_len
+    if full > RAW_MOST { fail no_record("its catalog has over $RAW_MOST bytes unpacked. Split the recording") }
+    if end > HEAD_MOST { fail no_record("its index has over $HEAD_MOST bytes. Split the recording") }
+    end
+}
+
+/// Takes values off the front of some bytes.
+priv struct Cut { at: u64, end: u64 }
+
+priv fn Cut.skip(mut c: Cut, n: u64) -> u64 fails { NoRecording } {
+    if n > c.end - c.at { fail broken("something in it ends too early") }
+    let at: u64 = c.at
+    c.at += n
+    at
+}
+priv fn Cut.byte(mut c: Cut, b: [u8]) -> u8 fails { NoRecording } { b[c.skip(1)?] }
+priv fn Cut.two(mut c: Cut, b: [u8]) -> u64 fails { NoRecording } { std.bytes.load_u16_le(b, c.skip(2)?).to_u64() }
+priv fn Cut.four(mut c: Cut, b: [u8]) -> u64 fails { NoRecording } { std.bytes.load_u32_le(b, c.skip(4)?).to_u64() }
+priv fn Cut.eight(mut c: Cut, b: [u8]) -> u64 fails { NoRecording } { std.bytes.load_u64_le(b, c.skip(8)?) }
+priv fn Cut.varint(mut c: Cut, b: [u8]) -> u64 fails { NoRecording } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let x: u64 = c.byte(b)?.to_u64()
+        if shift == 63 && x > 1 { fail broken("a number in it is too big") }
+        v |= (x & 127) << shift
+        if x < 128 { return v }
+        shift += 7
+    }
+}
+priv fn Cut.small_varint(mut c: Cut, b: [u8]) -> u32 fails { NoRecording } {
+    let x: u64 = c.varint(b)?
+    if x > std.u32.MAX.to_u64() { fail broken("a number in it is too big") }
+    x.to_u32()
+}
+priv fn Cut.text(mut c: Cut, b: [u8]) -> str fails { NoRecording } {
+    let n: u64 = c.four(b)?
+    let at: u64 = c.skip(n)?
+    std.text.from_utf8_slice(b[at..at + n]) catch { std.Malformed { .. } => { fail broken("a name in it isn't UTF-8") } }
+}
+priv fn Cut.skip_text(mut c: Cut, b: [u8]) fails { NoRecording } { let n: u64 = c.four(b)?; let _ = c.skip(n)? }
+priv fn Cut.skip_notes(mut c: Cut, b: [u8]) fails { NoRecording } { let n: u64 = c.four(b)?; for _ in 0..n { c.skip_text(b)?; c.skip_text(b)? } }
+
+@overflow(wrap)
+priv fn plus_wrap(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn unzigzag(v: u64) -> u64 { (v >> 1) ^ (0u64 - (v & 1)) }
+
+/// Bytes of a number of this kind, or 0 for texts, lists and the like. In the order of Slab's kinds.
+priv fn width(kind: u8) -> u64 fails { NoRecording } {
+    match kind { 0 | 1 | 6 => 8, 2 | 3 | 7 => 4, 4 | 8 | 13 => 2, 5 | 9 | 10 => 1, 11 | 12 | 14 | 15 | 16 | 17 => 0, _ => { fail broken("it has a kind of value that doesn't exist") } }
+}
+
+/// One folded frame of per-channel indexes.
+@derive(Copy)
+priv struct Folded { from: u64, many: u64, full: u64, at: u64, len: u64, crc: u32 }
+
+/// Parsed catalog summary before opening channel frames.
+priv struct ParsedCat {
+    id: u64
+    head: u64
+    least: u64
+    soft: u64
+    packed: u64
+    names: Vec<Name>
+    paths: Vec<str>
+    blocks_per_ch: Vec<u64>
+    lens: Vec<u64>
+    folded: Vec<Folded>
+    packs: Vec<Pack>
+    raw_used: u64
+}
+
+priv fn parse_catalog(b: [u8]) -> ParsedCat fails { NoRecording } {
+    let end: u64 = catalog_len(b)?
+    if end > b.len { fail broken("it isn't all there") }
+    let full: u64 = std.bytes.load_u32_le(b, 40).to_u64()
+    let z: Vec<u8> = Vec.with_capacity(28 + (end - 36))
+    z.push_bytes(b[0..28])
+    z.push_bytes(b[36..end])
+    if std.hash.crc32c(z) != std.bytes.load_u32_le(b, 32) { fail broken("it has the wrong checksum") }
+    let cat: Vec<u8> = std.compress.zstd.decompress(b[CATALOG..end], full) catch { _ => { fail broken("its catalog can't be unpacked") } }
+    if cat.len() != full { fail broken("its catalog has the wrong length") }
+    let c = Cut { at: 0, end: cat.len() }
+    let n_rec: u64 = c.varint(cat)?
+    if n_rec > 65_536 || n_rec > cat.len() - c.at { fail no_record("it has too many recordings") }
+    let names: Vec<Name> = Vec.with_capacity(n_rec)
+    for i in 0..n_rec {
+        let n: u64 = c.varint(cat)?
+        let at: u64 = c.skip(n)?
+        let rc = Cut { at, end: at + n }
+        if rc.four(cat)? != i { fail broken("its recordings aren't in order") }
+        let layout: bool = rc.byte(cat)? == 1
+        rc.skip_text(cat)?
+        let name: str = rc.text(cat)?
+        rc.skip_notes(cat)?
+        if rc.at != rc.end { fail broken("a recording entry is wrong") }
+        names.push(Name { name, layout })
+    }
+    let n_ch: u64 = c.varint(cat)?
+    if n_ch > cat.len() - c.at { fail broken("its catalog doesn't fit") }
+    let paths: Vec<str> = Vec.with_capacity(n_ch)
+    let blocks_per_ch: Vec<u64> = Vec.with_capacity(n_ch)
+    let lens: Vec<u64> = Vec.with_capacity(n_ch)
+    for _ in 0..n_ch {
+        let n: u64 = c.varint(cat)?
+        let at: u64 = c.skip(n)?
+        let path: str = std.text.from_utf8_slice(cat[at..at + n]) catch { std.Malformed { .. } => { fail broken("a name in it isn't UTF-8") } }
+        let recording: u64 = c.varint(cat)?
+        if recording >= n_rec { fail broken("a channel belongs to no recording") }
+        let _role: u8 = c.byte(cat)?
+        let _ends: u8 = c.byte(cat)?
+        let _counts: u64 = c.varint(cat)?
+        let blocks: u64 = c.varint(cat)?
+        let _rows: u64 = c.varint(cat)?
+        let _first: u64 = c.varint(cat)?
+        let _span: u64 = c.varint(cat)?
+        let len: u64 = c.varint(cat)?
+        paths.push(move path)
+        blocks_per_ch.push(blocks)
+        lens.push(len)
+    }
+    let (at, next): (u64, u64) = (end, 0)
+    let n_fold: u64 = c.varint(cat)?
+    if n_fold > cat.len() - c.at { fail broken("its catalog doesn't fit") }
+    let folded: Vec<Folded> = Vec.with_capacity(n_fold)
+    let raw_used: u64 = full
+    for _ in 0..n_fold {
+        let many: u64 = c.varint(cat)?
+        let flen: u64 = c.varint(cat)?
+        let crc: u32 = c.four(cat)?.to_u32()
+        if many > n_ch - next || flen > HEAD_MOST || at > HEAD_MOST - flen { fail no_record("its index has over $HEAD_MOST bytes. Split the recording") }
+        let ffull: u64 = 0
+        for i in next..next + many {
+            if lens[i] > RAW_MOST - raw_used { fail no_record("its index has over $RAW_MOST bytes unpacked. Split the recording") }
+            raw_used += lens[i]
+            ffull += lens[i]
+        }
+        folded.push(Folded { from: next, many, full: ffull, at, len: flen, crc })
+        next += many
+        at += flen
+    }
+    if next != n_ch { fail broken("its channel frames don't add up") }
+    let head: u64 = at
+    let soft: u64 = c.varint(cat)?
+    if soft > SOFT_MOST { fail broken("its packs are too big") }
+    let n_packs: u64 = (soft + PACK - 1) / PACK
+    let packs: Vec<Pack> = Vec.with_capacity(n_packs)
+    for i in 0..n_packs {
+        let said: u32 = c.four(cat)?.to_u32()
+        let crc: u32 = c.four(cat)?.to_u32()
+        let len: u64 = (said & 0x7FFF_FFFF).to_u64()
+        let whole: u64 = std.num.min(PACK, soft - i * PACK)
+        let small: bool = said & 0x8000_0000 != 0
+        if len == 0 || len > whole || (!small && len != whole) { fail broken("a pack has the wrong length") }
+        packs.push(Pack { at, len, packed: small, sum: crc })
+        at += len
+    }
+    let bulk: u64 = c.varint(cat)?
+    if c.at != c.end || bulk > std.i64.MAX.to_u64() { fail broken("its catalog has extra bytes") }
+    if bulk > std.u64.MAX - at { fail broken("its size overflows") }
+    ParsedCat { id: std.bytes.load_u64_le(b, 16), head, least: at + bulk, soft, packed: at, names, paths, blocks_per_ch, lens, folded, packs, raw_used }
+}
+
+/// How long the head of a recording is (header + catalog + all channel index frames).
+/// Needs at least `catalog_len(b)` bytes from the start of the file.
+pub fn head_len(b: [u8]) -> u64 fails { NoRecording } {
+    parse_catalog(b)?.head
+}
+
+/// Reads the index. `b` begins with the whole head, and `size` is how long the file is.
+pub fn read(b: [u8], size: u64) -> Index fails { NoRecording } {
+    let pc: ParsedCat = parse_catalog(b)?
+    if pc.head > b.len { fail broken("it isn't all there") }
+    if size < pc.least { fail no_record("it's cut short: $size bytes, and it needs ${pc.least}") }
+    let bulk: u64 = pc.least - pc.packed
+    let x = Index {
+        id: pc.id, head: pc.head, least: pc.least,
+        channels: Vec.with_capacity(pc.paths.len()),
+        names: pc.names,
+        blocks: [], extents: [], packs: pc.packs,
+        soft: pc.soft, packed: pc.packed, limits: [],
+    }
+    for f in pc.folded {
+        let z: [u8] = b[f.at..f.at + f.len]
+        if std.hash.crc32c(z) != f.crc { fail broken("one of its index frames has the wrong checksum") }
+        let plain: Vec<u8> = std.compress.zstd.decompress(z, f.full) catch { _ => { fail broken("one of its index frames can't be unpacked") } }
+        if plain.len() != f.full { fail broken("one of its index frames has the wrong length") }
+        let at: u64 = 0
+        for ch in f.from..f.from + f.many {
+            let clen: u64 = pc.lens[ch]
+            read_channel_frame(plain[at..at + clen], ch, pc.paths[ch], pc.blocks_per_ch[ch], bulk, mut x)?
+            at += clen
+        }
+    }
+    if x.channels.len() > 1 {
+        x.blocks.sort_by { a, b => a.at.cmp(b.at) }
+        x.extents.sort_by { a, b => a.lo.cmp(b.lo) }
+    }
+    let past: u64 = FILE_HEADER
+    for k in x.blocks {
+        if k.at < past || k.end() < k.at { fail broken("its blocks overlap") }
+        past = k.end()
+    }
+    past = 0
+    for e in x.extents {
+        if e.lo < past || e.hi < e.lo { fail broken("its map isn't in order") }
+        past = e.hi
+    }
+    if x.names.is_empty() { x.names.push(Name { name: "", layout: false }) }
+    x
+}
+
+priv fn read_channel_frame(b: [u8], ch: u64, expected_path: str, n: u64, bulk: u64, mut x: Index) fails { NoRecording } {
+    let c = Cut { at: 0, end: b.len }
+    let slen: u64 = c.varint(b)?
+    let sfrom: u64 = c.skip(slen)?
+    let (k, plots): (Channel, Vec<(u8, u64)>) = take_channel(b[sfrom..sfrom + slen], ch)?
+    if k.path != expected_path { fail broken("a channel doesn't match the catalog") }
+    if n > b.len { fail broken("a channel has too many blocks") }
+    let clocks: u64 = k.clocks.len()
+    let fields: u64 = k.fields.len()
+    let first_blk: u64 = x.blocks.len()
+    let was: u64 = 0
+    for _ in 0..n {
+        was = plus_wrap(was, c.varint(b)?)
+        x.blocks.push(Block { channel: ch.to_u32(), rows: 0, still: clocks == 0, at: 0, seq: was, dir: 0, body: 0, small: 0, first: 0, last: 0, limits: 0 })
+    }
+    for i in first_blk..first_blk + n {
+        let r: u32 = c.small_varint(b)?
+        if r == 0 || r.to_u64() > MAX_ROWS { fail broken("a block has the wrong row count") }
+        x.blocks[i].rows = r
+    }
+    for i in first_blk..first_blk + n { x.blocks[i].dir = c.small_varint(b)? }
+    for i in first_blk..first_blk + n { x.blocks[i].body = c.small_varint(b)? }
+    for i in first_blk..first_blk + n { x.blocks[i].small = c.small_varint(b)? }
+    was = 0
+    for i in first_blk..first_blk + n {
+        let at: u64 = plus_wrap(was, c.varint(b)?)
+        if at < was || at > std.i64.MAX.to_u64() { fail broken("a block position is wrong") }
+        x.blocks[i].at = at
+        was = x.blocks[i].end()
+    }
+    let gaps: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n { gaps.push(unzigzag(c.varint(b)?)) }
+    was = 0
+    for i in 0..n {
+        let t: u64 = plus_wrap(was, gaps[i])
+        was = plus_wrap(t, c.varint(b)?)
+        let t0: i64 = t.to_i64()
+        let t1: i64 = was.to_i64()
+        if t1 < t0 { fail broken("a block's times are backwards") }
+        x.blocks[first_blk + i].first = t0
+        x.blocks[first_blk + i].last = t1
+    }
+    if n > 0 && fields > (c.end - c.at) / n { fail broken("a block's column table doesn't fit") }
+    let codes: u64 = c.skip(n * fields)?
+    for i in 0..n {
+        x.blocks[first_blk + i].limits = x.limits.len()
+        for j in 0..fields {
+            let code: u8 = b[codes + i * fields + j]
+            let (want_code, w2): (u8, u64) = plots[j]
+            if (code & 63) != want_code || (code & 128 != 0 && w2 == 0) { fail broken("a block's column summary is wrong") }
+            if j == 0 && clocks > 0 {
+                x.limits.push(.Some((x.blocks[first_blk + i].first, x.blocks[first_blk + i].last)))
+                continue
+            }
+            let lim: Option<(i64, i64)> = .None
+            if code & 128 != 0 {
+                let p: u64 = c.skip(w2)?
+                if j < clocks {
+                    if w2 != 16 { fail broken("a clock isn't one") }
+                    lim = .Some((std.bytes.load_u64_le(b, p).to_i64(), std.bytes.load_u64_le(b, p + 8).to_i64()))
+                }
+            }
+            if j < clocks { x.limits.push(lim) }
+        }
+    }
+    let m: u64 = c.varint(b)?
+    if m > b.len { fail broken("a channel has too many extents") }
+    let lows: Vec<u64> = Vec.with_capacity(m)
+    for _ in 0..m { lows.push(c.varint(b)?) }
+    was = 0
+    let start: u64 = x.extents.len()
+    for i in 0..m {
+        let lo: u64 = plus_wrap(was, lows[i])
+        was = plus_wrap(lo, c.varint(b)?)
+        if lo > was { fail broken("an extent is backwards") }
+        x.extents.push(Extent { lo, hi: was, at: 0 })
+    }
+    was = 0
+    let total_space: u64 = x.soft + bulk
+    for i in start..start + m {
+        let e: Extent = x.extents[i]
+        e.at = plus_wrap(was, unzigzag(c.varint(b)?))
+        was = plus_wrap(e.at, e.hi - e.lo)
+        if e.hi - e.lo > total_space || e.at > total_space || was > total_space || (e.at < x.soft && was > x.soft) { fail broken("an extent doesn't fit") }
+        x.extents[i] = e
+    }
+    if c.at != c.end { fail broken("a channel index has extra bytes") }
+    x.channels.push(move k)
+}
+
+priv fn take_channel(b: [u8], own: u64) -> (Channel, Vec<(u8, u64)>) fails { NoRecording } {
+    let c = Cut { at: 0, end: b.len }
+    if c.four(b)? != own { fail broken("its channels aren't in order") }
+    let (recording, clocks): (u64, u64) = (c.four(b)?, c.four(b)?)
+    let id_flag: u8 = c.byte(b)?
+    if id_flag > 1 { fail broken("a channel has a bad id flag") }
+    let ids: u64 = if id_flag == 1 { 2 } else { 0 }
+    let k = Channel { path: c.text(b)?, recording: recording.to_u32(), clocks: [], fields: [], first: clocks + ids, role: 0, encoding: "" }
+    let n: u64 = c.four(b)?
+    if clocks > n || k.first > n { fail broken("a channel has more clocks than fields") }
+    let plots: Vec<(u8, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let (kind, name, plot_code, plot_w): (u8, str, u8, u64) = take_field(b, mut c, 1)?
+        if i < clocks { if kind != 0 { fail broken("a clock isn't one") }; k.clocks.push(name.clone()) }
+        k.fields.push(name)
+        plots.push((plot_code, plot_w * 2))
+    }
+    c.skip_notes(b)?
+    let has_msg: bool = false
+    while c.at < c.end {
+        let code: u8 = c.byte(b)?
+        let size: u64 = c.four(b)?
+        let from: u64 = c.skip(size)?
+        if code == EXTRA_ROLE {
+            if size != 1 || b[from] == 0 || k.role != 0 { fail broken("a channel has a bad role") }
+            k.role = b[from]
+        } else if code == EXTRA_MESSAGE {
+            if has_msg { fail broken("a channel has two message notes") }
+            has_msg = true
+            let mc = Cut { at: from, end: from + size }
+            let _ = mc.eight(b)?
+            let _ = mc.byte(b)?
+            k.encoding = mc.text(b)?
+            if mc.at != mc.end { fail broken("a channel message note is wrong") }
+        }
+    }
+    (move k, move plots)
+}
+
+priv fn take_field(b: [u8], mut c: Cut, depth: u64) -> (u8, str, u8, u64) fails { NoRecording } {
+    if depth > 16 { fail broken("a field is nested too deep") }
+    let kind: u8 = c.byte(b)?
+    let w: u64 = width(kind)?
+    let name: str = c.text(b)?
+    c.skip_text(b)?
+    c.skip_notes(b)?
+    if kind == 15 { let _ = c.four(b)? }
+    let (plot_code, plot_w): (u8, u64) = if w > 0 { (kind, w) } else { (11u8, 0u64) }
+    if kind >= 14 {
+        let kids: u64 = c.two(b)?
+        for i in 0..kids {
+            let (_, _, kc, kw) = take_field(b, mut c, depth + 1)?
+            if i == 0 && (kind == 14 || kind == 15) { plot_code = kc; plot_w = kw }
+        }
+    }
+    (kind, name, plot_code, plot_w)
+}
+
+/// The extent that byte `lo` from before sealing is in.
+priv fn Index.extent(x: Index, lo: u64) -> u64 {
+    let (a, z): (u64, u64) = (0, x.extents.len())
+    while a < z { let mid: u64 = (a + z) / 2; if x.extents[mid].hi <= lo { a = mid + 1 } else { z = mid } }
+    a
+}
+
+/// The first and last moment of a block by clock number `clock` of its channel, or `None` if it says nothing by that clock.
+pub fn Index.during(x: Index, k: Block, clock: u64) -> Option<(i64, i64)> { if k.still { .None } else { x.limits[k.limits + clock] } }
+
+/// Where some of the bytes from before sealing are: in the head, in a pack that has to be unpacked first, or by themselves.
+@derive(Copy, Eq, Show)
+pub enum Part { Head { at: u64, len: u64 }, Pack { pack: u64, from: u64, len: u64 }, Body { at: u64, len: u64 } }
+
+/// Where bytes `lo..hi` from before sealing are now, in their order. Added up, the parts have exactly these bytes, unless the file ends before `hi`.
+pub fn Index.parts(x: Index, lo: u64, hi: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let i: u64 = x.extent(lo)
+    while i < x.extents.len() && x.extents[i].lo < hi {
+        let e: Extent = x.extents[i]
+        let (a, z): (u64, u64) = (e.at + (std.num.max(lo, e.lo) - e.lo), e.at + (std.num.min(hi, e.hi) - e.lo))
+        if e.at >= x.soft {
+            out.push(.Body { at: a - x.soft + x.packed, len: z - a })
+        } else {
+            let at: u64 = a
+            while at < z {
+                let to: u64 = std.num.min(z, (at / PACK + 1) * PACK)
+                out.push(.Pack { pack: at / PACK, from: at % PACK, len: to - at })
+                at = to
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// What of the file has to be read for bytes `lo..hi` from before sealing, besides the head. A small thing can only be had with the 64 KB around it.
+pub fn Index.places(x: Index, lo: u64, hi: u64, mut out: Vec<Place>) {
+    for p in x.parts(lo, hi) {
+        match p {
+            .Head { .. } => {}
+            .Pack { pack, .. } => out.push(Place { from: x.packs[pack].at, len: x.packs[pack].len })
+            .Body { at, len } => out.push(Place { from: at, len })
+        }
+    }
+}
+
+/// The same places in order, without overlaps. Two with at most `gap` bytes between them are one, because a request costs more than a few bytes that
+/// nobody needs. None is longer than `most`, unless one place alone is.
+pub fn join(move all: Vec<Place>, gap: u64, most: u64) -> Vec<Place> {
+    all.sort()
+    let out: Vec<Place> = []
+    for p in all {
+        if p.len == 0 { continue }
+        if out.len() > 0 {
+            let o: Place = out[out.len() - 1]
+            let end: u64 = std.num.max(o.from + o.len, p.from + p.len)
+            if p.from <= o.from + o.len || (p.from - (o.from + o.len) <= gap && end - o.from <= most) { out[out.len() - 1].len = end - o.from; continue }
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Whether a plan for `want` takes a channel at `path`: the path itself, or anything below it.
+pub fn path_in(path: str, want: str) -> bool {
+    path == want || want.is_empty() || want == "/" || (path.starts_with(want) && (want.ends_with("/") || path.byte(want.len()) == '/'))
+}
+
+/// Every block on these paths. No paths means all of them.
+pub fn Index.under(x: Index, paths: [str]) -> Vec<u64> {
+    [i for i in 0..x.blocks.len() if paths.len == 0 || paths.any({ p => path_in(x.channels[x.blocks[i].channel.to_u64()].path, p) })]
+}
+
+/// Which blocks have what is known on these paths from `lo` to `hi` of a clock, both included. That includes the last value from before `lo`, which
+/// still counts at `lo`, and whatever never changes. No paths means all of them.
+pub fn Index.pick(x: Index, paths: [str], clock: str, lo: i64, hi: i64) -> Vec<u64> {
+    let clocks: Vec<Option<u64>> = []
+    for k in x.channels {
+        let wanted: bool = paths.len == 0
+        for p in paths { if path_in(k.path, p) { wanted = true } }
+        let own: Option<u64> = .None
+        for i in 0..k.clocks.len() { if k.clocks[i] == clock { own = .Some(i) } }
+        // Without that clock, only what never changes can be meant.
+        clocks.push(if !wanted { .None } else if k.clocks.is_empty() { .Some(0) } else { own })
+    }
+    let out: Vec<u64> = []
+    // For each channel: the block with the latest end before `lo`, and the latest start of those that go on through `lo`. Such a block has a row at its
+    // start, so the last value before `lo` is no older than that.
+    let before: Vec<Option<(i64, u64)>> = Vec.filled(x.channels.len(), .None)
+    let through: Vec<Option<i64>> = Vec.filled(x.channels.len(), .None)
+    for i in 0..x.blocks.len() {
+        let k: Block = x.blocks[i]
+        let c: u64 = k.channel.to_u64()
+        let .Some(clock) = clocks[c] else { continue }
+        if k.still { out.push(i); continue }
+        let .Some((a, z)) = x.during(k, clock) else { continue }
+        if a <= hi && z >= lo {
+            out.push(i)
+            if a <= lo { through[c] = .Some(std.num.max(a, through[c] ?? a)) }
+        } else if z < lo { if before[c] is .Some((t, _)) { if t > z { continue } }; before[c] = .Some((z, i)) }
+    }
+    for c in 0..before.len() { if before[c] is .Some((z, i)) { if through[c] is .Some(a) { if z >= a { out.push(i) } } else { out.push(i) } } }
+    out.sort()
+    out
+}

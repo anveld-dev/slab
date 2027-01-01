@@ -356,20 +356,38 @@ fn Opened.got_with(o: Opened, f: [u8], k: Block, a: u64, b: u64, mut shop: Shop)
 fn tidy_by(o: Opened, incomplete: bool, remark: bool, mut w: Writer, move q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
     for r in o.recordings { let _ = w.record(r.for_copy(incomplete), .None)? }
     let by_ch: Vec<Vec<u64>> = o.by_channel()
-    // The same video can be on several channels, because only some frames came with a mark. Without
-    // the marks, those are the same.
+    // Detect which channels hold video (Rerun always; Foxglove/ROS 2 only when codec is known).
+    let videos: Vec<Option<(slab.video.VideoFields, u64)>> = []
     let kinds: Vec<Vec<u8>> = []
-    for s in o.schemas { kinds.push(if s.clocks > 0 && s.find(FRAME).is_some() { unmarked(s).packed() } else { [] }) }
-    let (turns, doubt): (Vec<u64>, Vec<Vec<str>>) = in_turns_or_doubt(o, by_ch, get)?
+    for s in o.schemas {
+        let found: Option<(slab.video.VideoFields, u64)> = .None
+        if s.clocks > 0 {
+            if s.has_video_frame() is .Some(v) {
+                if v.rerun {
+                    let codec: u64 = codec_of(o, s.path, s.recording, v, get)?
+                    found = .Some((v.clone(), codec))
+                } else if !v.json || is_json_video_in(o, s, get)? {
+                    let codec: u64 = codec_of(o, s.path, s.recording, v, get)?
+                    if knows(codec) { found = .Some((v.clone(), codec)) }
+                }
+            }
+        }
+        kinds.push(if found is .Some((v, _)) { unmarked(s, v.mark).packed() } else { [] })
+        videos.push(move found)
+    }
+    let (turns, doubt): (Vec<u64>, Vec<Vec<str>>) = in_turns_or_doubt(o, by_ch, videos, get)?
     let groups: Vec<Vec<u64>> = [[] for _ in o.schemas]
     for d in 0..o.schemas.len() { groups[turns[d]].push(d) }
     for c in 0..o.schemas.len() {
         if turns[c] != c { continue }
-        if groups[c].len() > 1 { tidy_in_turns(o, by_ch, groups[c], mut w, mut q, get, drain)?; continue }
-        if kinds[c].len() == 0 { tidy_channel(o, by_ch[c], c.to_u32(), remark, doubt[c], mut w, mut q, get, drain)?; continue }
+        if groups[c].len() > 1 { tidy_in_turns(o, by_ch, groups[c], videos, mut w, mut q, get, drain)?; continue }
+        if kinds[c].len() == 0 { tidy_channel(o, by_ch[c], c.to_u32(), remark, doubt[c], videos, mut w, mut q, get, drain)?; continue }
         let same: Vec<u64> = []
         for d in 0..o.schemas.len() { if kinds[d] == kinds[c] { same.push(d) } }
-        if same[0] == c { tidy_video(o, by_ch, same, remark, doubt, mut w, mut q, get, drain)? }
+        if same[0] == c {
+            let .Some((v, codec)) = videos[c] else { continue }
+            tidy_video(o, by_ch, same, v, codec, remark, doubt, mut w, mut q, get, drain)?
+        }
     }
     q.finish(mut w)?
     let _ = drain(mut w).out()?
@@ -377,7 +395,7 @@ fn tidy_by(o: Opened, incomplete: bool, remark: bool, mut w: Writer, move q: Que
 
 /// Which channels have to stay in turns with others, as the first of them, and otherwise the channel itself. Video can't,
 /// because it's put together by keyframes. So for that it says on which clocks the order will be in doubt.
-fn in_turns_or_doubt(o: Opened, by_ch: Vec<Vec<u64>>, get: (Block, u64, u64) -> Got<Vec<Column>>) -> (Vec<u64>, Vec<Vec<str>>) fails { std.os.Errno, Damaged, Refused } {
+fn in_turns_or_doubt(o: Opened, by_ch: Vec<Vec<u64>>, videos: Vec<Option<(slab.video.VideoFields, u64)>>, get: (Block, u64, u64) -> Got<Vec<Column>>) -> (Vec<u64>, Vec<Vec<str>>) fails { std.os.Errno, Damaged, Refused } {
     let all: Vec<Speaker> = [Speaker { run: if o.recordings[s.recording.to_u64()].is_layout { "layout ${s.recording}" } else { "${s.recording}" }, s: s.clone(), blocks: [(i, o.blocks[i]) for i in by_ch[s.channel.to_u64()]] } for s in o.schemas]
     let bad: Vec<Clash> = clashes(all, { a, b => if o.schemas[a].ids || o.schemas[b].ids { .Never } else { .Places } }, { i, k, c => if o.range(all[i].blocks[k].1, c) is .Some(r) { .Some((r.1.to_i64(), r.2.to_i64())) } else { .None } }, { i, k, c => times_of(get(all[i].blocks[k].1, c, c + 1), all[i].s.clocks == 0, []) })?
     let up: Joined = Joined { up: [c for c in 0..o.schemas.len()] }
@@ -392,18 +410,21 @@ fn in_turns_or_doubt(o: Opened, by_ch: Vec<Vec<u64>>, get: (Block, u64, u64) -> 
     }
     let turns: Vec<u64> = [up.root(c) for c in 0..o.schemas.len()]
     let film: Vec<bool> = [false for _ in o.schemas]
-    for s in o.schemas { if s.find(FRAME).is_some() || s.find(KEYFRAME).is_some() { film[turns[s.channel.to_u64()]] = true } }
+    for s in o.schemas {
+        let ch: u64 = s.channel.to_u64()
+        if videos[ch].is_some() || s.video_mark().is_some() { film[turns[ch]] = true }
+    }
     let doubt: Vec<Vec<str>> = [[] for _ in o.schemas]
     for x in bad { if turns[x.a] == turns[x.b] && film[turns[x.a]] { add_name(mut doubt[x.a], x.clock); add_name(mut doubt[x.b], x.clock) } }
     ([if film[turns[c]] { c } else { turns[c] } for c in 0..turns.len()], move doubt)
 }
 
 /// Copies channels in the order their blocks are in, and only merges those that are next to each other.
-fn tidy_in_turns(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+fn tidy_in_turns(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, videos: Vec<Option<(slab.video.VideoFields, u64)>>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
     let to: Map<u32, u32> = Map.new()
     let order: Vec<u64> = []
     for c in channels {
-        to.insert(c.to_u32(), w.describe(o.schemas[c].as_tidied(o, by_ch[c], [], get)?)?)
+        to.insert(c.to_u32(), w.describe(o.schemas[c].as_tidied(o, by_ch[c], [], videos[c].is_some(), get)?)?)
         for bi in by_ch[c] { order.push(bi) }
     }
     order.sort()
@@ -433,7 +454,7 @@ fn tidy_in_turns(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, mut w: Wri
 
 /// A channel as it's described in the tidied file. Rows go in order of time, so if they weren't, that the last one written was
 /// the last one recorded isn't so any more. That only matters if it ever loses its clocks.
-fn Schema.as_tidied(s: Schema, o: Opened, ch_blocks: [u64], doubt: Vec<str>, get: (Block, u64, u64) -> Got<Vec<Column>>) -> Schema fails { std.os.Errno, Damaged, Refused } {
+fn Schema.as_tidied(s: Schema, o: Opened, ch_blocks: [u64], doubt: Vec<str>, is_video: bool, get: (Block, u64, u64) -> Got<Vec<Column>>) -> Schema fails { std.os.Errno, Damaged, Refused } {
     let out: Schema = s.clone()
     if s.clocks == 0 || s.ids || s.role != READINGS { return out }
     let (last, sorted): (i64, bool) = (std.i64.MIN, true)
@@ -453,25 +474,29 @@ fn Schema.as_tidied(s: Schema, o: Opened, ch_blocks: [u64], doubt: Vec<str>, get
     if !sorted {
         add_name(mut all, "")
         // Video is put in order of time whatever that does to other clocks.
-        if s.find(FRAME).is_some() { for c in 1..std.num.max(1, s.clocks.to_u64()) { add_name(mut all, s.fields[c].name) } }
+        if is_video { for c in 1..std.num.max(1, s.clocks.to_u64()) { add_name(mut all, s.fields[c].name) } }
     }
     out.note_doubt(all)
     out
 }
 
-fn unmarked(s: Schema) -> Schema {
+fn unmarked(s: Schema, mark: str) -> Schema {
     let u: Schema = s.clone()
     u.channel = 0
     u.fields.clear()
-    for i in 0..s.fields.len() { if s.find(KEYFRAME) != .Some(i) { u.fields.push(s.fields[i].clone()) } }
+    for i in 0..s.fields.len() { if s.find(mark) != .Some(i) { u.fields.push(s.fields[i].clone()) } }
     u
 }
 
-fn tidy_channel(o: Opened, ch_blocks: [u64], channel: u32, remark: bool, doubt: Vec<str>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+fn tidy_channel(o: Opened, ch_blocks: [u64], channel: u32, remark: bool, doubt: Vec<str>, videos: Vec<Option<(slab.video.VideoFields, u64)>>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
     let s: view Schema = o.schemas[channel.to_u64()]
     // Marks with nothing else are made again along with the video.
-    if remark && s.clocks > 0 && s.find(KEYFRAME).is_some() && s.fields.len() == s.first_value() + 1 && has_video(o, s) && knows(codec_of(o, s.path, s.recording, get)?) { return }
-    let to: u32 = w.describe(s.as_tidied(o, ch_blocks, doubt, get)?)?
+    if remark && s.clocks > 0 && s.fields.len() == s.first_value() + 1 {
+        if s.video_mark() is .Some(mark) {
+            if has_video_for_mark(o, s, mark, videos) { return }
+        }
+    }
+    let to: u32 = w.describe(s.as_tidied(o, ch_blocks, doubt, false, get)?)?
     let every: Vec<u64> = []
     for i in 0..s.fields.len() { every.push(i) }
     let all: Rows = Rows.blank(s.fields, every, s.clocks == 0)
@@ -488,22 +513,26 @@ fn tidy_channel(o: Opened, ch_blocks: [u64], channel: u32, remark: bool, doubt: 
     if all.n > 0 { put(mut w, mut q, to, all, s.clocks.to_u64(), drain)? }
 }
 
-fn has_video(o: Opened, s: Schema) -> bool {
-    for x in o.schemas { if x.clocks > 0 && x.path == s.path && x.recording == s.recording && x.find(FRAME).is_some() { return true } }
+fn has_video_for_mark(o: Opened, s: Schema, mark: str, videos: Vec<Option<(slab.video.VideoFields, u64)>>) -> bool {
+    for i in 0..o.schemas.len() {
+        let x: view Schema = o.schemas[i]
+        if x.clocks > 0 && x.path == s.path && x.recording == s.recording {
+            if videos[i] is .Some((v, codec)) { if v.mark == mark && knows(codec) { return true } }
+        }
+    }
     false
 }
 
 /// Merges the video on these channels, which are the same but for their marks.
-fn tidy_video(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, remark: bool, doubt: Vec<Vec<str>>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
-    let s: Schema = unmarked(o.schemas[channels[0]])
-    let codec: u64 = codec_of(o, s.path, s.recording, get)?
+fn tidy_video(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, v: slab.video.VideoFields, codec: u64, remark: bool, doubt: Vec<Vec<str>>, mut w: Writer, mut q: Queue, get: (Block, u64, u64) -> Got<Vec<Column>>, drain: (mut Writer) -> Got<bool>) needs { std.tasks.Tasks } fails { std.os.Errno, Damaged, Refused } {
+    let s: Schema = unmarked(o.schemas[channels[0]], v.mark)
     // Without the codec there's no making marks, so the ones there are stay.
     let redo: bool = remark && knows(codec)
-    let make: bool = redo || !marked(o, s.path, s.recording)
+    let make: bool = redo || !marked(o, s.path, s.recording, v.mark)
     let clocks: u64 = s.clocks.to_u64()
-    let .Some(v) = s.find(FRAME) else { return }
+    let .Some(fi) = s.find(v.frame) else { return }
     let all_doubt: Vec<str> = []
-    for c in channels { for x in o.schemas[c].as_tidied(o, by_ch[c], doubt[c], get)?.in_doubt() { add_name(mut all_doubt, x) } }
+    for c in channels { for x in o.schemas[c].as_tidied(o, by_ch[c], doubt[c], true, get)?.in_doubt() { add_name(mut all_doubt, x) } }
     if !all_doubt.is_empty() { s.note_doubt(all_doubt) }
     let to: u32 = w.describe(s)?
     let every: Vec<u64> = []
@@ -521,11 +550,11 @@ fn tidy_video(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, remark: bool,
     let flag: u64 = s.fields.len()
     let all: Rows = Rows.blank(s.fields, every, false)
     all.cols.push(Column.new(.Bool))
-    let m: Schema = marks_for(s)
+    let m: Schema = marks_for(s, v)
     let marks: Rows = Rows.blank(m.fields, every[0..m.fields.len()], false)
     for i in 0..order.len() {
         let k: Block = o.blocks[order[i].i]
-        let old: Option<u64> = o.schemas[k.channel.to_u64()].find(KEYFRAME)
+        let old: Option<u64> = o.schemas[k.channel.to_u64()].find(v.mark)
         let more: Rows = all.like()
         more.n = k.rows.to_u64()
         let n: u64 = o.schemas[k.channel.to_u64()].fields.len()
@@ -541,7 +570,7 @@ fn tidy_video(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, remark: bool,
             }
             ci += 1
         }
-        for x in keyframes(codec, more.cols[v]) { more.cols[flag].push_bits(if x { 1 } else { 0 }) }
+        for x in keyframes(codec, more.cols[fi], v.json) { more.cols[flag].push_bits(if x { 1 } else { 0 }) }
         if old_col is .Some(c) {
             for r in 0..more.n { if c.number_at(r) is .Some(yes) { mark_row(more, r, yes, mut marks) } }
         }
@@ -552,7 +581,7 @@ fn tidy_video(o: Opened, by_ch: Vec<Vec<u64>>, channels: Vec<u64>, remark: bool,
         let from: u64 = 0
         for x in 1..all.n {
             if all.cols[flag].data[x] == 0 || next[i + 1] <= all.time(x) { continue }
-            if x - from < 4096 && size_to(all.cols[v], x) - size_to(all.cols[v], from) < VIDEO_CHUNK { continue }
+            if x - from < 4096 && size_to(all.cols[fi], x) - size_to(all.cols[fi], from) < VIDEO_CHUNK { continue }
             put_video(mut w, mut q, to, all, from, x, make, mut marks, drain)?
             from = x
         }

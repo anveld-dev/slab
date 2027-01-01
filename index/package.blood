@@ -1,0 +1,8 @@
+/// The index of a finished Slab recording, read from its first bytes alone.
+/// Needs only `std`: no C, no files, no clocks, no TLS.
+Package {
+    name: "slab.index"
+    version: "0.0.1"
+    src: "src"
+    caps: []
+}

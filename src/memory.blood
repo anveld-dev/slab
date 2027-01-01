@@ -439,9 +439,9 @@ pub fn Memory.load_with(move files: Vec<Part>, move kit: Kit) -> Memory needs { 
 /// Looks up every video now, so the first jump in one isn't slower than the rest.
 fn Memory.meet_all(mut m: Memory) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let all: Vec<(Name, str)> = []
-    for p in m.parts { for s in p.o.schemas { if s.find(FRAME).is_some() {
+    for p in m.parts { for s in p.o.schemas { if s.has_video_frame() is .Some(v) {
         let r: view Recording = p.o.recordings[s.recording.to_u64()]
-        for c in 0..s.clocks.to_u64() { all.push((Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: FRAME, is_layout: r.is_layout }, s.fields[c].name.clone())) }
+        for c in 0..s.clocks.to_u64() { all.push((Name { app: r.app.clone(), recording: r.name.clone(), path: s.path.clone(), field: v.frame.clone(), is_layout: r.is_layout }, s.fields[c].name.clone())) }
     } } }
     for x in all { let v: u64 = m.find(x.0, x.1, false)?; if m.tracks[v].scene == 0 { m.meet(v)? } }
 }
@@ -765,8 +765,18 @@ pub fn Memory.value(m: Memory, s: Seen) -> Column { m.kit.copy_of(m.tracks[s.see
 fn Memory.number(m: Memory, s: Seen) -> u64 { let (b, k) = m.kit.values(m.tracks[s.seek].from[s.load], s.row, s.row + 1); if b.len == 0 { 0 } else { bits_at(b, 0, k.width()) } }
 
 /// What else is known about a video: where its codec and its keyframe marks are.
-@derive(Copy)
-struct Scene { codec: u64, marks: u64 }
+struct Scene { codec: u64, marks: u64, frame: str, json: bool, rerun: bool }
+
+/// Reads the codec for a scene at time `t` from `Memory`.
+fn Memory.scene_codec(m: Memory, scene: Scene, t: i64) -> u64 {
+    let .Some(c) = m.at(scene.codec, t) else { return 0 }
+    if scene.rerun { return m.number(c) }
+    let (b, _) = m.kit.values(m.tracks[c.seek].from[c.load], c.row, c.row + 1)
+    if b.len == 0 { return 0 }
+    if scene.json { return json_fix_codec(b) }
+    let txt: str = std.text.from_utf8_slice(b) catch { std.Malformed { .. } => "" }
+    codec_called(txt)
+}
 
 /// The frames a player needs for one moment: rows `from..to` of a video, which `find` found by its frames.
 @derive(Copy)
@@ -779,16 +789,17 @@ pub fn Memory.shot(mut m: Memory, video: u64, t: i64) -> Option<Shot> needs { st
     let s: view Seek = m.tracks[video]
     if s.how != .Plain { return .None }
     let .Some(last) = m.at(video, t) else { return .None }
-    let scene: Scene = m.scenes[s.scene - 1]
-    let codec: u64 = if m.at(scene.codec, t) is .Some(c) { m.number(c) } else { 0 }
+    let scene: Scene = m.scenes[s.scene - 1].clone()
+    let codec: u64 = m.scene_codec(scene, t)
+    if !scene.rerun && !knows(codec) { return .None }
     let b: [u8] = m.kit.out.all[s.arena].mem[s.times..s.times + s.n * 8]
     let start: Option<u64> = .None
     if m.at(scene.marks, last.time) is .Some(k) { if k.time >= s.lo {
         let r: u64 = up_to(b, k.time, (past(k.time, s.lo) * s.per).to_u64())
-        if r > 0 && u64_at(b, r - 1).to_i64() == k.time && (!knows(codec) || is_keyframe(codec, m.kit.values(s.from[0], r - 1, r).0)) { start = .Some(r - 1) }
+        if r > 0 && u64_at(b, r - 1).to_i64() == k.time && (!knows(codec) || frame_is_keyframe(codec, m.kit.values(s.from[0], r - 1, r).0, scene.json)) { start = .Some(r - 1) }
     } }
     // With no mark, or a wrong one, go back a frame at a time.
-    if start.is_none() && knows(codec) { let r: u64 = last.row + 1; while r > 0 { r -= 1; if is_keyframe(codec, m.kit.values(s.from[0], r, r + 1).0) { start = .Some(r); break } } }
+    if start.is_none() && knows(codec) { let r: u64 = last.row + 1; while r > 0 { r -= 1; if frame_is_keyframe(codec, m.kit.values(s.from[0], r, r + 1).0, scene.json) { start = .Some(r); break } } }
     let .Some(from) = start else { return .None }
     // With no two rows at one moment, order is settled without IDs.
     let to: u64 = last.row + 1
@@ -799,9 +810,16 @@ pub fn Memory.shot(mut m: Memory, video: u64, t: i64) -> Option<Shot> needs { st
 }
 
 fn Memory.meet(mut m: Memory, video: u64) needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
-    let n: Name = m.tracks[video].name.at(FRAME)
+    let base: Name = m.tracks[video].name.clone()
+    let v: slab.video.VideoFields = video_fields_for(m.parts, base)
+    if v.json && !is_json_video_parts(m.parts, base, mut m.kit)? {
+        m.scenes.push(Scene { codec: 0, marks: 0, frame: v.frame, json: true, rerun: false })
+        m.tracks[video].scene = m.scenes.len()
+        return
+    }
+    let n: Name = base.at(v.frame)
     let clock: str = m.tracks[video].clock.clone()
-    let x: Scene = Scene { codec: m.seek(n, CODEC, clock, BARE)?, marks: m.seek(n, KEYFRAME, clock, YES)? }
+    let x: Scene = Scene { codec: m.seek(n, v.codec, clock, BARE)?, marks: m.seek(n, v.mark, clock, YES)?, frame: v.frame, json: v.json, rerun: v.rerun }
     m.scenes.push(move x)
     m.tracks[video].scene = m.scenes.len()
 }
@@ -820,20 +838,21 @@ pub fn Memory.copied(m: Memory, s: Shot) -> Clip {
 pub fn Memory.clip(mut m: Memory, video: u64, t: i64) -> Option<Clip> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     if m.tracks[video].scene == 0 { m.meet(video)? }
     let .Some(last) = m.at(video, t) else { return .None }
-    let x: u64 = m.tracks[video].scene - 1
-    let codec: u64 = if m.at(m.scenes[x].codec, t) is .Some(c) { m.number(c) } else { 0 }
+    let scene: Scene = m.scenes[m.tracks[video].scene - 1].clone()
+    let codec: u64 = m.scene_codec(scene, t)
+    if !scene.rerun && !knows(codec) { return .None }
     if last.still { return .Some(Clip { codec, rows: Rows { n: 1, cols: [m.value(last)], still: true } }) }
-    if m.at(m.scenes[x].marks, last.time) is .Some(k) { if m.cut(video, codec, k.time, last.time)? is .Some(r) { return .Some(Clip { codec, rows: move r }) } }
-    let all: Vec<Place> = m.places(m.tracks[video].name.at(FRAME), m.tracks[video].clock)
-    let .Some(from) = find_keyframe(m.parts, mut m.kit, all, codec, last.time)? else { return .None }
-    let .Some(rows) = m.cut(video, codec, from, last.time)? else { return .None }
+    if m.at(scene.marks, last.time) is .Some(k) { if m.cut(video, scene, codec, k.time, last.time)? is .Some(r) { return .Some(Clip { codec, rows: move r }) } }
+    let all: Vec<Place> = m.places(m.tracks[video].name.at(scene.frame), m.tracks[video].clock)
+    let .Some(from) = find_keyframe(m.parts, mut m.kit, all, codec, last.time, scene.json)? else { return .None }
+    let .Some(rows) = m.cut(video, scene, codec, from, last.time)? else { return .None }
     .Some(Clip { codec, rows })
 }
 
-fn Memory.cut(mut m: Memory, video: u64, codec: u64, from: i64, end: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+fn Memory.cut(mut m: Memory, video: u64, scene: Scene, codec: u64, from: i64, end: i64) -> Option<Rows> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
     let clock: str = m.tracks[video].clock.clone()
-    let n: Name = m.tracks[video].name.at(FRAME)
-    first_keyframe(m.between(n, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from)
+    let n: Name = m.tracks[video].name.at(scene.frame)
+    first_keyframe(m.between(n, clock, from, if end == std.i64.MAX { end } else { end + 1 })?, codec, from, scene.json)
 }
 
 /// The same as `between`.

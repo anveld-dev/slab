@@ -1,0 +1,93 @@
+/// Standalone std-only tests for `slab.index` (video field rules, path matching, range joining, and hostile headers).
+namespace slab.index
+
+test "video_fields recognises Rerun, Foxglove/ROS unpacked, and Foxglove JSON" {
+    let rerun = video_fields(["time", "VideoStream:sample"], 1, "")
+    assert rerun == .Some(VideoFields { frame: RERUN_FRAME, codec: RERUN_CODEC, mark: RERUN_MARK, json: false, rerun: true })
+
+    let fg_pb = video_fields(["log_time", "publish_time", "timestamp", "frame_id", "data", "format", "message:sequence", "message:fix"], 2, "protobuf")
+    assert fg_pb == .Some(VideoFields { frame: DATA_FIELD, codec: FORMAT_FIELD, mark: SLAB_MARK, json: false, rerun: false })
+
+    let ros_ci = video_fields(["log_time", "publish_time", "header", "format", "data", "message:sequence", "message:fix"], 2, "cdr")
+    assert ros_ci == .Some(VideoFields { frame: DATA_FIELD, codec: FORMAT_FIELD, mark: SLAB_MARK, json: false, rerun: false })
+
+    let fg_json = video_fields(["log_time", "publish_time", "message:sequence", "message:fix"], 2, "json")
+    assert fg_json == .Some(VideoFields { frame: FIX_FIELD, codec: FIX_FIELD, mark: SLAB_MARK, json: true, rerun: false })
+
+    assert video_fields(["log_time", "x", "y", "z"], 1, "cdr").is_none()
+    assert video_fields(["log_time", "data"], 1, "cdr").is_none()
+    assert video_fields(["log_time", "message:fix"], 1, "raw").is_none()
+    assert video_fields(["data", "format"], 2, "cdr").is_none()
+    assert is_mark_field(RERUN_MARK) && is_mark_field(SLAB_MARK) && !is_mark_field("data")
+    assert is_own_mark_field(SLAB_MARK) && !is_own_mark_field(RERUN_MARK)
+    assert is_picture(RERUN_FRAME) && is_picture("EncodedImage:blob") && is_picture("Image:buffer") && !is_picture("data") && !is_picture("x")
+}
+
+test "Channel.about and is_picture distinguish video/image from String, Float64MultiArray, and PointCloud2" {
+    let fg = Channel { path: "/cam", recording: 0, clocks: ["log_time"], fields: ["log_time", "timestamp", "frame_id", "data", "format"], first: 1, role: 0, encoding: "protobuf" }
+    assert fg.is_picture("data") && fg.about() == "data" && fg.video().is_some()
+
+    let ci = Channel { path: "/img", recording: 0, clocks: ["log_time", "publish_time"], fields: ["log_time", "publish_time", "header", "format", "data"], first: 2, role: 0, encoding: "cdr" }
+    assert ci.is_picture("data") && ci.about() == "data" && ci.video().is_some()
+
+    // std_msgs/String: `data` alone is NOT a picture (it's just the only value field).
+    let ros_str = Channel { path: "/chatter", recording: 0, clocks: ["log_time", "publish_time"], fields: ["log_time", "publish_time", "data", "message:sequence", "message:fix"], first: 2, role: 0, encoding: "cdr" }
+    assert !ros_str.is_picture("data") && ros_str.video().is_none() && ros_str.about() == "data"
+
+    // std_msgs/Float64MultiArray: `data` is NOT a picture, so `about()` picks `layout` (the first value field).
+    let arr = Channel { path: "/weights", recording: 0, clocks: ["log_time", "publish_time"], fields: ["log_time", "publish_time", "layout", "data", "message:sequence", "message:fix"], first: 2, role: 0, encoding: "cdr" }
+    assert !arr.is_picture("data") && arr.video().is_none() && arr.about() == "layout"
+
+    // sensor_msgs/PointCloud2: `data` is NOT a picture, so `about()` picks `header` (the first value field).
+    let pc2 = Channel { path: "/lidar", recording: 0, clocks: ["log_time", "publish_time"], fields: ["log_time", "publish_time", "header", "height", "width", "fields", "is_bigendian", "point_step", "row_step", "data", "is_dense", "message:sequence", "message:fix"], first: 2, role: 0, encoding: "cdr" }
+    assert !pc2.is_picture("data") && pc2.video().is_none() && pc2.about() == "header"
+
+    let def = Channel { path: "", recording: 0, clocks: [], fields: ["key", "name", "encoding", "data"], first: 0, role: 1, encoding: "" }
+    assert !def.is_picture("data") && def.video().is_none()
+    let plain = Channel { path: "/imu", recording: 0, clocks: ["t"], fields: ["t", "ax", "ay"], first: 1, role: 0, encoding: "" }
+    assert plain.about() == "ax"
+}
+
+test "path_in and join" {
+    assert path_in("/cam/front", "/cam") && path_in("/cam", "/cam") && path_in("/cam/front", "/cam/") && path_in("/cam", "/") && path_in("/cam", "")
+    assert !path_in("/camera", "/cam")
+    let merged = join([Place { from: 100, len: 20 }, Place { from: 130, len: 10 }, Place { from: 500, len: 5 }, Place { from: 115, len: 10 }], 16, 100)
+    assert merged == [Place { from: 100, len: 40 }, Place { from: 500, len: 5 }]
+}
+
+test "catalog_len, head_len and read reject hostile and truncated inputs" {
+    assert (try catalog_len([])).is_err()
+    assert (try catalog_len([0u8, 1, 2])).is_err()
+    let b: Vec<u8> = Vec.filled(64, 0u8)
+    // Wrong magic
+    assert (try catalog_len(b)).is_err()
+    // Valid magic, wrong checksum
+    let magic: [u8; 8] = [0x89, 83, 76, 65, 66, 13, 10, 26]
+    for i in 0..8 { b[i] = magic[i] }
+    assert (try catalog_len(b)).is_err()
+    // Valid magic + version 2 + valid header CRC -> rejected
+    std.bytes.store_u16_le(mut b.items, 8, 2)
+    std.bytes.store_u32_le(mut b.items, 12, 1)
+    std.bytes.store_u32_le(mut b.items, 28, std.hash.crc32c(b[0..28]))
+    assert (try catalog_len(b)).is_err()
+    // Valid version 1, features=0 (unsealed) -> rejected
+    std.bytes.store_u16_le(mut b.items, 8, 1)
+    std.bytes.store_u32_le(mut b.items, 12, 0)
+    std.bytes.store_u32_le(mut b.items, 28, std.hash.crc32c(b[0..28]))
+    assert (try catalog_len(b)).is_err()
+    // Valid version 1, unknown feature bit 4 -> rejected
+    std.bytes.store_u32_le(mut b.items, 12, 5)
+    std.bytes.store_u32_le(mut b.items, 28, std.hash.crc32c(b[0..28]))
+    assert (try catalog_len(b)).is_err()
+    // Valid version 1, features=1, catalog > HEAD_MOST -> rejected
+    std.bytes.store_u32_le(mut b.items, 12, 1)
+    std.bytes.store_u32_le(mut b.items, 28, std.hash.crc32c(b[0..28]))
+    std.bytes.store_u32_le(mut b.items, 36, (HEAD_MOST + 1).to_u32())
+    assert (try catalog_len(b)).is_err()
+    // Valid catalog_len=64, but catalog checksum bad -> head_len and read reject
+    std.bytes.store_u32_le(mut b.items, 36, 20)
+    std.bytes.store_u32_le(mut b.items, 40, 20)
+    assert catalog_len(b)? == 64
+    assert (try head_len(b)).is_err()
+    assert (try read(b, 64)).is_err()
+}

@@ -284,6 +284,7 @@ Tests stop after 30 seconds each. On a busy computer a few need longer, and the 
 | Folder | What's in it |
 | --- | --- |
 | `src/` | The library, with its tests |
+| `index/` | `slab.index`, which finds what is where in a finished recording from its first bytes. It needs nothing but `std` |
 | `tool/` | The `slab` program, and [what it does](tool/README.md) |
 | `compare/` | [`bench`](compare/README.md), which checks Slab against Rerun, MCAP and Parquet, and times them |
 | `site/` | [The live page](site/README.md), with the newest timings |
