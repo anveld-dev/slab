@@ -496,17 +496,83 @@ test "slab.index matches slab.open on sealed recordings and survives hostile inp
         assert (try slab.index.read(sealed[0..head], x.least - 1)).is_err()
         // Unsealed file must be rejected
         assert (try slab.index.read(whole, whole.len())).is_err()
-        // Hostile mutations with repaired head CRC must never trap
+        // Damage inside the catalog and inside a channel's index, with every checksum right again: refused or read, never a crash.
+        let parts: Parts = Parts.of(sealed)?
+        assert (try slab.index.read(parts.with(parts.cat, parts.frame), sealed.len() + 4096)).is_ok()
         let seed: u64 = 12345
-        for _ in 0..500 {
-            let b: Vec<u8> = sealed[0..head].to_vec()
-            let at: u64 = 36 + next_rand(mut seed) % (head - 36)
-            b[at] = (next_rand(mut seed) & 0xFF).to_u8()
-            std.bytes.store_u32_le(mut b.items, 32, std.hash.crc32c(b[36..head]))
-            let .Ok(rx) = try slab.index.read(b, sealed.len()) else { continue }
+        let read: u64 = 0
+        for turn in 0..6000 {
+            let (cat, frame): (Vec<u8>, Vec<u8>) = (parts.cat.clone(), parts.frame.clone())
+            for _ in 0..1 + next_rand(mut seed) % 3 {
+                // Mostly extreme values: those are what break bounds checks.
+                let v: u8 = [0u8, 1, 127, 128, 255, (next_rand(mut seed) & 255).to_u8()][next_rand(mut seed) % 6]
+                let many: u64 = 1 + next_rand(mut seed) % 8
+                if turn % 3 == 0 {
+                    let at: u64 = next_rand(mut seed) % cat.len()
+                    for q in at..std.num.min(at + many, cat.len()) { cat[q] = v }
+                } else {
+                    let at: u64 = next_rand(mut seed) % frame.len()
+                    for q in at..std.num.min(at + many, frame.len()) { frame[q] = v }
+                }
+            }
+            let g: Vec<u8> = if turn % 3 == 0 { parts.with(cat, parts.frame) } else { parts.with(parts.cat, frame) }
+            poke(g)
+            let .Ok(rx) = try slab.index.read(g, sealed.len() + 4096) else { continue }
+            read += 1
             for k in rx.blocks { let _ = rx.parts(k.at, k.end()) }
+            for k in rx.channels { assert k.recording.to_u64() < rx.names.len() }
         }
+        // The damage has to get past the checksums, or this shows nothing.
+        assert read > 100
     }
+}
+
+/// A finished recording's catalog and the first of its packed channel indexes, both unpacked, and what's around them.
+priv struct Parts { header: Vec<u8>, cat: Vec<u8>, folds: u64, frame: Vec<u8>, rest: Vec<u8> }
+
+fn Parts.of(f: [u8]) -> Parts fails { Damaged } {
+    let end: u64 = CATALOG + std.bytes.load_u32_le(f, 36).to_u64()
+    let cat: Vec<u8> = unzip(f[CATALOG..end], LONG_FRAME)?
+    let c: Cursor = Cursor { at: 0, end: cat.len() }
+    for _ in 0..c.varint(cat)? { let n: u64 = c.varint(cat)?; let _ = c.skip(n)? }
+    for _ in 0..c.varint(cat)? {
+        let n: u64 = c.varint(cat)?
+        let _ = c.skip(n)?
+        let _ = c.varint(cat)?
+        let _ = c.skip(2)?
+        for _ in 0..6 { let _ = c.varint(cat)? }
+    }
+    let _ = c.varint(cat)?
+    let folds: u64 = c.at
+    let _ = c.varint(cat)?
+    let len: u64 = c.varint(cat)?
+    Parts { header: f[0..28].to_vec(), cat, folds, frame: unzip(f[end..end + len], LONG_FRAME)?, rest: f[end + len..f.len].to_vec() }
+}
+
+/// The file again with this catalog and this first index, and the right checksums for them.
+fn Parts.with(p: Parts, cat: [u8], frame: [u8]) -> Vec<u8> {
+    let zf: Vec<u8> = std.compress.zstd.compress(frame)
+    let whole: Vec<u8> = cat[0..p.folds].to_vec()
+    let c: Cursor = Cursor { at: p.folds, end: cat.len }
+    if (try c.varint(cat)) is .Ok(many) && (try c.varint(cat)) is .Ok(_) && c.at + 4 <= cat.len {
+        push_varint(mut whole, many)
+        push_varint(mut whole, zf.len())
+        whole.push_u32_le(std.hash.crc32c(zf))
+        c.at += 4
+    }
+    whole.push_bytes(cat[c.at..cat.len])
+    let z: Vec<u8> = std.compress.zstd.compress(whole)
+    let said: Vec<u8> = p.header.clone()
+    said.push_u32_le(z.len().to_u32())
+    said.push_u32_le(whole.len().to_u32())
+    said.push_bytes(z)
+    let out: Vec<u8> = p.header.clone()
+    out.push_u32_le(std.hash.crc32c(p.header))
+    out.push_u32_le(std.hash.crc32c(said))
+    out.push_bytes(said[28..said.len()])
+    out.push_bytes(zf)
+    out.push_bytes(p.rest)
+    out
 }
 
 priv fn same_video(a: Option<slab.index.VideoFields>, b: Option<slab.video.VideoFields>) -> bool {

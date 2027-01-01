@@ -93,6 +93,8 @@ priv const FILE_HEADER: u64 = 32
 priv const MAX_ROWS: u64 = 1_000_000
 priv const EXTRA_ROLE: u8 = 1
 priv const EXTRA_MESSAGE: u8 = 2
+/// A field takes at least its kind and the lengths of its name, its unit and its notes.
+priv const FIELD_LEAST: u64 = 13
 
 priv fn no_record(why: str) -> NoRecording { NoRecording { why: why.clone() } }
 priv fn broken(what: str) -> NoRecording { NoRecording { why: "its index is damaged: $what" } }
@@ -175,6 +177,7 @@ priv struct ParsedCat {
     packed: u64
     names: Vec<Name>
     paths: Vec<str>
+    owners: Vec<u64>
     blocks_per_ch: Vec<u64>
     lens: Vec<u64>
     folded: Vec<Folded>
@@ -211,6 +214,7 @@ priv fn parse_catalog(b: [u8]) -> ParsedCat fails { NoRecording } {
     let n_ch: u64 = c.varint(cat)?
     if n_ch > cat.len() - c.at { fail broken("its catalog doesn't fit") }
     let paths: Vec<str> = Vec.with_capacity(n_ch)
+    let owners: Vec<u64> = Vec.with_capacity(n_ch)
     let blocks_per_ch: Vec<u64> = Vec.with_capacity(n_ch)
     let lens: Vec<u64> = Vec.with_capacity(n_ch)
     for _ in 0..n_ch {
@@ -228,6 +232,7 @@ priv fn parse_catalog(b: [u8]) -> ParsedCat fails { NoRecording } {
         let _span: u64 = c.varint(cat)?
         let len: u64 = c.varint(cat)?
         paths.push(move path)
+        owners.push(recording)
         blocks_per_ch.push(blocks)
         lens.push(len)
     }
@@ -270,7 +275,7 @@ priv fn parse_catalog(b: [u8]) -> ParsedCat fails { NoRecording } {
     let bulk: u64 = c.varint(cat)?
     if c.at != c.end || bulk > std.i64.MAX.to_u64() { fail broken("its catalog has extra bytes") }
     if bulk > std.u64.MAX - at { fail broken("its size overflows") }
-    ParsedCat { id: std.bytes.load_u64_le(b, 16), head, least: at + bulk, soft, packed: at, names, paths, blocks_per_ch, lens, folded, packs, raw_used }
+    ParsedCat { id: std.bytes.load_u64_le(b, 16), head, least: at + bulk, soft, packed: at, names, paths, owners, blocks_per_ch, lens, folded, packs, raw_used }
 }
 
 /// How long the head of a recording is (header + catalog + all channel index frames).
@@ -300,7 +305,7 @@ pub fn read(b: [u8], size: u64) -> Index fails { NoRecording } {
         let at: u64 = 0
         for ch in f.from..f.from + f.many {
             let clen: u64 = pc.lens[ch]
-            read_channel_frame(plain[at..at + clen], ch, pc.paths[ch], pc.blocks_per_ch[ch], bulk, mut x)?
+            read_channel_frame(plain[at..at + clen], ch, pc.paths[ch], pc.owners[ch], pc.blocks_per_ch[ch], bulk, mut x)?
             at += clen
         }
     }
@@ -322,12 +327,12 @@ pub fn read(b: [u8], size: u64) -> Index fails { NoRecording } {
     x
 }
 
-priv fn read_channel_frame(b: [u8], ch: u64, expected_path: str, n: u64, bulk: u64, mut x: Index) fails { NoRecording } {
+priv fn read_channel_frame(b: [u8], ch: u64, expected_path: str, owner: u64, n: u64, bulk: u64, mut x: Index) fails { NoRecording } {
     let c = Cut { at: 0, end: b.len }
     let slen: u64 = c.varint(b)?
     let sfrom: u64 = c.skip(slen)?
     let (k, plots): (Channel, Vec<(u8, u64)>) = take_channel(b[sfrom..sfrom + slen], ch)?
-    if k.path != expected_path { fail broken("a channel doesn't match the catalog") }
+    if k.path != expected_path || k.recording.to_u64() != owner { fail broken("a channel doesn't match the catalog") }
     if n > b.len { fail broken("a channel has too many blocks") }
     let clocks: u64 = k.clocks.len()
     let fields: u64 = k.fields.len()
@@ -422,6 +427,7 @@ priv fn take_channel(b: [u8], own: u64) -> (Channel, Vec<(u8, u64)>) fails { NoR
     let k = Channel { path: c.text(b)?, recording: recording.to_u32(), clocks: [], fields: [], first: clocks + ids, role: 0, encoding: "" }
     let n: u64 = c.four(b)?
     if clocks > n || k.first > n { fail broken("a channel has more clocks than fields") }
+    if n > (c.end - c.at) / FIELD_LEAST { fail broken("a channel has more fields than fit") }
     let plots: Vec<(u8, u64)> = Vec.with_capacity(n)
     for i in 0..n {
         let (kind, name, plot_code, plot_w): (u8, str, u8, u64) = take_field(b, mut c, 1)?
