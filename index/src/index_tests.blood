@@ -91,3 +91,24 @@ test "catalog_len, head_len and read reject hostile and truncated inputs" {
     assert (try head_len(b)).is_err()
     assert (try read(b, 64)).is_err()
 }
+
+test "a channel that says it has billions of fields gets no memory for them" {
+    let b: Vec<u8> = []
+    for x in [0u32, 0, 1] { b.push_u32_le(x) }
+    b.push(0)
+    b.push_u32_le(1)
+    b.push_str("/")
+    let count: u64 = b.len()
+    b.push_u32_le(1)
+    b.push(0)
+    b.push_u32_le(4)
+    b.push_str("time")
+    for _ in 0..3 { b.push_u32_le(0) }
+    let (k, plots) = take_channel(b, 0)?
+    assert k.fields == ["time"] && plots.len() == 1
+    for many in [2u32, 100, std.u32.MAX] {
+        std.bytes.store_u32_le(mut b.items, count, many)
+        let .Err(NoRecording { why }) = try take_channel(b, 0) else { assert false; return }
+        assert why.contains("more fields than fit")
+    }
+}
