@@ -74,6 +74,13 @@ pub fn sift(parts: Vec<Part>, mut names: Vec<Recording>, mut lanes: Vec<Lane>, w
     out
 }
 
+/// The same, but refuses to leave nothing.
+pub fn sift_some(parts: Vec<Part>, mut names: Vec<Recording>, mut lanes: Vec<Lane>, w: Choice) -> Sifted fails { Refused } {
+    let some: Sifted = sift(parts, mut names, mut lanes, w)?
+    if !lanes.any({ l => l.to.role != DEFINITIONS && !names[l.to.recording.to_u64()].is_layout }) { fail Refused { why: "That would leave nothing." } }
+    some
+}
+
 fn Recording.goes_by(r: Recording, any: Vec<str>) -> bool { any.contains(r.name) || (any.contains(r.app) && r.app != "") }
 
 /// Whether anything is left of a channel after leaving out what isn't wanted.
@@ -235,9 +242,9 @@ fn letters_off(a: str, b: str) -> u64 {
 /// it doesn't count the same thing everywhere.
 pub struct Dial { pub name: str, pub unit: str, pub first: i64, pub last: i64, pub rows: u64, pub mixed: bool }
 
-/// Whether a lane's clocks count toward a recording's dials.
-fn Lane.counts_dials(l: Lane, names: Vec<Recording>) -> bool {
-    l.to.role == READINGS && !names[l.to.recording.to_u64()].is_layout && l.to.note(BEFORE).is_none()
+/// Whether a channel's clocks count toward a recording's dials.
+fn Schema.counts_dials(s: Schema, names: Vec<Recording>) -> bool {
+    s.role == READINGS && !names[s.recording.to_u64()].is_layout && s.note(BEFORE).is_none()
 }
 
 /// Every clock of `lanes` (or only those of recording `only`), the busiest first. Rows from before a file starts don't count.
@@ -245,22 +252,36 @@ fn dials_in(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>, only: Opt
     let out: Vec<Dial> = []
     for l in lanes {
         if only is .Some(rec) { if l.to.recording.to_u64() != rec { continue } }
-        if !l.counts_dials(names) { continue }
-        let o: view Opened = parts[l.part].o
-        for c in 0..l.to.clocks.to_u64() {
-            let f: view Field = l.to.fields[c]
-            let at: u64 = out.len()
-            for i in 0..out.len() { if out[i].name == f.name { at = i } }
-            if at == out.len() { out.push(Dial { name: f.name.clone(), unit: f.unit.clone(), first: std.i64.MAX, last: std.i64.MIN, rows: 0, mixed: false }) }
-            if out[at].unit != f.unit { out[at].mixed = true }
-            for b in parts[l.part].by_channel[l.channel] {
-                let .Some(r) = o.range(o.blocks[b], if l.fields.len() == 0 { c } else { l.fields[c] }) else { continue }
-                out[at].first = std.num.min(out[at].first, r.1.to_i64())
-                out[at].last = std.num.max(out[at].last, r.2.to_i64())
-                out[at].rows += o.blocks[b].rows.to_u64()
-            }
+        if l.to.counts_dials(names) { add_dials(mut out, parts[l.part], l.channel, l.to, l.fields) }
+    }
+    busiest(move out)
+}
+
+/// Every clock in some files, the busiest first. The same as `dials` for all that's in them, but quicker.
+pub fn dials_of(parts: Vec<Part>) -> Vec<Dial> {
+    let out: Vec<Dial> = []
+    for p in parts { for s in p.o.schemas { if s.counts_dials(p.o.recordings) { add_dials(mut out, p, s.channel.to_u64(), s, []) } } }
+    busiest(move out)
+}
+
+/// Adds the clocks of a channel. `s` is what's left of it, and `fields` are the numbers those have in the file, if some were left out.
+fn add_dials(mut out: Vec<Dial>, p: Part, channel: u64, s: Schema, fields: Vec<u64>) {
+    for c in 0..s.clocks.to_u64() {
+        let f: view Field = s.fields[c]
+        let at: u64 = out.len()
+        for i in 0..out.len() { if out[i].name == f.name { at = i } }
+        if at == out.len() { out.push(Dial { name: f.name.clone(), unit: f.unit.clone(), first: std.i64.MAX, last: std.i64.MIN, rows: 0, mixed: false }) }
+        if out[at].unit != f.unit { out[at].mixed = true }
+        for b in p.by_channel[channel] {
+            let .Some(r) = p.o.range(p.o.blocks[b], if fields.is_empty() { c } else { fields[c] }) else { continue }
+            out[at].first = std.num.min(out[at].first, r.1.to_i64())
+            out[at].last = std.num.max(out[at].last, r.2.to_i64())
+            out[at].rows += p.o.blocks[b].rows.to_u64()
         }
     }
+}
+
+fn busiest(move out: Vec<Dial>) -> Vec<Dial> {
     let some: Vec<Dial> = []
     for d in move out { if d.rows > 0 { some.push(move d) } }
     some.sort_by { a, b => if a.rows != b.rows { b.rows.cmp(a.rows) } else { a.name.cmp(b.name) } }
@@ -278,7 +299,7 @@ pub fn mixed_dial(parts: Vec<Part>, names: Vec<Recording>, lanes: Vec<Lane>) -> 
     let clocks: Vec<Vec<(str, str)>> = [[] for _ in names]
     let conflict: Vec<bool> = Vec.filled(names.len(), false)
     for l in lanes {
-        if !l.counts_dials(names) { continue }
+        if !l.to.counts_dials(names) { continue }
         let rec: u64 = l.to.recording.to_u64()
         if conflict[rec] { continue }
         for c in 0..l.to.clocks.to_u64() {

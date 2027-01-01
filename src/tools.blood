@@ -166,6 +166,27 @@ pub fn make_files(mut parts: Vec<Part>, lanes: Vec<Lane>, clock: str, makes: Vec
     Outcome { files: move out, adrift: move adrift, copied, packed, repeats }
 }
 
+/// Joins files into one, at `to`. Files of the same recording become one recording, and what's in more than one of them
+/// goes in once. Refuses if a clock counts different things in them. Like `make_files`, it replaces what's there.
+pub fn combine(mut parts: Vec<Part>, to: str, safe: bool) -> Outcome needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let (names, lanes) = everything_to_copy(parts)
+    if mixed_dial(parts, names, lanes) is .Some(x) {
+        let r: view Recording = names[x.0]
+        let who: view str = if r.name != "" { r.name } else if r.app != "" { r.app } else { "the recording" }
+        fail Refused { why: "The clock ${x.1} of $who doesn't count the same thing in all of these, so they can't be one recording." }
+    }
+    make_files(mut parts, lanes, "", [Make { path: to.clone(), names: move names, spans: [] }], false, safe)?
+}
+
+/// Makes a file with only what `w` says, and refuses if that's nothing. `clock`, `spans`, `bare` and `safe` are as for
+/// `make_files`, and like that it replaces what's there. Also gives back the lanes that stayed, for `Outcome.adrift`.
+pub fn filter(mut parts: Vec<Part>, to: str, w: Choice, clock: str, spans: Vec<(i64, i64)>, bare: bool, safe: bool) -> (Outcome, Sifted, Vec<Lane>) needs { std.os.Libc, std.sys.Random, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported, Refused } {
+    let (names, lanes) = everything_to_copy(parts)
+    let some: Sifted = sift_some(parts, mut names, mut lanes, w)?
+    let done: Outcome = make_files(mut parts, lanes, clock, [Make { path: to.clone(), names: move names, spans: spans.clone() }], bare, safe)?
+    (move done, move some, move lanes)
+}
+
 /// What goes in one file, in order.
 struct NewJob { file: u64, takes: Vec<Take> }
 
