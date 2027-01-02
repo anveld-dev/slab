@@ -270,6 +270,23 @@ pub fn main() fails { std.os.Errno, std.sys.IoError, slab.Damaged, slab.Unsuppor
 
 </details>
 
+<details>
+<summary>Filter and combine</summary>
+
+`slab filter` and `slab combine` call these. `parts` are open files, as above. A new file replaces what's there.
+
+```blood
+// Everything under /arm, at any time. To keep only some of the time, name a clock and give the stretches.
+let some: slab.Choice = slab.Choice.new()
+some.keep.push("/arm")
+let _ = slab.filter(mut parts, "arm.slab", some, "", [], false, false)?
+
+// One file. Refuses if a clock counts different things in them.
+let _ = slab.combine(mut parts, "whole.slab", false)?
+```
+
+</details>
+
 ## Develop
 
 ```sh

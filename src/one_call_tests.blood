@@ -1,0 +1,110 @@
+namespace slab
+
+fn parts_from(from: Vec<str>) -> Vec<Part> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let parts: Vec<Part> = []
+    errdefer close_all(move parts)
+    for f in from { parts.push(Part.load(f)?) }
+    parts
+}
+
+/// Combines files, and gives back how many rows there are, or why it can't be done.
+fn joined_or(from: Vec<str>, to: str) -> Result<u64, str> needs { std.sys.Random, std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let parts: Vec<Part> = parts_from(from)?
+    defer close_all(move parts)
+    try { .Ok(combine(mut parts, to, false)?.files[0].rows) } catch { Refused { why } => .Err(why.clone()), _ => ? }
+}
+
+/// The same for filtering one file. All of it if there are no `spans`, and those are on the clock `t`.
+fn kept_or(from: str, to: str, w: Choice, spans: Vec<(i64, i64)>, bare: bool) -> Result<(u64, u64), str> needs { std.sys.Random, std.os.Libc, std.tasks.Tasks, Mem } fails { std.os.Errno, Damaged, Unsupported } {
+    let parts: Vec<Part> = parts_from([from.clone()])?
+    defer close_all(move parts)
+    try { let (done, _, _) = filter(mut parts, to, w, if spans.is_empty() { "" } else { "t" }, spans, bare, false)?; .Ok((done.files[0].rows, done.files[0].before)) } catch { Refused { why } => .Err(why.clone()), _ => ? }
+}
+
+fn Dial.told(d: Dial) -> str { "${d.name} ${d.unit} ${d.first} ${d.last} ${d.rows} ${d.mixed}" }
+
+/// Ten rows of two fields at 0, 10, 20 and so on, on `/a` and `/b`.
+fn two_paths() -> Vec<u8> fails { Refused } {
+    let ten: Vec<u64> = [i * 10 for i in 0u64..10]
+    let (a, b): (Schema, Schema) = (on_t("/a"), on_t("/b"))
+    a.field("x", "", .U64); a.field("y", "", .U64)
+    b.field("x", "", .U64); b.field("y", "", .U64)
+    file_of([(a, [col(.I64, ten), col(.U64, ten), col(.U64, ten)]), (b, [col(.I64, ten), col(.U64, ten), col(.U64, ten)])])?
+}
+
+/// One path on the clock `t`, which counts `unit`, and one on `u`, which says what day it is.
+fn two_clocks(unit: str) -> Vec<u8> fails { Refused } {
+    let (a, b): (Schema, Schema) = (on_t("/a"), Schema.new("/b"))
+    a.fields[0].unit = unit.clone()
+    a.field("v", "", .U64)
+    b.clock("u"); b.fields[0].unit = UNIX.clone(); b.field("v", "", .U64)
+    file_of([(a, [col(.I64, [1, 2, 3]), col(.U64, [1, 2, 3])]), (b, [col(.I64, [1000, 2000]), col(.U64, [1, 2])])])?
+}
+
+test "filter in one call keeps what it's told, and refuses to keep nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (run, both, to): (str, str, str) = (d.join("run.slab")?, d.join("both.slab")?, d.join("to.slab")?)
+        let old: Vec<u8> = two_paths()?
+        std.sys.Fs.write(run, old)?
+        std.sys.Fs.write(both, two_clocks("ns")?)?
+        let w: Choice = Choice.new()
+        w.keep.push("/a"); w.drop_fields.push(("", "y"))
+        assert kept_or(run, to, w, [], false)? == .Ok((10, 0)) && lines_at(to)?.all({ l => l.place.ends_with("|/a") && l.vals.len() == 1 })
+        // The row at 20 comes along, because that's what was true at 25.
+        assert kept_or(run, to, w, [(25, 49)], false)? == .Ok((3, 1)) && [l.at("t") ?? 0 for l in lines_at(to)?] == [20, 30, 40]
+        assert kept_or(run, to, w, [(25, 49)], true)? == .Ok((2, 0))
+
+        // If it's turned away, what's there stays, and nothing new is.
+        let (was, all): (Vec<u8>, Vec<str>) = (std.sys.Fs.read(to)?, names_at(d.path())?)
+        let (gone, clockless): (Choice, Choice) = (Choice.new(), Choice.new())
+        gone.drop.push("/"); clockless.drop_clocks.push("t")
+        for path in [to.clone(), d.join("none.slab")?] {
+            assert kept_or(run, path, gone, [], false)? == .Err("That would leave nothing.")
+            assert (kept_or(run, path, clockless, [], false)?.err() ?? "").starts_with("Without that clock, nothing would say when the rows of /a are from.")
+        }
+        assert std.sys.Fs.read(to)? == was && names_at(d.path())? == all && std.sys.Fs.read(run)? == old
+
+        // What's said about the rest: paths left without a clock, and one that isn't on the clock that's cut.
+        clockless.still = true
+        let parts: Vec<Part> = parts_from([both.clone()])?
+        defer close_all(move parts)
+        let (_, some, _) = filter(mut parts, to, clockless, "", [], false, false)?
+        assert some.stilled == ["/a"]
+        let (done, _, lanes) = filter(mut parts, to, Choice.new(), "t", [(2, std.i64.MAX)], false, false)?
+        assert [lanes[i].to.path.clone() for i in done.adrift] == ["/b"] && done.files[0].rows == 4
+    }
+}
+
+test "combine in one call, unless a clock counts different things" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let (run, one, other, to): (str, str, str, str) = (d.join("run.slab")?, d.join("one.slab")?, d.join("other.slab")?, d.join("to.slab")?)
+        std.sys.Fs.write(run, two_paths()?)?
+        std.sys.Fs.write(one, two_clocks("ns")?)?
+        std.sys.Fs.write(other, two_clocks(COUNT)?)?
+        let was: Vec<str> = names_at(d.path())?
+        assert joined_or([one.clone(), other.clone()], to)? == .Err("The clock t of run doesn't count the same thing in all of these, so they can't be one recording.") && names_at(d.path())? == was
+        // Going by the files themselves gives the same clocks.
+        let parts: Vec<Part> = parts_from([run.clone(), one.clone(), other.clone()])?
+        defer close_all(move parts)
+        let (names, lanes) = everything_in(parts)
+        let told: Vec<str> = [d.told() for d in dials_of(parts)]
+        assert told == [d.told() for d in dials(parts, names, lanes)] && told == ["t ns 0 90 26 true", "u ${UNIX} 1000 2000 4 false"]
+
+        assert joined_or([run.clone(), one.clone()], to)? == .Ok(25)
+        // It can take the place of one of its own, and what's in both goes in once.
+        assert joined_or([to.clone(), run.clone()], to)? == .Ok(25) && lines_at(to)?.len() == 25
+
+        // One bad byte in what's copied stops it, and the old file stays.
+        let (bad, good): (Vec<u8>, Vec<u8>) = (std.sys.Fs.read(run)?, std.sys.Fs.read(to)?)
+        let k: Block = open(bad)?.blocks[0]
+        bad[k.end() - 1] ^= 1
+        std.sys.Fs.write(run, bad)?
+        let before: Vec<str> = names_at(d.path())?
+        let hurt: bool = try { let _ = joined_or([run.clone()], to)?; false } catch { Damaged { .. } => true, _ => ? }
+        assert hurt && std.sys.Fs.read(to)? == good && std.sys.Fs.read(run)? == bad && names_at(d.path())? == before
+    }
+}

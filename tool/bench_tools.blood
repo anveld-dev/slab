@@ -346,12 +346,11 @@ fn filter(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.R
     let notes: Vec<str> = []
     let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
     defer slab.close_all(move parts)
-    let (names, lanes) = slab.everything_to_copy(parts)
     let w: slab.Choice = slab.Choice.new()
-    w.keep = [path_in(lanes, x) for x in t.all("--keep")]
-    w.drop = [path_in(lanes, x) for x in t.all("--drop")]
-    for x in t.all("--keep-field") { w.keep_fields.push(field_in(lanes, x)?) }
-    for x in t.all("--drop-field") { w.drop_fields.push(field_in(lanes, x)?) }
+    w.keep = [path_in(parts, x) for x in t.all("--keep")]
+    w.drop = [path_in(parts, x) for x in t.all("--drop")]
+    for x in t.all("--keep-field") { w.keep_fields.push(field_in(parts, x)?) }
+    for x in t.all("--drop-field") { w.drop_fields.push(field_in(parts, x)?) }
     w.keep_clocks = t.all("--keep-clock")
     w.drop_clocks = t.all("--drop-clock")
     w.keep_recordings = t.all("--keep-recording")
@@ -360,27 +359,13 @@ fn filter(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.R
     w.no_layouts = t.has("--drop-layouts")
     w.still = t.has("--still")
     w.missing_ok = t.has("--missing-ok")
-    // Times go by what the clock says before anything's left out.
-    let all: Vec<slab.Dial> = slab.dials(parts, names, lanes)
-    let some: slab.Sifted = slab.sift(parts, mut names, mut lanes, w)?
-    let left: u64 = 0
-    for l in lanes { if l.to.role != slab.DEFINITIONS && !names[l.to.recording.to_u64()].is_layout { left += 1 } }
-    if left == 0 { fail slab.Refused { why: "That would leave nothing." } }
-
-    let (spans, clock): (Vec<(i64, i64)>, str) = ([], "")
-    if t.has("--from") || t.has("--to") {
-        let d: slab.Dial = pick_dial(all, t.one("--clock")?)?
-        let from: i64 = if t.one("--from")? is .Some(x) { moment(x, d)? } else { std.i64.MIN }
-        let end: i64 = if t.one("--to")? is .Some(x) { moment(x, d)? } else { std.i64.MAX }
-        if from >= end { fail Wrong { why: "--from has to be before --to." } }
-        if from > d.last || end <= d.first { fail Wrong { why: "There's nothing in that time. On ${d.name} it goes from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}." } }
-        spans = [(from, if end == std.i64.MAX { end } else { end - 1 })]
-        clock = d.name.clone()
-    } else if t.has("--clock") { fail Wrong { why: "--clock is for --from and --to. To keep one clock, use --keep-clock." } }
-
+    let (clock, spans) = stretch(t, parts) catch {
+        Wrong { why } => { names_first(parts, w)?; fail Wrong { why } },
+        slab.Refused { why } => { names_first(parts, w)?; fail slab.Refused { why } },
+    }
     let had: u64 = 0
     for i in 0..paths.len() { for k in parts[i].o.blocks { had += k.rows.to_u64() } }
-    let done: slab.Outcome = slab.make_files(mut parts, lanes, clock, [slab.Make { path: to.clone(), names: names.clone(), spans: move spans }], t.has("--bare"), t.has("--replace"))?
+    let (done, some, lanes) = slab.filter(mut parts, to, w, clock, spans, t.has("--bare"), t.has("--replace"))?
     let f: view slab.NewFile = done.files[0]
     slab.bench.pipes.tell(to, "Wrote ${slab.named(to)}: ${commas(f.rows)} of ${count(had, "row", "rows")}, ${size_text(f.size)}.")?
     if f.before > 0 { notes.push("${count(f.before, "of those is", "of those are")} from before it starts, for what was already true by then.") }
@@ -390,24 +375,44 @@ fn filter(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.R
     for n in notes { slab.bench.pipes.tell(to, n)? }
 }
 
+/// What's wrong with the names is said before what's wrong with the times.
+fn names_first(parts: Vec<slab.Part>, w: slab.Choice) fails { slab.Refused } {
+    let (names, lanes) = slab.everything_in(parts)
+    let _ = slab.sift_some(parts, mut names, mut lanes, w)?
+}
+
+/// The stretch of time to keep and the clock it's on, or nothing for all of it.
+fn stretch(t: Typed, parts: Vec<slab.Part>) -> (str, Vec<(i64, i64)>) fails { Wrong, slab.Refused } {
+    if !t.has("--from") && !t.has("--to") {
+        if t.has("--clock") { fail Wrong { why: "--clock is for --from and --to. To keep one clock, use --keep-clock." } }
+        return ("", [])
+    }
+    let d: slab.Dial = pick_dial(slab.dials_of(parts), t.one("--clock")?)?
+    let from: i64 = if t.one("--from")? is .Some(x) { moment(x, d)? } else { std.i64.MIN }
+    let end: i64 = if t.one("--to")? is .Some(x) { moment(x, d)? } else { std.i64.MAX }
+    if from >= end { fail Wrong { why: "--from has to be before --to." } }
+    if from > d.last || end <= d.first { fail Wrong { why: "There's nothing in that time. On ${d.name} it goes from ${slab.show_time(d.first, d.unit)} to ${slab.show_time(d.last, d.unit)}." } }
+    (d.name.clone(), [(from, if end == std.i64.MAX { end } else { end - 1 })])
+}
+
 /// The path someone meant: `/a/`, `/a/**` and, if there's no other, `a` are all `/a`.
-fn path_in(lanes: Vec<slab.Lane>, typed: str) -> str {
+fn path_in(parts: Vec<slab.Part>, typed: str) -> str {
     let p: str = typed.clone()
     if p.ends_with("/**") { p = p[0..p.len() - 3].clone() }
     while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
     if p == "" { return "/" }
     if p.starts_with("/") { return p }
-    for l in lanes { if slab.under(l.to.path, p) { return p } }
+    for x in parts { for s in x.o.schemas { if slab.under(s.path, p) { return p } } }
     "/$p"
 }
 
 /// `field` or `/path:field`. There can be more of `:` in both, so it goes by which paths there are.
-fn field_in(lanes: Vec<slab.Lane>, typed: str) -> (str, str) fails { Wrong } {
+fn field_in(parts: Vec<slab.Part>, typed: str) -> (str, str) fails { Wrong } {
     let first: u64 = typed.len()
     for i in 0..typed.len() {
         if typed.byte(i) != ':' { continue }
         first = std.num.min(first, i)
-        for l in lanes { if l.to.path.len() == i && typed.starts_with(l.to.path) { return (l.to.path.clone(), typed[i + 1..typed.len()].clone()) } }
+        for p in parts { for s in p.o.schemas { if s.path.len() == i && typed.starts_with(s.path) { return (s.path.clone(), typed[i + 1..typed.len()].clone()) } } }
     }
     if !typed.starts_with("/") { return ("", typed.clone()) }
     if first + 1 >= typed.len() { fail Wrong { why: "`$typed` needs a field after the path, like /path:field." } }
@@ -428,14 +433,12 @@ fn combine(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
     let notes: Vec<str> = []
     let (parts, paths) = open_inputs(slab.bench.pipes.inputs(t.files, false)?, mut notes)?
     defer slab.close_all(move parts)
-    let (names, lanes) = slab.everything_to_copy(parts)
-    if slab.mixed_dial(parts, names, lanes) is .Some(x) {
-        fail slab.Refused { why: "The clock ${x.1} of ${title(names[x.0])} doesn't count the same thing in all of these, so they can't be one recording." }
-    }
+    let done: slab.Outcome = slab.combine(mut parts, to, t.has("--replace"))?
+    let names: Vec<slab.Recording> = []
+    for p in parts { for r in p.o.recordings { let _ = slab.name_among(mut names, r) } }
     for r in names {
         if r.name == "" && r.app == "" && paths.len() > 1 { notes.push("Some of these don't say which recording they're from, so they were taken to be the same one.") }
     }
-    let done: slab.Outcome = slab.make_files(mut parts, lanes, "", [slab.Make { path: to.clone(), names: names.clone(), spans: [] }], false, t.has("--replace"))?
     let n: u64 = 0
     for r in names { if !r.is_layout { n += 1 } }
     let f: view slab.NewFile = done.files[0]
@@ -443,9 +446,6 @@ fn combine(a: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.
     if done.repeats > 0 { notes.push("What was in more than one of them went in once (${count(done.repeats, "row", "rows")}).") }
     for x in notes { slab.bench.pipes.tell(to, x)? }
 }
-
-/// What to call a recording when talking about it.
-pub fn title(r: slab.Recording) -> str { if r.name != "" { r.name.clone() } else if r.app != "" { r.app.clone() } else { "the recording" } }
 
 /// Runs a command if it's one of these, and gives back the exit code.
 pub fn command(a: Vec<str>) -> Option<u8> needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks, slab.Mem } {
