@@ -12,7 +12,7 @@ Smaller and faster to read than Rerun's `.rrd`.
 [Live page](https://anveld-dev.github.io/slab/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Commands](#commands) · [Limits](#limits) · [Library](#use-it-as-a-library)
 
 [![bandage](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml/badge.svg)](https://github.com/anveld-dev/slab/actions/workflows/bandage.yml)
-![Blood 0.0.29](https://img.shields.io/badge/Blood-0.0.29-15171a)
+![Blood 0.0.30](https://img.shields.io/badge/Blood-0.0.30-15171a)
 [![License: MIT](https://img.shields.io/badge/license-MIT-15171a)](LICENSE)
 
 <br>
@@ -30,7 +30,7 @@ confirms that all 101,164 rows match.
 
 ## Quickstart
 
-Build from source on Linux. You need [Blood](https://blood-lang.org) 0.0.29, Clang 16+ and lld
+Build from source on Linux. You need [Blood](https://blood-lang.org) 0.0.30, Clang 16+ and lld
 (`sudo apt install clang lld` on Ubuntu).
 
 ```sh
