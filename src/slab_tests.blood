@@ -414,7 +414,7 @@ fn try_store(path: str, first_seed: u64) needs { std.tasks.Tasks, std.os.Libc, M
     let m: Model = Model { t: [], t2: [], x: [], n: [] }
     let fd: std.os.Fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 420)?
     defer std.os.close_quiet(move fd)
-    let live: Part = Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, w.id, w.schemas)
+    let live: Part = Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, w.id, w.schemas)?
     defer Part.close(move live)
     let kit: Kit = Kit.new()
     // Sometimes real nanoseconds, sometimes tiny numbers either side of zero.
@@ -782,7 +782,7 @@ fn try_nested(path: str, first_seed: u64) needs { std.tasks.Tasks, std.os.Libc, 
     let s: slab.store.Store = slab.store.Store.new(shapes, 1 << 40)
     let fd: std.os.Fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC, 420)?
     defer std.os.close_quiet(move fd)
-    let live: Part = Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, w.id, w.schemas)
+    let live: Part = Part.live(std.os.open(path, std.os.O_RDONLY, 0)?, w.id, w.schemas)?
     defer Part.close(move live)
     let kit: Kit = Kit.new()
     let model: Vec<Rows> = [Rows.blank(shapes[0].fields, [0, 1, 2], false), Rows.blank(shapes[1].fields, [0, 1], true)]

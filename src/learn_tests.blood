@@ -1,0 +1,171 @@
+namespace slab
+
+/// All that a part goes by when it looks for something.
+fn Part.known(p: Part) -> str {
+    let out: str = "${p.clears} ${p.blurred} ${p.by_channel}"
+    for i in 0..p.o.schemas.len() {
+        let s: view Schema = p.o.schemas[i]
+        out.push("\n${s.channel} ${s.path} of ${s.recording}, ${[f.name.clone() for f in s.fields]} ${s.notes}, clears ${p.clear_paths.contains(s.path)}")
+        if p.by_path.lookup(s.path) is .Some(at) { out.push(" with ${p.path_channels[at]}") }
+    }
+    for all in [p.o.recordings.view_of(), p.told.view_of()] { for r in all { out.push("\n${r.app}|${r.name}|${r.is_layout}|${r.notes}") } }
+    out
+}
+
+/// What it answers about everything, at every moment up to `last`.
+fn Part.answers(p: Part, last: i64) -> Vec<str> needs { std.os.Libc, Mem } fails { std.os.Errno, Damaged } {
+    let .Some(q) = p.again() else { return ["can't be opened again"] }
+    let parts: Vec<Part> = [move q]
+    defer close_all(move parts)
+    let out: Vec<str> = []
+    for r in p.o.recordings { for path in ["/a", "/a/b", "/b", "/c", "/late"] {
+        let n: Name = Name { app: r.app.clone(), recording: r.name.clone(), path: path.clone(), field: "v", is_layout: r.is_layout }
+        for t in 0i64..last + 1 {
+            if latest(parts, n, "t", t, true)? is .Some(f) { out.push("${r.name} $path $t: ${f.value.bits(0)} from ${f.time}, in doubt ${f.doubt}") }
+        }
+        if between(parts, n, "t", 0, last + 1)? is .Some(x) { out.push("${r.name} $path: ${x.n} rows") }
+    } }
+    out
+}
+
+/// Puts a block in the index, the way somebody who follows a file does.
+fn Part.add_block(mut p: Part, a: Arrival) {
+    let k: Block = a.block
+    k.ranges = p.o.ranges.len()
+    p.o.ranges.push_bytes(a.ranges)
+    p.by_channel[k.channel.to_u64()].push(p.o.blocks.len())
+    p.o.blocks.push(k)
+}
+
+fn on_disk(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } { std.os.open(path, std.os.O_RDONLY, 0)? }
+
+fn append_raw(path: str, b: Vec<u8>) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 420)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, b)?
+}
+
+fn a_run(name: str) -> Recording { Recording { app: "rig", name: name.clone(), is_layout: false, notes: [] } }
+
+fn valued(path: str, recording: u32) -> Schema { let s: Schema = on_t(path); s.recording = recording; s.field("v", "", .U64); s }
+
+fn as_number(s: Schema, n: u32) -> Schema { let x: Schema = s.clone(); x.channel = n; x }
+
+test "a live part that's told of channels one step at a time knows what the file says" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("run.slab")?
+        let w: Writer = Writer.new(9, 100)
+        let _ = w.record(a_run("one"), .None)?
+        append_raw(path, w.take())?
+        let .Some(t) = Tail.open(path)? else { assert false; return }
+        defer Tail.close(move t)
+        let p: Part = Part.live(on_disk(path)?, 9, [])?
+        defer Part.close(move p)
+        let blocks: Vec<Arrival> = []
+        for step in 0u64..8 {
+            match step {
+                0 => { let _ = w.add(w.describe(valued("/a", 0))?, [col(.I64, [1, 5]), col(.U64, [10, 50])])? },
+                1 => { let c: u32 = w.describe(valued("/a/b", 0))?; let _ = w.add(c, [col(.I64, [2, 4]), col(.U64, [20, 40])])?; let _ = w.add(0, [col(.I64, [6]), col(.U64, [60])])? },
+                // Clears that path and what's under it.
+                2 => { let s: Schema = on_t("/a"); s.field(CLEAR, "", .Bool); let _ = w.add(w.describe(s)?, [col(.I64, [7]), col(.Bool, [1])])? },
+                // The order of its rows was lost, and two of them are at the same moment.
+                3 => { let s: Schema = valued("/b", 0); s.notes.push((UNORDERED, "[\"t\"]")); let _ = w.add(w.describe(s)?, [col(.I64, [3, 3, 8]), col(.U64, [30, 31, 80])])? },
+                4 => { let _ = w.record(a_run("new name"), .Some(0))? },
+                5 => { let r: u32 = w.record(a_run("two"), .None)?; let _ = w.add(w.describe(valued("/a", r))?, [col(.I64, [9]), col(.U64, [90])])? },
+                // Two channels at once, one of which has no rows yet.
+                6 => { let _ = w.describe(valued("/late", 1))?; let _ = w.add(w.describe(valued("/c", 0))?, [col(.I64, [9]), col(.U64, [91])])? },
+                _ => { let _ = w.add(5, [col(.I64, [10]), col(.U64, [100])])?; w.close()? },
+            }
+            append_raw(path, w.take())?
+            let now: u64 = 0
+            loop {
+                match t.next(now)? {
+                    .Data { a } => { p.add_block(a); blocks.push(move a) },
+                    // Everything so far, or only what's new.
+                    .Other => p.learn(if step % 2 == 0 { t.o.schemas } else { t.o.schemas.slice(p.o.schemas.len(), t.o.schemas.len()) }, t.o.recordings)?,
+                    .Wait | .Over => break,
+                }
+            }
+            // The same as one that had them all from the start, and as the file when it's opened now.
+            let all: Part = Part.live(on_disk(path)?, 9, w.schemas)?
+            defer Part.close(move all)
+            assert all.by_channel.len() == w.schemas.len() && all.blurred == (step >= 3) && all.clears == (step >= 2)
+            all.learn([], t.o.recordings)?
+            for a in blocks { all.add_block(a) }
+            let fresh: Part = Part.load(path)?
+            defer Part.close(move fresh)
+            assert p.known() == fresh.known() && all.known() == fresh.known()
+            let want: Vec<str> = fresh.answers(11)?
+            assert p.answers(11)? == want && all.answers(11)? == want && want.len() > 5
+        }
+        assert p.o.schemas == w.schemas && p.o.blocks.len() == 8
+        // What's above is only worth something if these are in there.
+        let said: Vec<str> = p.answers(11)?
+        assert said.contains("new name /b 3: 31 from 3, in doubt true") && said.contains("new name /b 8: 80 from 8, in doubt false")
+        assert said.contains("new name /a/b 6: 40 from 4, in doubt false") && !said.any({ x => x.starts_with("new name /a/b 7") || x.starts_with("one ") })
+        assert said.contains("two /late 10: 100 from 10, in doubt false")
+    }
+}
+
+test "a live part refuses channels that can't be right, and stays as it was" {
+    provide { std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("run.slab")?
+        std.sys.Fs.write(path, [1, 2, 3])?
+        let p: Part = Part.live(on_disk(path)?, 9, [valued("/a", 0), as_number(valued("/b", 2), 1)])?
+        defer Part.close(move p)
+        // Nobody said what they're called yet.
+        assert p.o.recordings.len() == 3 && p.o.recordings.all({ r => r.name == "" })
+        p.learn([], [a_run("one")])?
+        let was: str = p.known()
+        let (odd, many): (Schema, Schema) = (valued("/c", 0), valued("/c", MAX_GAP))
+        odd.clocks = 5
+        let wrong: Vec<(Vec<Schema>, str)> = [
+            ([as_number(valued("/c", 0), 3)], "channel 3 can't come before channel 2"),
+            ([as_number(valued("/c", 0), 2), as_number(valued("/d", 0), 4)], "channel 4 can't come before channel 3"),
+            ([as_number(valued("/d", 0), 3), as_number(valued("/c", 0), 2)], "channel 3 can't come before channel 2"),
+            ([as_number(valued("/c", 0), 2), as_number(valued("/c", 0), 2)], "channel 2 is there twice, or too late"),
+            ([p.o.schemas[1].clone(), p.o.schemas[0].clone()], "channel 0 is there twice, or too late"),
+            ([as_number(valued("/c", 0), 1)], "channel 1 is another one already"),
+            ([as_number(valued("/c", 0), std.u32.MAX)], "channel 4294967295 can't come before channel 2"),
+            ([as_number(odd, 2)], "channel 2 doesn't say what's in it in a way that can be right"),
+            ([as_number(many, 2)], "over a million channels or recordings"),
+        ]
+        for x in wrong {
+            let said: str = try { p.learn(x.0, [a_run("other")])?; "" } catch { Refused { why } => why.clone() }
+            assert said == x.1 && p.known() == was
+        }
+        // The same goes for the start.
+        let said: str = try { let q: Part = Part.live(on_disk(path)?, 9, [as_number(valued("/a", 0), 1)])?; Part.close(move q); "" } catch { Refused { why } => why.clone(), _ => ? }
+        assert said == "channel 1 can't come before channel 0"
+
+        // The same ones again change nothing. A lost one can turn out to have fields.
+        p.learn(p.o.schemas.clone(), [])?
+        assert p.known() == was
+        p.learn([as_number(Schema.new(""), 2)], [])?
+        let s: Schema = as_number(valued("/c", 0), 2)
+        s.field(CLEAR, "", .Bool)
+        s.notes.push((MAYBE, ""))
+        p.learn([s.clone()], [a_run("one"), a_run("two")])?
+        assert p.o.schemas[2] == s && p.clears && p.blurred && p.by_path.lookup("").is_none() && p.by_path.lookup("/c").is_some() && p.by_channel.len() == 3
+        assert [r.name.clone() for r in p.o.recordings] == ["one", "two", ""]
+    }
+}
+
+test "a finished file doesn't get more channels" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Mem } {
+        let d = std.r#test.TempDir.with_prefix("slab")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path: str = d.join("run.slab")?
+        std.sys.Fs.write(path, seal_front(file_of([(valued("/a", 0), [col(.I64, [1]), col(.U64, [1])])])?)?)?
+        let p: Part = Part.load(path)?
+        defer Part.close(move p)
+        let s: Schema = valued("/b", 0)
+        s.channel = 1
+        assert try { p.learn([s], [])?; false } catch { Refused { .. } => true }
+        assert p.o.schemas.len() == 1
+    }
+}

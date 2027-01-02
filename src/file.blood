@@ -45,7 +45,7 @@ priv const END_SIZE: u64 = 68
 priv const LISTED: u64 = 12
 priv const MAX_DIR: u64 = 16_777_216
 /// As many channels, or recordings, as a file can have.
-priv const MAX_GAP: u32 = 1_048_575
+const MAX_GAP: u32 = 1_048_575
 priv const MAX_PART: u64 = 67_108_864
 
 /// The file is from a newer version, or needs a feature this reader doesn't have.
